@@ -1805,21 +1805,37 @@ pub enum HeldKey {
     RepeatEvents,
     /// The press again, as the S3's `DigitalButton` sends.
     Presses,
+    /// `DigitalButton` repeats for page keys, and `ConfirmPowerButton` for
+    /// `Confirm` (reTerminal Sticky): a short press sends `Confirm` on release,
+    /// while a hold sends `Power` once and never sends `Confirm`.
+    PressesWithConfirmPower,
 }
 
 static HELD_KEY: AtomicU8 = AtomicU8::new(0);
 
 fn held_key() -> HeldKey {
-    if HELD_KEY.load(Ordering::Relaxed) == 0 {
-        HeldKey::RepeatEvents
-    } else {
-        HeldKey::Presses
+    match HELD_KEY.load(Ordering::Relaxed) {
+        1 => HeldKey::Presses,
+        2 => HeldKey::PressesWithConfirmPower,
+        _ => HeldKey::RepeatEvents,
+    }
+}
+
+fn held_key_code(held_key: HeldKey) -> u8 {
+    match held_key {
+        HeldKey::RepeatEvents => 0,
+        HeldKey::Presses => 1,
+        HeldKey::PressesWithConfirmPower => 2,
     }
 }
 
 /// How often a held key repeats: 32 polls of 15 ms on both input tasks
 /// (`app_core::buttons::REPEAT_COOLDOWN_TICKS`, `DigitalButton::REPEAT_TICKS`).
 const HELD_KEY_REPEAT_MS: u64 = 480;
+
+/// Hold duration before a shared Confirm/Power key emits `Power` at the 15 ms
+/// S3 input cadence (`ConfirmPowerButton::HOLD_TICKS`).
+const CONFIRM_POWER_HOLD_MS: u64 = crate::board::ConfirmPowerButton::HOLD_TICKS as u64 * 15;
 
 /// Ceiling on the render a remote key or tap waits for before it answers
 /// `settled=0`, and on the wait for an idle app ahead of it. A key that
@@ -1903,14 +1919,32 @@ async fn remote_settled() -> bool {
 
 /// Wait out work already in flight, then arm the settle signal for the
 /// input about to be sent. The reply then reports the input's own settle,
-/// and a tap does not land mid-refresh, where it is dropped as stale. A
-/// reader still busy at the deadline gets the input, and replies `busy=1`.
-async fn remote_arm() {
-    let give_up = Instant::now() + Duration::from_millis(REMOTE_SETTLE_MS);
-    while app_busy() && Instant::now() < give_up {
-        Timer::after(Duration::from_millis(REMOTE_IDLE_POLL_MS)).await;
+/// and a tap does not land mid-refresh, where it is dropped as stale. If
+/// the reader is still busy at the 8 s deadline, returns `false` so the
+/// caller refuses the input with `busy` instead of injecting it.
+async fn remote_arm_with<F: core::future::Future<Output = ()>>(
+    timeout_ms: u64,
+    mut now_ms: impl FnMut() -> u64,
+    mut sleep_poll: impl FnMut() -> F,
+) -> bool {
+    let give_up = now_ms().saturating_add(timeout_ms);
+    while app_busy() {
+        if now_ms() >= give_up {
+            return false;
+        }
+        sleep_poll().await;
     }
     SETTLED.reset();
+    true
+}
+
+async fn remote_arm() -> bool {
+    remote_arm_with(
+        REMOTE_SETTLE_MS,
+        || Instant::now().as_millis(),
+        || Timer::after(Duration::from_millis(REMOTE_IDLE_POLL_MS)),
+    )
+    .await
 }
 
 /// `await_quiet`, and the app with nothing in flight at the end of it. A
@@ -1932,52 +1966,160 @@ async fn remote_quiet(quiet_ms: u64) -> bool {
 
 /// One raw key, exactly as named. This skips the orientation and front-pair
 /// mapping, and the firmware decides what the key does.
-async fn remote_key(key: Button) -> RemoteOutcome {
-    remote_arm().await;
+async fn remote_key(key: Button) -> Result<RemoteOutcome, crate::bench_remote::Reject> {
+    if !remote_arm().await {
+        return Err(crate::bench_remote::Reject::Busy);
+    }
     inject_input(key, key, InputEvent::button(key)).await;
     if key == Button::Power {
         // Power asks for sleep, which settles nothing and takes the serial
         // port down with it. Answer while there is still a port.
-        return RemoteOutcome::Settled(false);
+        return Ok(RemoteOutcome::Settled(false));
     }
-    RemoteOutcome::Settled(remote_settled().await)
+    Ok(RemoteOutcome::Settled(remote_settled().await))
 }
 
-async fn remote_hold(key: Button, ms: u16) -> RemoteOutcome {
-    remote_arm().await;
-    inject_input(key, key, InputEvent::button(key)).await;
-    let release = Instant::now() + Duration::from_millis(u64::from(ms));
-    loop {
-        let repeat = Instant::now() + Duration::from_millis(HELD_KEY_REPEAT_MS);
-        if repeat > release {
-            Timer::at(release).await;
-            break;
-        }
-        Timer::at(repeat).await;
-        match held_key() {
-            HeldKey::Presses => inject_input(key, key, InputEvent::button(key)).await,
-            HeldKey::RepeatEvents => {
-                let in_list = matches!(current_view(), Some(AppView::Library | AppView::Chapters));
-                if matches!(key, Button::Back | Button::Confirm) && !in_list {
-                    continue;
-                }
-                let event = InputEvent::ButtonRepeat {
-                    button: key,
-                    battery_percent: 77,
-                };
-                inject_input(key, key, event).await;
+async fn remote_act_armed<S: core::future::Future<Output = bool>>(
+    action: Button,
+    wait_settled: impl FnOnce() -> S,
+) -> Result<RemoteOutcome, crate::bench_remote::Reject> {
+    if !press(action).await {
+        // A touch-first view with no target for this action.
+        return Err(crate::bench_remote::Reject::Unsupported);
+    }
+    if action == Button::Power {
+        // Power asks for sleep, which sends Asleep rather than Settled.
+        return Ok(RemoteOutcome::Settled(false));
+    }
+    Ok(RemoteOutcome::Settled(wait_settled().await))
+}
+
+async fn remote_act(action: Button) -> Result<RemoteOutcome, crate::bench_remote::Reject> {
+    if !remote_arm().await {
+        return Err(crate::bench_remote::Reject::Busy);
+    }
+    remote_act_armed(action, remote_settled).await
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoldPlan {
+    PowerNow,
+    ConfirmAsPower { after_ms: u64 },
+    ConfirmOnRelease { after_ms: u64 },
+    PressAndRepeat,
+}
+
+fn plan_hold(kind: HeldKey, key: Button, ms: u16, confirm_power_hold_ms: u64) -> HoldPlan {
+    if key == Button::Power {
+        HoldPlan::PowerNow
+    } else if kind == HeldKey::PressesWithConfirmPower && key == Button::Confirm {
+        if u64::from(ms) >= confirm_power_hold_ms {
+            HoldPlan::ConfirmAsPower {
+                after_ms: confirm_power_hold_ms,
+            }
+        } else {
+            HoldPlan::ConfirmOnRelease {
+                after_ms: u64::from(ms),
             }
         }
+    } else {
+        HoldPlan::PressAndRepeat
     }
-    // A settle during the hold already answers this.
-    RemoteOutcome::Settled(remote_settled().await)
+}
+
+async fn remote_hold_armed<
+    D: core::future::Future<Output = ()>,
+    S: core::future::Future<Output = bool>,
+    R: core::future::Future<Output = ()>,
+>(
+    kind: HeldKey,
+    key: Button,
+    ms: u16,
+    confirm_power_hold_ms: u64,
+    wait_ms: impl FnOnce(u64) -> D,
+    wait_settled: impl FnOnce() -> S,
+    repeat_loop: impl FnOnce() -> R,
+) -> RemoteOutcome {
+    match plan_hold(kind, key, ms, confirm_power_hold_ms) {
+        HoldPlan::PowerNow => {
+            inject_input(key, key, InputEvent::button(key)).await;
+            RemoteOutcome::Settled(false)
+        }
+        HoldPlan::ConfirmAsPower { after_ms } => {
+            wait_ms(after_ms).await;
+            inject_input(
+                Button::Power,
+                Button::Power,
+                InputEvent::button(Button::Power),
+            )
+            .await;
+            RemoteOutcome::Settled(false)
+        }
+        HoldPlan::ConfirmOnRelease { after_ms } => {
+            wait_ms(after_ms).await;
+            inject_input(key, key, InputEvent::button(key)).await;
+            RemoteOutcome::Settled(wait_settled().await)
+        }
+        HoldPlan::PressAndRepeat => {
+            repeat_loop().await;
+            RemoteOutcome::Settled(wait_settled().await)
+        }
+    }
+}
+
+async fn remote_hold(key: Button, ms: u16) -> Result<RemoteOutcome, crate::bench_remote::Reject> {
+    if !remote_arm().await {
+        return Err(crate::bench_remote::Reject::Busy);
+    }
+    let kind = held_key();
+    let outcome = remote_hold_armed(
+        kind,
+        key,
+        ms,
+        CONFIRM_POWER_HOLD_MS,
+        |delay_ms| Timer::after(Duration::from_millis(delay_ms)),
+        remote_settled,
+        || async {
+            inject_input(key, key, InputEvent::button(key)).await;
+            let release = Instant::now() + Duration::from_millis(u64::from(ms));
+            loop {
+                let repeat = Instant::now() + Duration::from_millis(HELD_KEY_REPEAT_MS);
+                if repeat > release {
+                    Timer::at(release).await;
+                    break;
+                }
+                Timer::at(repeat).await;
+                match kind {
+                    HeldKey::Presses | HeldKey::PressesWithConfirmPower => {
+                        inject_input(key, key, InputEvent::button(key)).await
+                    }
+                    HeldKey::RepeatEvents => {
+                        let in_list =
+                            matches!(current_view(), Some(AppView::Library | AppView::Chapters));
+                        if matches!(key, Button::Back | Button::Confirm) && !in_list {
+                            continue;
+                        }
+                        let event = InputEvent::ButtonRepeat {
+                            button: key,
+                            battery_percent: 77,
+                        };
+                        inject_input(key, key, event).await;
+                    }
+                }
+            }
+        },
+    )
+    .await;
+    Ok(outcome)
 }
 
 #[cfg(feature = "touch-ui")]
 async fn remote_tap(x: u16, y: u16, ms: u16) -> Result<RemoteOutcome, crate::bench_remote::Reject> {
     use crate::bench_remote::{self as remote, Reject};
 
-    remote_arm().await;
+    if !remote_arm().await {
+        return Err(Reject::Busy);
+    }
     let actions_before = remote::touch_action_count();
     if !remote::begin_touch(app_core::touch::TouchPoint::new(x, y), ms) {
         return Err(Reject::Busy);
@@ -2056,17 +2198,9 @@ async fn scenario_remote() -> Result_ {
                 let _ = POWER_EVENTS.try_send(PowerEvent::Activity(view, activity));
                 Ok(RemoteOutcome::Plain)
             }
-            Verb::Key(key) => Ok(remote_key(key).await),
-            Verb::Act(action) => {
-                remote_arm().await;
-                if press(action).await {
-                    Ok(RemoteOutcome::Settled(remote_settled().await))
-                } else {
-                    // A touch-first view with no target for this action.
-                    Err(remote::Reject::Unsupported)
-                }
-            }
-            Verb::Hold { key, ms } => Ok(remote_hold(key, ms).await),
+            Verb::Key(key) => remote_key(key).await,
+            Verb::Act(action) => remote_act(action).await,
+            Verb::Hold { key, ms } => remote_hold(key, ms).await,
             Verb::Tap { x, y, ms } => remote_tap(x, y, ms).await,
             Verb::Quiet { ms } => Ok(RemoteOutcome::Quiet(remote_quiet(u64::from(ms)).await)),
             Verb::Fb => remote_frame(seq).await,
@@ -2216,7 +2350,7 @@ pub async fn run_with_config(
     held_key: HeldKey,
 ) {
     DEFAULT_ORIENTATION.store(orientation_code(default_orientation), Ordering::Relaxed);
-    HELD_KEY.store(u8::from(held_key == HeldKey::Presses), Ordering::Relaxed);
+    HELD_KEY.store(held_key_code(held_key), Ordering::Relaxed);
     critical_section::with(|cs| {
         LOG_INJECTED_INPUT.borrow(cs).set(Some(log_injected_input));
     });
@@ -2290,6 +2424,8 @@ mod tests {
     fn reset_state(view: AppView) {
         while INPUT_EVENTS.try_receive().is_ok() {}
         SETTLED.reset();
+        APP_BUSY.store(false, Ordering::Relaxed);
+        HELD_KEY.store(held_key_code(HeldKey::RepeatEvents), Ordering::Relaxed);
         ORIENTATION.store(0, Ordering::Relaxed);
         DEFAULT_ORIENTATION.store(0, Ordering::Relaxed);
         FRONT_BUTTONS.store(0, Ordering::Relaxed);
@@ -2543,5 +2679,122 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn remote_arm_returns_false_when_app_stays_busy() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_state(AppView::Reading);
+
+        let now = Cell::new(0u64);
+        note_app_busy(true);
+        let armed = embassy_futures::block_on(remote_arm_with(
+            40,
+            || now.get(),
+            || {
+                now.set(now.get() + 20);
+                core::future::ready(())
+            },
+        ));
+        assert!(!armed);
+        assert_eq!(now.get(), 40);
+
+        note_app_busy(false);
+        SETTLED.signal(());
+        let armed = embassy_futures::block_on(remote_arm_with(
+            40,
+            || now.get(),
+            || {
+                now.set(now.get() + 20);
+                core::future::ready(())
+            },
+        ));
+        assert!(armed);
+        assert!(!SETTLED.signaled());
+    }
+
+    #[test]
+    fn remote_act_and_hold_power_reply_immediately_with_settled_zero() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_state(AppView::Reading);
+
+        let act_outcome = embassy_futures::block_on(remote_act_armed(Button::Power, || async {
+            panic!("act power must not wait for settle");
+        }));
+        assert!(matches!(act_outcome, Ok(RemoteOutcome::Settled(false))));
+        let first = embassy_futures::block_on(recv_input());
+        assert_eq!(first, InputEvent::button(Button::Power));
+        assert!(INPUT_EVENTS.try_receive().is_err());
+
+        let hold_outcome = embassy_futures::block_on(remote_hold_armed(
+            HeldKey::Presses,
+            Button::Power,
+            1_000,
+            CONFIRM_POWER_HOLD_MS,
+            |_| core::future::ready(()),
+            || async {
+                panic!("hold power must not wait for settle");
+            },
+            || async {
+                panic!("hold power must not repeat");
+            },
+        ));
+        assert!(matches!(hold_outcome, RemoteOutcome::Settled(false)));
+        let second = embassy_futures::block_on(recv_input());
+        assert_eq!(second, InputEvent::button(Button::Power));
+        assert!(INPUT_EVENTS.try_receive().is_err());
+    }
+
+    #[test]
+    fn sticky_confirm_power_hold_distinguishes_click_from_power_hold() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_state(AppView::Home);
+
+        let waited = Cell::new(0u64);
+        let short = embassy_futures::block_on(remote_hold_armed(
+            HeldKey::PressesWithConfirmPower,
+            Button::Confirm,
+            100,
+            CONFIRM_POWER_HOLD_MS,
+            |ms| {
+                waited.set(ms);
+                core::future::ready(())
+            },
+            || core::future::ready(true),
+            || async {
+                panic!("sticky confirm must not use repeat loop");
+            },
+        ));
+        assert!(matches!(short, RemoteOutcome::Settled(true)));
+        assert_eq!(waited.get(), 100);
+        assert_eq!(
+            embassy_futures::block_on(recv_input()),
+            InputEvent::button(Button::Confirm)
+        );
+        assert!(INPUT_EVENTS.try_receive().is_err());
+
+        let long = embassy_futures::block_on(remote_hold_armed(
+            HeldKey::PressesWithConfirmPower,
+            Button::Confirm,
+            900,
+            CONFIRM_POWER_HOLD_MS,
+            |ms| {
+                waited.set(ms);
+                core::future::ready(())
+            },
+            || async {
+                panic!("power hold must not wait for settle");
+            },
+            || async {
+                panic!("sticky confirm must not use repeat loop");
+            },
+        ));
+        assert!(matches!(long, RemoteOutcome::Settled(false)));
+        assert_eq!(waited.get(), CONFIRM_POWER_HOLD_MS);
+        assert_eq!(
+            embassy_futures::block_on(recv_input()),
+            InputEvent::button(Button::Power)
+        );
+        assert!(INPUT_EVENTS.try_receive().is_err());
     }
 }

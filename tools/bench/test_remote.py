@@ -343,6 +343,22 @@ class LinkExchange(unittest.TestCase):
         with self.assertRaisesRegex(remote.RemoteError, "port closed"):
             link.send({"op": "state"})
 
+    def test_default_drain_reads_available_data_and_notes_restart(self) -> None:
+        host, device = socket.socketpair()
+        self.addCleanup(host.close)
+        self.addCleanup(device.close)
+        log = io.StringIO()
+        link = remote.Link(host.fileno(), log)
+        device.sendall(b"calendula-os: boot\nremote: ready proto=1 view=home\n")
+        link.drain()
+        self.assertTrue(link.restarted)
+        self.assertEqual(
+            log.getvalue().splitlines(),
+            ["calendula-os: boot", "remote: ready proto=1 view=home"],
+        )
+        # Calling again with nothing queued returns without blocking.
+        link.drain()
+
     def test_device_log_is_kept(self) -> None:
         device = self.device(
             lambda line: ["bench: render x", f"remote: seq={seq_of(line)} ok=1 verb=state {STATE}"]
@@ -391,6 +407,20 @@ class Requests(unittest.TestCase):
         self.assertEqual((reply["ok"], reply["err"]), (0, "host"))
         self.assertIn("unknown button", reply["detail"])
         self.assertEqual(self.device.received, [])
+
+    def test_png_write_errors_return_host_error_reply(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            existing_dir = Path(tmp) / "dir"
+            existing_dir.mkdir()
+            dir_reply = remote.handle(self.device.link(), {"op": "fb", "out": str(existing_dir)})
+            self.assertEqual((dir_reply["ok"], dir_reply["err"]), (0, "host"))
+
+            parent_file = Path(tmp) / "file"
+            parent_file.write_bytes(b"x")
+            file_reply = remote.handle(
+                self.device.link(), {"op": "fb", "out": str(parent_file / "page.png")}
+            )
+            self.assertEqual((file_reply["ok"], file_reply["err"]), (0, "host"))
 
 
 class UartBridge(unittest.TestCase):
@@ -495,6 +525,52 @@ class Session(unittest.TestCase):
         self.assertEqual(stopped, {"ok": 1, "stopped": True})
         self.assertFalse(server.is_alive())
         self.assertEqual(device.received, ["@1 state", "@2 key next"])
+
+    def test_failed_png_write_and_client_disconnect_keep_session_alive(self) -> None:
+        rows = [b"\xf0", b"\x0f"]
+        entered = threading.Event()
+        release = threading.Event()
+
+        def script(line: str) -> list[str]:
+            seq = seq_of(line)
+            if " fb" in line:
+                return frame_lines(seq, rows, 8)
+            if " key " in line:
+                entered.set()
+                release.wait(timeout=2)
+            return [f"remote: seq={seq} ok=1 verb=state {STATE}"]
+
+        device = FakeDevice(script)
+        self.addCleanup(device.close)
+        with tempfile.TemporaryDirectory() as tmp:
+            session = Path(tmp)
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener.bind(str(session / "ctl.sock"))
+            listener.listen(4)
+            server = threading.Thread(
+                target=remote.serve, args=(device.link(), listener, None), daemon=True
+            )
+            server.start()
+            # 1. PNG write failure returns ok=0 err=host without killing serve().
+            bad_out = session / "existing_dir"
+            bad_out.mkdir()
+            bad_reply = remote._request(session, {"op": "fb", "out": str(bad_out)})
+            self.assertEqual((bad_reply["ok"], bad_reply["err"]), (0, "host"))
+            # 2. Client disconnecting before the reply triggers BrokenPipeError in serve().
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            client.connect(str(session / "ctl.sock"))
+            client.sendall((json.dumps({"op": "key", "name": "next"}) + "\n").encode())
+            self.assertTrue(entered.wait(timeout=2))
+            client.close()
+            release.set()
+            # 3. Session is still alive and answers the next command.
+            after = remote._request(session, {"op": "state"})
+            stopped = remote._request(session, {"op": "stop"})
+            server.join(timeout=5)
+            listener.close()
+        self.assertEqual(after["ok"], 1)
+        self.assertEqual(stopped, {"ok": 1, "stopped": True})
+        self.assertFalse(server.is_alive())
 
     def test_no_session_is_reported(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()) as err:

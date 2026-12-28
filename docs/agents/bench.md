@@ -803,9 +803,22 @@ place of `sticky` and leave the flag off:
 ```sh
 BENCH_SCENARIO=remote tools/cargo-s3.sh build --release \
   --no-default-features --features sticky,bench-selftest
-# write the image to the slot the unit runs from, see docs/FLASHING.md, then:
+mkdir -p target/bench
+espflash save-image --chip esp32s3 --flash-size 32mb --flash-mode dio \
+  --flash-freq 80mhz --partition-table partitions-sticky.csv \
+  --target-app-partition app0 --ignore-app-descriptor \
+  fw-s3/target/xtensa-esp32s3-none-elf/release/fw-s3 \
+  target/bench/remote-sticky.bin
+# Flash to app0 (0x90000) or app1 (0x690000); see docs/FLASHING.md for otadata:
+esptool --chip esp32s3 write-flash --flash-mode dio --flash-size 32MB \
+  0x90000 target/bench/remote-sticky.bin
 tools/bench/remote.py start --port /dev/cu.usbmodemXXXX --uart-bridge
 ```
+
+Do not run `tools/build-release.sh` to package this image, as it rebuilds
+without `bench-selftest`. For the X4 Pro, build with `--features
+x4-pro,bench-selftest`, package with `--flash-size 16mb --partition-table
+partitions-x4-pro.csv`, flash to `0x10000`, and omit `--uart-bridge`.
 
 `start` opens the port and keeps it open in a background session, because
 each shell call is its own process and the port would otherwise be opened
@@ -823,7 +836,7 @@ before `bench.py` needs the port.
 | `act <name>` | A logical action, mapped through the saved orientation and front pair, and to a touch action on a touch-first board |
 | `hold <name> <ms>` | A raw key held, with the repeats that board's held key sends |
 | `tap <x> <y> [<ms>]` | A touch contact at frame coordinates, 60 ms unless given. 900 ms is a long press. Touch boards only |
-| `quiet [<ms>]` | Waits until nothing has painted for the window (1500 ms unless given) and the app has nothing in flight |
+| `quiet [<ms>]` | Waits until nothing has painted for the window (1500 ms unless given) and the app has nothing in flight. Has a 60 s ceiling beyond the requested window; on timeout it returns `ok=1, quiet=0` (and the CLI exits 0), so check `quiet=1` before sending the next input or capturing a frame |
 | `fb -o <png>` | Saves the frame the panel was last given, upright, as a PNG |
 
 Names are `power back confirm previous next page-previous page-next`.
@@ -834,9 +847,12 @@ A reply looks like this:
 {"seq": 5, "ok": 1, "verb": "tap", "acted": 1, "settled": 1, "view": "reading", "page": 1, "sel": 0, "depth": 0, "busy": 0, "touch": 1, "t_ms": 11459}
 ```
 
-- **`settled`** is 1 when a render settled after the input. An input first
-  waits for work already in flight, so the settle is the input's own. 0
-  after 8 s means the input changed nothing on screen.
+- **`settled`** is 1 when a render settled within 8 s after the input. An
+  input first waits up to 8 s for work already in flight and is refused with
+  `ok=0, err=busy` (without being injected) if the app is still busy at that
+  deadline. `settled=0` means no settle arrived within 8 s; a render may
+  settle later, so it does not prove the input changed nothing. Check `busy`
+  or send `quiet` before assuming the screen is up to date.
 - **`busy`** is 1 while the app still has a render, a book open or storage
   work in flight. The reader ignores input while a book opens, so after
   opening one send `quiet` before the next input.
@@ -868,7 +884,8 @@ Things to know before relying on it.
 - **Tap coordinates are the frame's**, the same ones as the saved PNG.
   Read a target off the PNG and tap it. The contact goes through the real
   recognizer and hit map, and skips only the panel's raw-to-frame mapping.
-- **`key power` puts the device to sleep.** The reply comes first, with
+- **`key power`, `act power`, `hold power <ms>` (and a Sticky `hold confirm`
+  for at least 405 ms) put the device to sleep.** The reply comes first, with
   `settled=0`. On an X3 or an X4 Pro the port then goes away and the
   session ends, so wake the device and run `start` again.
 - **A Sticky's bridge keeps the port open while the chip sleeps**, so the
@@ -882,8 +899,11 @@ Things to know before relying on it.
   DTR resets the chip. An X3 or an X4 Pro needs DTR up to send anything, so
   leave the flag off there. Without it a Sticky's `start` times out.
 - **The Sticky has three keys.** They send `page-previous`, `page-next`
-  and `confirm`, and a held OK sends `power`. The other names still reach
-  the app, as on any board, but no finger can press them.
+  and `confirm`, and a held OK sends `power`. `hold confirm <ms>` matches
+  that: shorter than 405 ms sends `confirm` on release, and 405 ms or longer
+  sends `power` once (never `confirm`) and replies immediately with
+  `settled=0`. The other names still reach the app, as on any board, but no
+  finger can press them.
 - **The session pings once a minute** so the idle sleep does not arrive
   while an agent is thinking. Pass `--no-keepalive` to `start` when the
   idle sleep is the thing under test.

@@ -46,12 +46,14 @@
 //! remote: seq=8 ok=0 err=bad-argument
 //! ```
 //!
-//! An input waits for work already in flight before it is sent, so
-//! `settled=1` means a render settled after it. `busy=1` says the app still
-//! has a render, a book open or storage work in flight at the reply; the
-//! reader ignores input while a book opens, so send `quiet` first. A `tap`
-//! reply also carries `acted=`: 0 when the contact resolved to no action,
-//! in which case nothing will paint and the reply does not wait.
+//! An input waits up to 8 s for work already in flight and is refused with
+//! `err=busy` (without being injected) if the app is still busy at the
+//! deadline. Once sent, `settled=1` means a render settled within 8 s after
+//! it, and `settled=0` means no settle arrived within 8 s. `busy=1` says the
+//! app still has a render, a book open or storage work in flight at the
+//! reply; the reader ignores input while a book opens, so send `quiet` first.
+//! A `tap` reply also carries `acted=`: 0 when the contact resolved to no
+//! action, in which case nothing will paint and the reply does not wait.
 //!
 //! A frame dump puts one `fb:` line per pixel row ahead of its reply, top
 //! row first, in frame coordinates (the orientation the reader sees):
@@ -70,16 +72,15 @@
 //! there is a gray pixel, and the reply carries `gcrc=` for those rows.
 //! Black hides the gray under it, so a pixel is clear in one plane at most.
 
-#[cfg(feature = "touch-ui")]
 use core::cell::Cell;
 
 use app_core::Button;
-#[cfg(feature = "touch-ui")]
 use critical_section::Mutex;
 use embassy_futures::select::{select, Either};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
+#[cfg(feature = "touch-ui")]
 use portable_atomic::{AtomicU32, Ordering};
 
 use crate::runtime_log;
@@ -609,6 +610,16 @@ pub async fn dump_frame(
     height: usize,
     shade: impl Fn(usize, usize) -> Shade,
 ) -> Option<FrameSummary> {
+    dump_frame_while(seq, width, height, shade, || true).await
+}
+
+async fn dump_frame_while(
+    seq: u16,
+    width: usize,
+    height: usize,
+    shade: impl Fn(usize, usize) -> Shade,
+    keep_going: impl Fn() -> bool,
+) -> Option<FrameSummary> {
     let row_bytes = width.div_ceil(8);
     if row_bytes == 0 || row_bytes > FB_ROW_BYTES_MAX || height == 0 {
         return None;
@@ -616,15 +627,22 @@ pub async fn dump_frame(
     let summary_width = u16::try_from(width).ok()?;
     let summary_height = u16::try_from(height).ok()?;
     let mut has_gray = false;
-    let crc = dump_plane("fb", seq, width, height, |x, y| {
-        let shade = shade(x, y);
-        has_gray |= shade == Shade::Gray;
-        shade != Shade::Black
-    })
-    .await;
+    let crc = dump_plane(
+        "fb",
+        seq,
+        width,
+        height,
+        |x, y| {
+            let shade = shade(x, y);
+            has_gray |= shade == Shade::Gray;
+            shade != Shade::Black
+        },
+        &keep_going,
+    )
+    .await?;
     let gray_crc = if has_gray {
         let not_gray = |x, y| shade(x, y) != Shade::Gray;
-        Some(dump_plane("fg", seq, width, height, not_gray).await)
+        Some(dump_plane("fg", seq, width, height, not_gray, &keep_going).await?)
     } else {
         None
     };
@@ -637,20 +655,25 @@ pub async fn dump_frame(
 }
 
 /// One plane of a dump, a line per row under `tag`, and its CRC-32. `white`
-/// is false for the pixels the plane marks.
+/// is false for the pixels the plane marks. Returns `None` if `keep_going`
+/// becomes false before the plane finishes.
 async fn dump_plane(
     tag: &str,
     seq: u16,
     width: usize,
     height: usize,
     mut white: impl FnMut(usize, usize) -> bool,
-) -> u32 {
+    keep_going: &impl Fn() -> bool,
+) -> Option<u32> {
     let row_bytes = width.div_ceil(8).min(FB_ROW_BYTES_MAX);
     let mut row = [0u8; FB_ROW_BYTES_MAX];
     let mut above = [0u8; FB_ROW_BYTES_MAX];
     let mut text = [0u8; BASE64_ROW_MAX];
     let mut crc = 0;
     for y in 0..height {
+        if !keep_going() {
+            return None;
+        }
         let packed = &mut row[..row_bytes];
         pack_row(packed, width, |x| white(x, y));
         crc = crc32_update(crc, packed);
@@ -663,30 +686,92 @@ async fn dump_plane(
         }
         embassy_futures::yield_now().await;
     }
-    crc
+    Some(crc)
 }
 
-/// The dump the scenario is waiting for: 0 for none, else `seq + 1`.
-static FB_REQUEST: AtomicU32 = AtomicU32::new(0);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrameRequest {
+    seq: u16,
+    generation: u32,
+}
 
-/// Wakes the display task out of its idle wait to serve [`FB_REQUEST`].
+#[derive(Clone, Copy, Debug, Default)]
+struct FrameMailbox {
+    /// Generation of the active request (`0` = none).
+    active_gen: u32,
+    /// Monotonic generation counter (wraps past 0 to 1).
+    next_gen: u32,
+    /// Pending request not yet taken by `serving_frames`.
+    pending: Option<FrameRequest>,
+    /// Completed summary for `active_gen`, if ready.
+    result: Option<(u32, Option<FrameSummary>)>,
+}
+
+static FB_STATE: Mutex<Cell<FrameMailbox>> = Mutex::new(Cell::new(FrameMailbox {
+    active_gen: 0,
+    next_gen: 0,
+    pending: None,
+    result: None,
+}));
+
+/// Wakes the display task out of its idle wait to serve [`FB_STATE`].
 static FB_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
-/// The served dump's summary, or `None` when the frame could not be sent.
-static FB_DONE: Signal<CriticalSectionRawMutex, Option<FrameSummary>> = Signal::new();
+/// Wakes [`frame_dumped`] when [`FrameMailbox::result`] is populated.
+static FB_DONE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 /// Ask the display task for a dump. The scenario then waits on
 /// [`frame_dumped`].
 pub fn request_frame(seq: u16) {
     FB_DONE.reset();
-    FB_REQUEST.store(u32::from(seq) + 1, Ordering::Relaxed);
+    critical_section::with(|cs| {
+        let cell = FB_STATE.borrow(cs);
+        let mut state = cell.get();
+        let mut generation = state.next_gen.wrapping_add(1);
+        if generation == 0 {
+            generation = 1;
+        }
+        state.next_gen = generation;
+        state.active_gen = generation;
+        state.pending = Some(FrameRequest { seq, generation });
+        state.result = None;
+        cell.set(state);
+    });
     FB_WAKE.signal(());
 }
 
-/// Drop a request the display task did not serve, so a late dump cannot
-/// answer a command the host has already been told timed out.
+/// Drop a request the display task did not serve or has not finished, so a
+/// late dump cannot answer a subsequent command.
 pub fn cancel_frame_request() {
-    FB_REQUEST.store(0, Ordering::Relaxed);
+    critical_section::with(|cs| {
+        let cell = FB_STATE.borrow(cs);
+        let mut state = cell.get();
+        state.active_gen = 0;
+        state.pending = None;
+        state.result = None;
+        cell.set(state);
+    });
+}
+
+fn active_frame_generation() -> u32 {
+    critical_section::with(|cs| FB_STATE.borrow(cs).get().active_gen)
+}
+
+fn complete_frame_request(generation: u32, summary: Option<FrameSummary>) {
+    let should_signal = critical_section::with(|cs| {
+        let cell = FB_STATE.borrow(cs);
+        let mut state = cell.get();
+        if generation != 0 && state.active_gen == generation {
+            state.result = Some((generation, summary));
+            cell.set(state);
+            true
+        } else {
+            false
+        }
+    });
+    if should_signal {
+        FB_DONE.signal(());
+    }
 }
 
 /// Runs the display task's idle wait and serves frame dumps meanwhile.
@@ -705,31 +790,56 @@ pub async fn serving_frames<F: core::future::Future>(
         match select(idle.as_mut(), FB_WAKE.wait()).await {
             Either::First(output) => return output,
             Either::Second(()) => {
-                let Some(seq) = take_frame_request() else {
+                let Some(request) = take_frame_request() else {
                     continue;
                 };
                 let summary = if vouched {
-                    dump_frame(seq, width, height, &shade).await
+                    dump_frame_while(request.seq, width, height, &shade, || {
+                        active_frame_generation() == request.generation
+                    })
+                    .await
                 } else {
                     None
                 };
-                FB_DONE.signal(summary);
+                complete_frame_request(request.generation, summary);
             }
         }
     }
 }
 
-fn take_frame_request() -> Option<u16> {
-    let request = FB_REQUEST.swap(0, Ordering::Relaxed);
-    let seq = request
-        .checked_sub(1)
-        .and_then(|seq| u16::try_from(seq).ok())?;
-    Some(seq)
+fn take_frame_request() -> Option<FrameRequest> {
+    critical_section::with(|cs| {
+        let cell = FB_STATE.borrow(cs);
+        let mut state = cell.get();
+        let request = state.pending.take();
+        cell.set(state);
+        request
+    })
 }
 
 /// The summary of the dump [`request_frame`] asked for.
 pub async fn frame_dumped() -> Option<FrameSummary> {
-    FB_DONE.wait().await
+    loop {
+        let ready = critical_section::with(|cs| {
+            let cell = FB_STATE.borrow(cs);
+            let mut state = cell.get();
+            match state.result {
+                Some((generation, summary))
+                    if generation != 0 && generation == state.active_gen =>
+                {
+                    state.result = None;
+                    state.active_gen = 0;
+                    cell.set(state);
+                    Some(summary)
+                }
+                _ => None,
+            }
+        });
+        if let Some(summary) = ready {
+            return summary;
+        }
+        FB_DONE.wait().await;
+    }
 }
 
 #[cfg(test)]
@@ -1009,6 +1119,72 @@ mod tests {
         let plain = embassy_futures::block_on(dump_frame(1, 8, 2, no_gray)).unwrap();
         assert_eq!(plain.crc, summary.crc);
         assert_eq!(plain.gray_crc, None);
+    }
+
+    #[test]
+    fn cancelled_frame_dump_cannot_complete_a_later_request() {
+        use core::cell::Cell;
+        use core::future::Future;
+        use core::task::{Context, Poll, Waker};
+
+        cancel_frame_request();
+        FB_WAKE.reset();
+        FB_DONE.reset();
+
+        let phase = Cell::new(1u8);
+        let rows_for_second = Cell::new(0usize);
+        let shade = |_x, y| {
+            if phase.get() == 1 {
+                if y == 0 {
+                    Shade::Black
+                } else {
+                    Shade::White
+                }
+            } else {
+                rows_for_second.set(rows_for_second.get() + 1);
+                if y == 2 {
+                    Shade::Black
+                } else {
+                    Shade::White
+                }
+            }
+        };
+
+        let mut server = core::pin::pin!(serving_frames(
+            core::future::pending::<()>(),
+            true,
+            8,
+            3,
+            shade,
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+
+        // Start seq 1 and let it emit row 0 and yield.
+        request_frame(1);
+        assert!(matches!(server.as_mut().poll(&mut cx), Poll::Pending));
+
+        // Time out seq 1 and immediately ask for seq 2.
+        cancel_frame_request();
+        phase.set(2);
+        request_frame(2);
+
+        let mut waiter = core::pin::pin!(frame_dumped());
+        let mut result = None;
+        for _ in 0..32 {
+            let _ = server.as_mut().poll(&mut cx);
+            if let Poll::Ready(summary) = waiter.as_mut().poll(&mut cx) {
+                result = Some(summary);
+                break;
+            }
+        }
+
+        let summary = result
+            .expect("seq 2 should complete")
+            .expect("frame summary");
+        assert_eq!(summary.crc, crc32_update(0, &[0xff, 0xff, 0x00]));
+        assert_eq!(summary.gray_crc, None);
+        // 3 rows * 8 pixels sampled for seq 2.
+        assert_eq!(rows_for_second.get(), 24);
     }
 
     #[cfg(feature = "touch-ui")]

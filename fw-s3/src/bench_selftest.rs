@@ -9,10 +9,14 @@ pub use fw_common::bench_selftest::{
 
 #[embassy_executor::task]
 pub async fn run() {
+    #[cfg(feature = "sticky")]
+    let held_key = fw_common::bench_selftest::HeldKey::PressesWithConfirmPower;
+    #[cfg(not(feature = "sticky"))]
+    let held_key = fw_common::bench_selftest::HeldKey::Presses;
     fw_common::bench_selftest::run_with_config(
         fw_common::DisplayOrientation::PortraitButtonsLeft,
         crate::input::log_injected_input,
-        fw_common::bench_selftest::HeldKey::Presses,
+        held_key,
     )
     .await;
 }

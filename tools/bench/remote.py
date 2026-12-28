@@ -275,6 +275,7 @@ class Link:
 
     def lines(self, deadline: float) -> Any:
         """Yield the device's lines until `deadline`, logging each one."""
+        final_poll = False
         while True:
             while b"\n" in self._buffer:
                 raw, self._buffer = self._buffer.split(b"\n", 1)
@@ -285,9 +286,16 @@ class Link:
                 yield line
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return
-            ready, _, _ = select.select([self.fd], [], [], min(remaining, 0.2))
+                if final_poll:
+                    return
+                final_poll = True
+                timeout = 0.0
+            else:
+                timeout = min(remaining, 0.2)
+            ready, _, _ = select.select([self.fd], [], [], timeout)
             if not ready:
+                if final_poll:
+                    return
                 continue
             try:
                 chunk = os.read(self.fd, 65536)
@@ -424,18 +432,18 @@ def handle(link: Link, request: dict[str, Any]) -> dict[str, Any]:
             reply = wait_until_ready(link, READY_TIMEOUT_S)
         else:
             reply = link.send(request)
+        frame = reply.pop("frame", None)
+        if frame is not None:
+            width, height, packed, gray = frame
+            out = Path(request["out"])
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(encode_png(width, height, packed, gray))
+            reply["png"] = str(out)
+            reply["crc"] = f"{reply['crc']:08x}"
+            if "gcrc" in reply:
+                reply["gcrc"] = f"{reply['gcrc']:08x}"
     except (RemoteError, ValueError, OSError) as err:
         return {"ok": 0, "err": "host", "detail": str(err)}
-    frame = reply.pop("frame", None)
-    if frame is not None:
-        width, height, packed, gray = frame
-        out = Path(request["out"])
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_bytes(encode_png(width, height, packed, gray))
-        reply["png"] = str(out)
-        reply["crc"] = f"{reply['crc']:08x}"
-        if "gcrc" in reply:
-            reply["gcrc"] = f"{reply['gcrc']:08x}"
     return reply
 
 
@@ -447,16 +455,30 @@ def serve(link: Link, listener: socket.socket, keepalive: float | None) -> None:
         if link.fd in ready:
             link.drain()
         if listener in ready:
-            client, _ = listener.accept()
-            with client, client.makefile("rw") as stream:
-                try:
-                    request = json.loads(stream.readline())
-                except ValueError:
-                    continue
-                if request.get("op") == "stop":
-                    stream.write(json.dumps({"ok": 1, "stopped": True}) + "\n")
+            try:
+                client, _ = listener.accept()
+            except OSError:
+                continue
+            stop = False
+            try:
+                with client, client.makefile("rw") as stream:
+                    try:
+                        request = json.loads(stream.readline())
+                    except ValueError:
+                        continue
+                    if request.get("op") == "stop":
+                        stop = True
+                        stream.write(json.dumps({"ok": 1, "stopped": True}) + "\n")
+                        stream.flush()
+                    else:
+                        stream.write(json.dumps(handle(link, request)) + "\n")
+                        stream.flush()
+            except OSError:
+                if stop:
                     return
-                stream.write(json.dumps(handle(link, request)) + "\n")
+                continue
+            if stop:
+                return
             last_command = time.monotonic()
         elif keepalive is not None and time.monotonic() - last_command >= keepalive:
             # Push the firmware's idle sleep out while an agent thinks. A

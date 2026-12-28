@@ -180,11 +180,14 @@ async fn run_inner(
             step_repaint_deadline = None;
         }
 
-        let nothing_in_flight = !rendering
-            && !render_pending
-            && pending_storage.is_empty()
-            && opening_book.is_none()
-            && !suppress_input_until_open_settled;
+        let nothing_in_flight = app_nothing_in_flight(
+            rendering,
+            render_pending,
+            pending_storage.is_empty(),
+            opening_book,
+            suppress_input_until_open_settled,
+            chapter_touch_fence.is_active(),
+        );
         #[cfg(feature = "bench-selftest")]
         crate::bench_selftest::note_app_busy(!nothing_in_flight);
 
@@ -1295,8 +1298,23 @@ struct ChapterTouchFence {
     pending_request: Option<u32>,
 }
 
+fn app_nothing_in_flight(
+    rendering: bool,
+    render_pending: bool,
+    parked_storage_empty: bool,
+    opening_book: Option<u32>,
+    suppress_input_until_open_settled: bool,
+    chapter_fence_active: bool,
+) -> bool {
+    !rendering
+        && !render_pending
+        && parked_storage_empty
+        && opening_book.is_none()
+        && !suppress_input_until_open_settled
+        && !chapter_fence_active
+}
+
 impl ChapterTouchFence {
-    #[cfg(feature = "touch-ui")]
     const fn is_active(&self) -> bool {
         self.pending_request.is_some()
     }
@@ -1390,6 +1408,53 @@ impl ChapterTouchFence {
             self.pending_request = None;
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pending_chapter_list_keeps_app_busy_until_loaded() {
+    let mut state = ReaderState::boot();
+    state.view = AppView::Chapters;
+    let mut fence = ChapterTouchFence::default();
+    let load_cmd = StorageCommand::LoadChapters {
+        request_id: 11,
+        book_id: state.book_id,
+        index: 0,
+        catalog_epoch: None,
+    };
+    let dispatch = open_dispatch_for_chapters(&load_cmd, 11, StorageDispatch::Sent);
+    fence.on_transition(state.view, dispatch.pending_chapters_request);
+    assert!(fence.is_active());
+    assert!(!app_nothing_in_flight(
+        false,
+        false,
+        true,
+        None,
+        false,
+        fence.is_active(),
+    ));
+
+    let loaded = crate::LibraryEvent::ChaptersLoaded {
+        request_id: 11,
+        book_id: state.book_id,
+        pages: 10,
+        complete: true,
+        chapters: 2,
+        current_chapter: 0,
+        chapter_pages: [0; app_core::MAX_SD_CHAPTERS],
+        chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+        layout_stamp: None,
+    };
+    fence.on_library_event(state.view, state.book_id, &loaded, true);
+    assert!(!fence.is_active());
+    assert!(app_nothing_in_flight(
+        false,
+        false,
+        true,
+        None,
+        false,
+        fence.is_active(),
+    ));
 }
 
 #[cfg(test)]
