@@ -16176,7 +16176,8 @@ mod tests {
         );
         planner.record_render_showing(picture, RefreshMode::Full, true);
 
-        // A 1-bit page after it cleans. A gray page turns as any other does.
+        // A 1-bit page after a picture page takes the clean. A gray page turns
+        // as any other does.
         state.page = 2;
         let after = state.render_request(RenderKind::Page);
         assert_eq!(planner.mode_for_frame(after, false), RefreshMode::FastClean);
