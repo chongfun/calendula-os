@@ -2581,7 +2581,7 @@ fn apply_deferred_frontlight_restore(
 }
 
 #[cfg(feature = "touch-ui")]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Persists a finalized edge-slide or track value into state, storage, and repaint sinks.
 fn commit_edge_slide_finalization(
     state: &mut ReaderState,
     session_active: bool,
