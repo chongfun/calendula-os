@@ -867,7 +867,10 @@ faces, and logs over UART0 because its USB port is a UART bridge.
 
 The motion sensor (LSM6DS3TR-C, I2C1) keeps its supply in deep sleep, and only a
 loss of power resets it. Nothing here uses it, so `InputHardware::init` turns it
-off at every boot and logs what it found as `s3-imu:`.
+off at every boot and logs what it found as `s3-imu:`. Its interrupt pin (GPIO7)
+rests at ground by default, against a 10K pull-up to that same supply.
+`lsm6ds3::power_down` makes the pin active low and open drain, so it lets go of the
+line. The gauge's alert output shares it.
 
 ### The Sticky's touch controller
 
@@ -933,8 +936,8 @@ and from this board's own write direction. The owner checked it by hand on a
 release build of b674ec26, in `PortraitButtonsLeft` on USB power. The four corners,
 the edge midpoints, four swipes, the footer, Back, a list row, page turns by tap
 and swipe, and a center tap all did the right thing, without an error or a contact
-that nobody made. Both landscape holds rest on host tests, and nobody has tried
-touch on battery.
+that nobody made. On a release build of 6d0fde76 the owner turned pages in portrait
+and in both landscape holds, and each of the 44 logged swipes turned one page.
 
 A `serial-log` build writes `s3-touch:` lines after it has sent the action, since
 a print blocks. A contact gets one line when it starts and one for its gesture
@@ -1008,9 +1011,10 @@ lifts them. The check of the running slot above ensures that. A reset through EN
 Holding Down and OK during a boot or a wake selects slot 0. By the time the keys
 are read, `reconcile` has already run, so stock firmware starts with nothing held.
 
-The timer wake and one wake with the key were tested on USB power, before the
-release wait, the slot check and the card detect change. Sleeping on battery has
-not been tested.
+The `deep-sleep` bench scenario passed ten timer wakes on USB power. The OK key has
+woken the reader from an idle and a requested sleep, and the reader has slept on
+battery for a day. With the motion sensor off, sleep draws about 0.40 mA by the
+gauge's charge counter. #584 tracks what is left of that.
 
 ### The Sticky's panel and the bus it shares
 
@@ -1034,10 +1038,9 @@ it and the SD driver against a model of the card
 
 On a Sticky, an earlier build of this code identified two cards, read raw blocks,
 refreshed the panel four times inside one session, and wrote and read back a
-file. Later builds scanned a library and turned pages. The wait limit, the
-refusal and the switch handling below have not run on one yet. Pulling a card
-while idle or during a scan, an upload over Wi-Fi, and an update from the card
-have not been tested either.
+file. Later builds scanned a library, turned pages and took a book over Wi-Fi. A
+card that does not answer, a card pulled while idle or during a scan, and an
+update from the card have not been tested.
 
 - The card identifies at 400 kHz and moves data at 20 MHz. Every way out of a
   session deselects the card and puts the panel's 10 MHz back.
@@ -1511,8 +1514,8 @@ The desktop emulator has no card, so a scenario stands in for the cover file:
 8-bit gray PNG from 48x48 to 448x720, made into the four sizes with the
 firmware's scaler and ditherer), and `book_title` and `book_author` give them labels.
 It takes the firmware's refresh for a frame that shows the cover
-(`RefreshPlanner::mode_for_cover_frame`), so the cover scenarios check that
-the cover comes onto the glass on a full refresh. The web emulator shows no
+(`RefreshPlanner::mode_for_cover_frame`), so the cover scenarios check the
+refresh the cover comes onto the glass with. The web emulator shows no
 covers.
 
 A touch Library row marks the book the reader has open with a bar in the left
@@ -2984,7 +2987,8 @@ lines the same way. A frame that shows a picture, an image block, takes the
 full refresh (`RefreshPlanner::mode_for_frame`): a halftone is a field of
 isolated pixels, and the one-flicker clean left the text it replaced
 ghosted over it on the X3. The frame after it takes the clean, which is
-enough to keep the halftone's ghost out of the text. Images inside lines
+enough to keep the halftone's ghost out of the text. A gray page on the X4 Pro
+is the exception and takes a normal turn (see Gray faces). Images inside lines
 (symbols set as images, initials) are too small to ghost and keep the
 ordinary refresh, though not the X4's shortened quick turn.
 
@@ -3128,13 +3132,18 @@ cover. The wake path draws the sleep screen the same way before it compares
 the frame with the sleep marker's digest, so a sleep screen with a cover is
 still recognized.
 
-A dithered cover is a picture to the refresh planner, as an image block on a
-page is (see Pictures). The frame that brings the cover onto the glass takes
-the full refresh (`RefreshPlanner::mode_for_cover_frame`), and the display
-tasks count it as a frame that shows images, which keeps the X4's quick turn
-away from it. A Home that repaints over the cover it already shows, as when
-the selection moves, changes none of the cover's pixels and keeps the mode it
-would take without one.
+A dithered cover is a picture, as an image block on a page is (see Pictures),
+but Home takes the same refresh with a cover as without one
+(`RefreshPlanner::mode_for_cover_frame`). Coming from another view that is the
+one-flicker clean, 0.5 s on the X3. The full refresh a picture page takes costs
+1.7 s there, which is slow for a screen the reader passes through on the way
+to Settings or the Library. The clean can leave a trace of the text it
+replaces in the cover's dots, and the next full refresh clears it. A Home that
+repaints over the cover it already shows, as when the selection moves, takes a
+fast diff. A cover that arrives over a Home drawn without one, as when a
+wireless session ends, takes the clean, since the layout moves. The display tasks still count a cover frame as one that shows
+images, which keeps the X4's quick turn away from it, and the frame after it
+cleans as the frame after a picture page does.
 
 ### Gray faces
 
@@ -3167,6 +3176,11 @@ Without PSRAM or with another panel, no plane is attached and text is 1-bit.
 Gray turns leave a light residue, so after eight fast turns one cleans under every
 refresh policy (`RefreshPlanner::mode_for_gray`). The gray tables are in
 `display/src/epd/uc8279_text.rs`.
+
+A gray page after a picture page takes a normal turn
+(`RefreshPlanner::mode_for_gray_frame`), where a 1-bit page takes the clean.
+The gray clean inverts the whole page for 812 ms against 453 ms for a normal
+turn, and the normal turn showed no ghost of the picture on the X4 Pro.
 
 ### Outline fonts
 

@@ -13,8 +13,8 @@ use esp_hal::gpio::{
 use esp_hal::i2c::master::{BusTimeout, Config as I2cConfig, I2c};
 use esp_hal::peripherals::{
     Peripherals, DMA_CH0, FROM_CPU_INTR2, GPIO0, GPIO1, GPIO11, GPIO12, GPIO13, GPIO14, GPIO15,
-    GPIO16, GPIO17, GPIO18, GPIO4, GPIO40, GPIO5, GPIO6, GPIO8, GPIO9, I2C1, LPWR, PSRAM, SHA,
-    SPI2, TIMG0, TIMG1, WIFI,
+    GPIO16, GPIO17, GPIO18, GPIO4, GPIO40, GPIO5, GPIO6, GPIO7, GPIO8, GPIO9, I2C1, LPWR, PSRAM,
+    SHA, SPI2, TIMG0, TIMG1, WIFI,
 };
 use esp_hal::spi;
 use esp_hal::spi::master::{Config as SpiConfig, Spi};
@@ -138,7 +138,9 @@ fn spi_config(hz: u32) -> SpiConfig {
 /// GPIO0 is also the boot strap, which the USB bridge can pull low.
 const I2C_SCL_PIN: u8 = 0;
 const I2C_SDA_PIN: u8 = 1;
-/// Interrupt line of the gauge and the motion sensor. Nothing here reads it.
+/// Interrupt line of the gauge and the motion sensor. A 10K resistor pulls it up to
+/// a supply that stays on in sleep, so whatever holds it low costs 0.33 mA. Boot
+/// logs its level, and nothing else reads it.
 const SENSOR_INT_PIN: u8 = 7;
 
 // --- Touch controller on I2C0 (GT911 0x5D or 0x14) ---
@@ -209,6 +211,7 @@ struct SensorPins {
     sda: GPIO1<'static>,
     charge_state: GPIO40<'static>,
     external_power: GPIO9<'static>,
+    int: GPIO7<'static>,
 }
 
 pub struct BoardBoot {
@@ -258,6 +261,7 @@ pub fn early_boot(p: Peripherals) -> (BoardBoot, EarlyPeripherals) {
             sda: p.GPIO1,
             charge_state: p.GPIO40,
             external_power: p.GPIO9,
+            int: p.GPIO7,
         },
         touch: touch::TouchPins {
             i2c0: p.I2C0,
@@ -386,6 +390,7 @@ impl BoardBoot {
         assert_eq!(pins.sda.number(), I2C_SDA_PIN);
         assert_eq!(pins.charge_state.number(), CHARGE_STATE_PIN);
         assert_eq!(pins.external_power.number(), EXTERNAL_POWER_PIN);
+        assert_eq!(pins.int.number(), SENSOR_INT_PIN);
         let i2c = I2c::new(
             pins.i2c1,
             I2cConfig::default()
@@ -399,6 +404,7 @@ impl BoardBoot {
         let pull_up = InputConfig::default().with_pull(Pull::Up);
         let input = InputHardware {
             i2c,
+            sensor_int: Input::new(pins.int, InputConfig::default()),
             touch: touch::TouchHardware::new(self.touch),
             key_up: self.key_up,
             key_down: self.key_down,
@@ -476,6 +482,7 @@ impl PowerPins {
 
 pub struct InputHardware {
     i2c: I2c<'static, Blocking>,
+    sensor_int: Input<'static>,
     touch: touch::TouchHardware,
     key_up: Input<'static>,
     key_down: Input<'static>,
@@ -500,12 +507,15 @@ impl InputHardware {
         );
         let clock = BoardClock::init(&mut i2c).await;
         // Its supply stays on in deep sleep, and other firmware can have left it
-        // running.
+        // running. Its interrupt pin rests low until this releases it.
+        let int_was_high = self.sensor_int.is_high();
         let motion = lsm6ds3::power_down(&mut i2c, lsm6ds3::DEFAULT_ADDR).await;
         esp_println::println!(
-            "s3-imu: lsm6ds3 was_running={:?} found={:x?}",
+            "s3-imu: lsm6ds3 was_running={:?} found={:x?} int_high={}->{}",
             motion.map(lsm6ds3::Found::was_running).ok(),
             motion,
+            int_was_high,
+            self.sensor_int.is_high(),
         );
 
         let gauge = Bq27220::new(&mut i2c).read().await;
