@@ -79,6 +79,11 @@ Read the numbers with two things in mind.
   whatever the first row offers. A capture meant to compare against the
   11.7 MB baseline book needs that book on the card and reachable, exactly
   as a hand-driven one does.
+- **So does the card's format.** Compare storage figures only within one card
+  and one format. On the X3 the same card saved a place in 39 ms at 16 KB
+  clusters and 46 ms at 32 KB. Format a bench card as the README's
+  "Preparing an SD card" section shows, and note the cluster size with any
+  storage figure you record.
 
 A measured example, X3, 50 turns, nobody touching the device:
 

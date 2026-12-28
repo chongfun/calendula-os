@@ -170,6 +170,46 @@ with more than one controller as well. Its firmware picks the SSD1677, UC8179
 or UC8279 driver from the same probe at boot. The UC8179 driver follows a
 recorded command sequence and has not been tried on a UC8179 unit.
 
+## Preparing an SD card
+
+Format the card as FAT32 on an MBR partition map, with 16 KB clusters.
+
+- **FAT32 and MBR are required.** The reader opens the first partition of an
+  MBR card as FAT32 or FAT16. It cannot open exFAT, which most cards above
+  32 GB ship with, or a card with a GUID partition map.
+- **16 KB clusters are a recommendation.** On the X3, two cards ran the
+  `storage-cache` bench at 16 KB and at 32 KB clusters. At 16 KB both saved a
+  reading place and opened books as fast or faster. Page turns did not change.
+  Smaller clusters have not been measured.
+
+On macOS, formatting erases the card, so check the disk number first:
+
+```sh
+diskutil list external
+diskutil eraseDisk FAT32 BOOKS MBRFormat /dev/diskN
+diskutil info /dev/diskNs1 | grep 'Allocation Block Size'
+```
+
+A card of 32 GB comes out at 16384 bytes, which is 16 KB. A 64 GB card comes
+out at 32768, and two more steps bring it to 16 KB:
+
+```sh
+diskutil unmountDisk /dev/diskN
+sudo newfs_msdos -F 32 -c 32 -v BOOKS /dev/rdiskNs1
+diskutil mountDisk /dev/diskN
+```
+
+`-c 32` asks for 32 sectors of 512 bytes in a cluster. The volume name can be
+up to 11 uppercase characters.
+
+On Linux, make an MBR partition table with one FAT32 partition, then run
+`sudo mkfs.vfat -F 32 -s 32 -n BOOKS /dev/sdX1`. On Windows, choose FAT32 with
+an allocation unit size of 16 kilobytes.
+
+When you move a library to a new card, copy the `READER` folder along with the
+books. It holds each book's cache and reading place, the book titles, and any
+custom fonts.
+
 ## Development
 
 Install Rust with `rustup`. `rust-toolchain.toml` pins the compiler release
