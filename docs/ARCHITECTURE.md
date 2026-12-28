@@ -867,7 +867,10 @@ faces, and logs over UART0 because its USB port is a UART bridge.
 
 The motion sensor (LSM6DS3TR-C, I2C1) keeps its supply in deep sleep, and only a
 loss of power resets it. Nothing here uses it, so `InputHardware::init` turns it
-off at every boot and logs what it found as `s3-imu:`.
+off at every boot and logs what it found as `s3-imu:`. Its interrupt pin (GPIO7)
+rests at ground by default, against a 10K pull-up to that same supply.
+`lsm6ds3::power_down` makes the pin active low and open drain, so it lets go of the
+line. The gauge's alert output shares it.
 
 ### The Sticky's touch controller
 
