@@ -3079,7 +3079,8 @@ one-flicker clean, 0.5 s on the X3. The full refresh a picture page takes costs
 to Settings or the Library. The clean can leave a trace of the text it
 replaces in the cover's dots, and the next full refresh clears it. A Home that
 repaints over the cover it already shows, as when the selection moves, takes a
-fast diff. The display tasks still count a cover frame as one that shows
+fast diff. A cover that arrives over a Home drawn without one, as when a
+wireless session ends, takes the clean, since the layout moves. The display tasks still count a cover frame as one that shows
 images, which keeps the X4's quick turn away from it, and the frame after it
 cleans as the frame after a picture page does.
 

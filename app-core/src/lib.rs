@@ -723,8 +723,16 @@ impl RefreshPlanner {
     /// Returns the refresh mode for a Home that shows its book's cover. The cover is a picture,
     /// but Home takes [`Self::mode_for`]'s answer with or without one. The full refresh a picture
     /// page takes costs 1.7 s on the X3 where the clean costs 0.5 s, and Home is passed through.
+    /// The one exception is a cover that arrives over a Home drawn without it, which cleans.
     pub fn mode_for_cover_frame(&self, request: RenderRequest) -> RefreshMode {
-        self.mode_for(request)
+        let mode = self.mode_for(request);
+        // The cover moves the whole layout, which a fast diff would leave
+        // ghosted.
+        if mode == RefreshMode::Fast && !self.last_showed_picture {
+            RefreshMode::FastClean
+        } else {
+            mode
+        }
     }
 
     /// The mode for a frame with gray text, given [`Self::mode_for_frame`]'s
@@ -15051,6 +15059,13 @@ mod tests {
         assert_eq!(planner.mode_for_frame(moved, false), RefreshMode::FastClean);
         assert_eq!(planner.mode_for_cover_frame(moved), RefreshMode::Fast);
         planner.record_render_showing(moved, RefreshMode::Fast, true);
+
+        // A Home drawn without its cover, as during a wireless session, has
+        // another layout. The cover that arrives over it cleans.
+        let mut bare = planner;
+        bare.record_render_showing(moved, RefreshMode::Fast, false);
+        assert_eq!(bare.mode_for_frame(moved, false), RefreshMode::Fast);
+        assert_eq!(bare.mode_for_cover_frame(moved), RefreshMode::FastClean);
 
         // Turned to another hold, the cover stands somewhere else and the
         // whole frame is redrawn, which cleans.
