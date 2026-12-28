@@ -720,9 +720,9 @@ impl RefreshPlanner {
         }
     }
 
-    /// The mode for a Home that shows its book's cover. The cover is a picture, but Home takes
-    /// [`Self::mode_for`]'s answer with or without one: the full refresh a picture page takes
-    /// costs 1.7 s on the X3 where the clean costs 0.5 s, and Home is a screen passed through.
+    /// Returns the refresh mode for a Home that shows its book's cover. The cover is a picture,
+    /// but Home takes [`Self::mode_for`]'s answer with or without one. The full refresh a picture
+    /// page takes costs 1.7 s on the X3 where the clean costs 0.5 s, and Home is passed through.
     pub fn mode_for_cover_frame(&self, request: RenderRequest) -> RefreshMode {
         self.mode_for(request)
     }
