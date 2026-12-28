@@ -16191,7 +16191,8 @@ mod tests {
             planner.mode_for_gray_frame(home, false),
             RefreshMode::FastClean
         );
-        for _ in 0..DEFAULT_FULL_REFRESH_INTERVAL {
+        for _ in 1..DEFAULT_FULL_REFRESH_INTERVAL {
+            assert_eq!(planner.mode_for_gray_frame(after, false), RefreshMode::Fast);
             planner.record_render_showing(after, RefreshMode::Fast, false);
         }
         assert_eq!(
