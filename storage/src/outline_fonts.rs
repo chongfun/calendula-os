@@ -15,7 +15,8 @@ use core::fmt::Write as _;
 use core::ops::ControlFlow;
 
 use display::font::{
-    style_from_marker_code, FontFamily, FontSize, FontStyle, FontWeight, StyledChars, STYLE_MARKER,
+    style_from_marker_code, FontFamily, FontSize, FontStyle, FontWeight, StyledChars, TypeSettings,
+    STYLE_MARKER,
 };
 use display::gray::GrayGlyph;
 use embedded_sdmmc::{BlockDevice, Directory, LfnBuffer, Mode, ShortFileName, TimeSource};
@@ -83,6 +84,15 @@ pub struct Want {
 }
 
 impl Want {
+    /// Samples are in the regular style.
+    fn of_sample(settings: TypeSettings) -> Self {
+        Self {
+            size: settings.size,
+            weight: settings.weight,
+            style: FontStyle::Regular,
+        }
+    }
+
     fn px(self) -> u8 {
         match self.size {
             FontSize::Small => FONT_PACK_SIZE_SMALL,
@@ -293,8 +303,21 @@ impl Family {
 
     /// The font that stands in for a style, out of those `shelf` can draw.
     fn closest(&self, shelf: &Shelf, want: Want) -> Option<(&FontOnCard, Style)> {
+        self.closest_without(shelf, &[], want)
+    }
+
+    /// As [`Self::closest`], also skipping candidate refusals not yet applied to `shelf`.
+    fn closest_without(
+        &self,
+        shelf: &Shelf,
+        refused: &[u64],
+        want: Want,
+    ) -> Option<(&FontOnCard, Style)> {
         let fonts = self.fonts.iter();
-        let mut usable = fonts.filter(|font| !shelf.is_unusable(font.header.identity));
+        let mut usable = fonts.filter(|font| {
+            let id = font.header.identity;
+            !shelf.is_unusable(id) && !refused.contains(&id)
+        });
         let headers = usable.clone().map(|font| font.header);
         let (at, weight) = closest(headers, want.weight(), want.italic())?;
         let font = usable.nth(at)?;
@@ -562,14 +585,8 @@ impl OutlineFonts {
         }
         let mut faces = [FontPackFaceRecord::EMPTY; 4];
         for (face, want) in faces.iter_mut().zip(layout.wants()) {
-            let tables = loop {
-                unsaved |= self.held_tables(family, want).is_none();
-                match self.tables_for(card, family, want) {
-                    // The shelf knows the file now, so another one is next.
-                    Err(Refused::Unusable) if self.stand_in(family, want).is_some() => {}
-                    tables => break tables?,
-                }
-            };
+            unsaved |= self.held_tables(family, want).is_none();
+            let tables = self.tables_for(card, family, want)?;
             *face = tables.face();
             self.keep(tables);
         }
@@ -580,11 +597,69 @@ impl OutlineFonts {
         Ok(faces)
     }
 
+    /// Makes a sample of a style ready to draw, before the book is laid out in
+    /// it. The widths and letters of the open book stay, and nothing is saved.
+    /// Needs as much stack as [`Self::prepare`].
+    #[inline(never)]
+    fn prepare_sample(
+        &mut self,
+        card: &mut impl Card,
+        family: usize,
+        want: Want,
+        text: &str,
+    ) -> Result<(), Refused> {
+        let layout = Layout {
+            family: self.families.get(family).ok_or(Refused::Unusable)?.identity,
+            size: want.size,
+            weight: want.weight,
+        };
+        (self.watch)(true);
+        if self.held_tables(family, want).is_none() {
+            self.load_measures(card, family, layout);
+        }
+        let Some((_, drawn)) = self.stand_in(family, want) else {
+            (self.watch)(false);
+            return Err(Refused::Unusable);
+        };
+        self.shelf.begin_sample(drawn, want.px());
+        let ready = self.make_sample_letters(card, family, layout, want, drawn, text);
+        self.shelf.end_sample();
+        (self.watch)(false);
+        ready
+    }
+
+    fn make_sample_letters(
+        &mut self,
+        card: &mut impl Card,
+        family: usize,
+        layout: Layout,
+        want: Want,
+        drawn: Style,
+        text: &str,
+    ) -> Result<(), Refused> {
+        if !self.shelf.holds(drawn, want.px()) {
+            self.load_letters(card, family, layout, Some(drawn));
+        }
+        let tables = self.tables_for(card, family, want)?;
+        self.keep(tables);
+        // The question mark stands in for what the font lacks.
+        let text = text.chars().map(drawn_character).chain(['?']);
+        self.draw_letters(card, family, want, text, &mut || true)
+    }
+
     fn keep(&mut self, tables: Tables) {
         self.tables
             .retain(|held| (held.family, held.want) != (tables.family, tables.want));
         if self.tables.len() == MAX_TABLES {
-            self.tables.remove(0);
+            // Those of the open book stay while samples come and go.
+            let of_the_book = |held: &Tables| {
+                let want = held.want;
+                self.layout.is_some_and(|book| {
+                    (book.family, book.size, book.weight) == (held.family, want.size, want.weight)
+                })
+            };
+            let oldest = self.tables.iter().position(|held| !of_the_book(held));
+            self.tables.remove(oldest.unwrap_or(0));
         }
         self.tables.push(tables);
     }
@@ -602,20 +677,38 @@ impl OutlineFonts {
     /// whether that includes the measures.
     #[inline(never)]
     fn restore(&mut self, card: &mut impl Card, family: usize, layout: Layout) -> bool {
-        let key = self.key(layout);
-        let mut has_measures = false;
-        if let Some(saved) = saved_fonts::load(card, key, Kind::Measures) {
-            has_measures = self.restore_measures(family, layout, &saved).is_some();
-            if !has_measures {
-                slog!("font: saved measures do not fit");
-            }
-        }
-        if let Some(saved) = saved_fonts::load(card, key, Kind::Letters) {
-            if self.restore_letters(family, layout, &saved).is_none() {
-                slog!("font: saved letters do not fit");
-            }
-        }
+        let has_measures = self.load_measures(card, family, layout);
+        self.load_letters(card, family, layout, None);
         has_measures
+    }
+
+    fn load_measures(&mut self, card: &mut impl Card, family: usize, layout: Layout) -> bool {
+        let Some(saved) = saved_fonts::load(card, self.key(layout), Kind::Measures) else {
+            return false;
+        };
+        let fit = self.restore_measures(family, layout, &saved).is_some();
+        if !fit {
+            slog!("font: saved measures do not fit");
+        }
+        fit
+    }
+
+    /// Takes the letters of all four styles, or only those of one.
+    fn load_letters(
+        &mut self,
+        card: &mut impl Card,
+        family: usize,
+        layout: Layout,
+        only: Option<Style>,
+    ) {
+        let Some(saved) = saved_fonts::load(card, self.key(layout), Kind::Letters) else {
+            return;
+        };
+        let (px, mut styles) = self.drawn_styles(family, layout);
+        styles.retain(|style| only.is_none_or(|only| *style == only));
+        if self.restore_letters(layout, px, &styles, &saved).is_none() {
+            slog!("font: saved letters do not fit");
+        }
     }
 
     /// The files that turned out not to be fonts, then for each style the place
@@ -655,10 +748,22 @@ impl OutlineFonts {
     }
 
     fn restore_measures(&mut self, family: usize, layout: Layout, saved: &[u8]) -> Option<()> {
+        let target = self.families.get(family)?;
         let mut saved = Fields(saved);
-        for _ in 0..saved.u8()? {
+        let count = usize::from(saved.u8()?);
+        let mut refused = Vec::new();
+        for _ in 0..count {
             let file = saved.u64()?;
-            self.shelf.refuse(file);
+            if !target.fonts.iter().any(|font| font.header.identity == file) {
+                return None;
+            }
+            // Do not refuse a font already proven usable in this session.
+            if self.shelf.is_loaded(file)
+                || self.tables.iter().any(|tables| tables.drawn.file == file)
+            {
+                return None;
+            }
+            refused.push(file);
         }
         let places: [u8; 4] = saved.bytes(4)?.try_into().ok()?;
         let mut distinct = Vec::new();
@@ -669,7 +774,7 @@ impl OutlineFonts {
         let mut found = Vec::new();
         for (want, at) in layout.wants().into_iter().zip(places) {
             let tables: &Tables = distinct.get(usize::from(at))?;
-            let (_, drawn) = self.stand_in(family, want)?;
+            let (_, drawn) = target.closest_without(&self.shelf, &refused, want)?;
             if drawn != tables.drawn {
                 return None;
             }
@@ -677,6 +782,9 @@ impl OutlineFonts {
                 want,
                 ..tables.clone()
             });
+        }
+        for file in refused {
+            self.shelf.refuse(file);
         }
         found.into_iter().for_each(|tables| self.keep(tables));
         Some(())
@@ -724,8 +832,13 @@ impl OutlineFonts {
         }
     }
 
-    fn restore_letters(&mut self, family: usize, layout: Layout, saved: &[u8]) -> Option<()> {
-        let (px, styles) = self.drawn_styles(family, layout);
+    fn restore_letters(
+        &mut self,
+        layout: Layout,
+        px: u8,
+        styles: &[Style],
+        saved: &[u8],
+    ) -> Option<()> {
         let mut saved = Fields(saved);
         while !saved.0.is_empty() {
             let style = Style {
@@ -775,6 +888,21 @@ impl OutlineFonts {
         family: usize,
         want: Want,
     ) -> Result<Tables, Refused> {
+        loop {
+            match self.measure_style(card, family, want) {
+                // The shelf knows the file now, so another one is next.
+                Err(Refused::Unusable) if self.stand_in(family, want).is_some() => {}
+                tables => return tables,
+            }
+        }
+    }
+
+    fn measure_style(
+        &mut self,
+        card: &mut impl Card,
+        family: usize,
+        want: Want,
+    ) -> Result<Tables, Refused> {
         // A style the family lacks is often one that is measured already.
         if let Some(held) = self.held_tables(family, want) {
             return Ok(Tables {
@@ -809,6 +937,20 @@ impl OutlineFonts {
         text: impl Iterator<Item = char>,
         go_on: &mut dyn FnMut() -> bool,
     ) -> Result<(), Refused> {
+        (self.watch)(true);
+        let drawn = self.draw_letters(card, family, want, text, go_on);
+        (self.watch)(false);
+        drawn
+    }
+
+    fn draw_letters(
+        &mut self,
+        card: &mut impl Card,
+        family: usize,
+        want: Want,
+        text: impl Iterator<Item = char>,
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Result<(), Refused> {
         let family = self.families.get(family).ok_or(Refused::Unusable)?;
         let (font, style) = family.closest(&self.shelf, want).ok_or(Refused::Unusable)?;
         let mut source = OneFile {
@@ -818,9 +960,7 @@ impl OutlineFonts {
             go_on,
         };
         let was_loaded = self.shelf.is_loaded(style.file);
-        (self.watch)(true);
         let drawn = self.shelf.prepare(style, want.px(), text, &mut source);
-        (self.watch)(false);
         if !was_loaded && self.shelf.is_loaded(style.file) {
             // Letters that were passed over for want of the file can be drawn.
             self.drawn_ahead = 0;
@@ -914,7 +1054,7 @@ impl PackReader for TableReader<'_> {
     }
 }
 
-/// The family the reader's layout is set in.
+/// The family text is set in, for a page or a sample.
 pub(crate) struct LayoutFace<'a> {
     fonts: &'a OutlineFonts,
     family: usize,
@@ -925,7 +1065,15 @@ pub(crate) fn layout_face<'a>(
     fonts: Option<&'a OutlineFonts>,
     source: &ReaderStore,
 ) -> Option<LayoutFace<'a>> {
-    let settings = source.type_settings();
+    face_in(fonts, source, source.type_settings())
+}
+
+/// [`layout_face`] for settings the book need not be laid out in.
+pub(crate) fn face_in<'a>(
+    fonts: Option<&'a OutlineFonts>,
+    source: &ReaderStore,
+    settings: TypeSettings,
+) -> Option<LayoutFace<'a>> {
     if settings.family != FontFamily::Custom {
         return None;
     }
@@ -935,6 +1083,17 @@ pub(crate) fn layout_face<'a>(
 }
 
 impl LayoutFace<'_> {
+    /// The record of a style that [`prepare_sample`] has measured.
+    pub(crate) fn sample_face(&self, settings: TypeSettings) -> Option<FontPackFaceRecord> {
+        let key = (
+            self.fonts.families[self.family].identity,
+            Want::of_sample(settings),
+        );
+        let mut tables = self.fonts.tables.iter();
+        let tables = tables.find(|tables| (tables.family, tables.want) == key)?;
+        Some(tables.face())
+    }
+
     fn tables(&self) -> TableReader<'_> {
         TableReader {
             tables: &self.fonts.tables,
@@ -951,6 +1110,8 @@ impl PackSource for LayoutFace<'_> {
 }
 
 impl FaceFile for LayoutFace<'_> {
+    const LINES_MAY_TOUCH: bool = true;
+
     fn key(&self, size: FontSize, weight: FontWeight, style: FontStyle) -> (u8, u8) {
         let want = Want {
             size,
@@ -1027,6 +1188,28 @@ pub(crate) fn load_layout_family(
     true
 }
 
+/// Makes a sample of `settings` ready, when they are for a family. Call it as
+/// [`prepare_page`].
+#[inline(never)]
+pub(crate) fn prepare_sample(
+    card: &mut impl Card,
+    source: &ReaderStore,
+    cache: &mut MetricCache,
+    settings: TypeSettings,
+    text: &str,
+) {
+    let Some(fonts) = cache.outline_fonts() else {
+        return;
+    };
+    let Some(LayoutFace { family, .. }) = face_in(Some(fonts), source, settings) else {
+        return;
+    };
+    let want = Want::of_sample(settings);
+    if let Err(refused) = fonts.prepare_sample(card, family, want, text) {
+        slog!("font: sample cannot be drawn: {:?}", refused);
+    }
+}
+
 /// Makes the letters of a reading page ready, when the layout is set in a
 /// family. Call it before the page is drawn, from high on the stack.
 #[inline(never)]
@@ -1094,6 +1277,8 @@ pub fn prepare_page(
             slog!("font: letters cannot be drawn: {:?}", refused);
         }
     }
+    // A page in the sample's own style has taken it by now.
+    fonts.shelf.drop_sample();
 }
 
 /// `None` when the card has no fonts folder.

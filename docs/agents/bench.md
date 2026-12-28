@@ -75,10 +75,20 @@ Read the numbers with two things in mind.
   are a page long, every turn at reading cadence costs two Fast refreshes,
   and the repaint that carries the replaced text can arrive more than a
   second after the page first painted.
-- **The book and the card still decide the figure.** The scenario opens
-  whatever the first row offers. A capture meant to compare against the
-  11.7 MB baseline book needs that book on the card and reachable, exactly
-  as a hand-driven one does.
+- **The book and the card still decide the figure.** The scenario stays in
+  the book the reader has open, so open the book you mean to measure before
+  you flash. It continues that book from Home at boot, and after every return
+  to Library either through Home (bezel boards) or directly via Back (touch
+  boards). Only a reader with no book opens the first row. A capture meant
+  to compare against the 11.7 MB baseline book needs that book open on the
+  card, exactly as a hand-driven one does. `folder-nav` is the exception: it
+  opens the rows it lands on, and the last book it opens stays the reader's
+  book.
+- **So does the card's format.** Compare storage figures only within one card
+  and one format. On the X3 the same card saved a place in 39 ms at 16 KB
+  clusters and 46 ms at 32 KB. Format a bench card as the README's
+  "Preparing an SD card" section shows, and note the cluster size with any
+  storage figure you record.
 
 A measured example, X3, 50 turns, nobody touching the device:
 
@@ -213,7 +223,7 @@ does nothing, rather than quietly running the default under the wrong name.
 
 | `BENCH_SCENARIO` | What it drives | What the card needs |
 |---|---|---|
-| `page-turn` | Opens a book, turns 50 pages | The book you mean to time, reachable from the first row |
+| `page-turn` | Continues the open book, turns 50 pages | The book you mean to time, open on the reader |
 | `storage-cache` | Three open/read/back cycles, 12 turns each. The reTerminal Sticky first times its card (see below) | Enough pages to cross a section boundary |
 | `folder-nav` | 20 enter-and-leave round trips, 3 cursor steps apart | **Folders.** On a flat card every row is a book, so the run reports 0 folder entries and `--strict` fails, correctly. First measured 2026-09-09 on a foldered card: 20 of 20 round trips, every leave `ok`, depth held at 1 throughout, `--strict` clean |
 | `reader-soak` | Turns, a chapter jump, Home and Library returns, then sleep | A book with chapters |

@@ -153,6 +153,10 @@ pub enum DrawOutcome {
 
 /// An open font that pages are drawn from.
 pub(crate) trait FaceFile {
+    /// Whether a sample may show lines that overlap. A pack that has them is
+    /// taken to be damaged.
+    const LINES_MAY_TOUCH: bool = false;
+
     /// The key of the face record for a typeface setting.
     fn key(&self, size: FontSize, weight: FontWeight, style: FontStyle) -> (u8, u8) {
         face_key(size, weight, style)
@@ -629,7 +633,8 @@ pub enum CustomPreviewOutcome {
     FailedAfterClear,
 }
 
-/// Draw `text` in the font pack `settings.pack` inside `bounds`. `NotDrawn`
+/// Draw `text` in the font pack or family `settings.pack` inside `bounds`. A
+/// family's letters have to be ready (`views::prepare_letters`). `NotDrawn`
 /// leaves `fb` untouched, and after `FailedAfterClear` the caller restores
 /// the built-in face.
 // Keep the pack's file state out of the caller's stack frame.
@@ -655,6 +660,23 @@ where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
+    #[cfg(feature = "outline-fonts")]
+    if let Some(file) = crate::outline_fonts::face_in(cache.outline.as_ref(), source, settings) {
+        let Some(face) = file.sample_face(settings) else {
+            return CustomPreviewOutcome::NotDrawn;
+        };
+        let font = CustomFontFile {
+            file: &file,
+            source,
+            identity: source.custom_font_identity_for(settings),
+            cache: &mut cache.metrics,
+            bitmaps: glyphs,
+            go_on: &mut || true,
+            aborted: false,
+            spacing: EvenSpacing::default(),
+        };
+        return draw_preview_in(fb, font, face, settings, bounds, text);
+    }
     let Some(pack) = source.font_pack_entry(settings.pack) else {
         return CustomPreviewOutcome::NotDrawn;
     };
@@ -678,7 +700,7 @@ where
         return CustomPreviewOutcome::NotDrawn;
     };
 
-    let mut font = CustomFontFile {
+    let font = CustomFontFile {
         file: &file,
         source,
         identity: source.custom_font_identity_for(settings),
@@ -688,6 +710,18 @@ where
         aborted: false,
         spacing: EvenSpacing::default(),
     };
+    draw_preview_in(fb, font, face, settings, bounds, text)
+}
+
+/// Draws a preview in the face `face` of an open font.
+fn draw_preview_in<F: FaceFile>(
+    fb: &mut Framebuffer,
+    mut font: CustomFontFile<'_, F>,
+    face: FontPackFaceRecord,
+    settings: TypeSettings,
+    bounds: ui::render::SettingsPreviewBounds,
+    text: &str,
+) -> CustomPreviewOutcome {
     ui::render::clear_settings_preview_area(fb, bounds);
 
     let advance = ui::reading::line_advance(settings, TextRole::Body);
@@ -727,7 +761,9 @@ where
         }
         // The selected baseline advance must also separate adjacent glyph
         // boxes, not just fit each line individually inside the preview.
-        if previous_ink_bottom.is_some_and(|bottom| baseline - line_up < bottom) {
+        if !F::LINES_MAY_TOUCH
+            && previous_ink_bottom.is_some_and(|bottom| baseline - line_up < bottom)
+        {
             return CustomPreviewOutcome::FailedAfterClear;
         }
         let is_last_line = next_cursor >= text.len();
@@ -1348,18 +1384,47 @@ impl<F: FaceFile> CustomFontFile<'_, F> {
         Some(ink)
     }
 
+    /// The metric and horizontal origin `ch` is drawn with at `pen_fp`.
+    fn preview_glyph_at(
+        &mut self,
+        face: FontPackFaceRecord,
+        ch: char,
+        pen_fp: i32,
+        spacing: &mut EvenSpacing,
+    ) -> Option<(GlyphMetric, i32)> {
+        let mut metric = self.metric_for_char(face, ch)?;
+        if metric.offset != ui::custom_font::RAISED_DIGIT_OFFSET {
+            if let Some(letter) = self.file.letter(face, ch) {
+                (
+                    metric.x_offset,
+                    metric.y_offset,
+                    metric.width,
+                    metric.height,
+                ) = (
+                    letter.x_offset,
+                    letter.y_offset,
+                    letter.width,
+                    letter.height,
+                );
+                return Some((metric, spacing.place(pen_fp, &letter)));
+            }
+        }
+        *spacing = EvenSpacing::default();
+        Some((metric, (pen_fp + 8) >> 4))
+    }
+
     fn push_preview_ink(
         &mut self,
         ink: &mut PreviewInk,
         face: FontPackFaceRecord,
         ch: char,
     ) -> Option<()> {
-        let metric = self.metric_for_char(face, ch)?;
         let drawn = drawn_codepoint(face, ch);
         if let Some(left) = ink.previous.replace(drawn) {
             ink.advance_fp += self.kerning(face, left, drawn)?;
         }
-        ink.push(metric);
+        let (metric, at) = self.preview_glyph_at(face, ch, ink.advance_fp, &mut ink.spacing)?;
+        ink.push(at, metric);
         Some(())
     }
 
@@ -1400,15 +1465,17 @@ impl<F: FaceFile> CustomFontFile<'_, F> {
         // space independently can overrun the measured right edge.
         let mut cursor_fp = (i32::from(bounds.left) - ink.left) << 4;
         let mut previous = None;
+        self.spacing = EvenSpacing::default();
         for (index, ch) in line.char_indices() {
-            let metric = self.metric_for_char(face, ch)?;
             let drawn = drawn_codepoint(face, ch);
             if let Some(left) = previous.replace(drawn) {
                 cursor_fp += self.kerning(face, left, drawn)?;
             }
-            let x = i16::try_from((cursor_fp + 8) >> 4).ok()?;
+            let _ = i16::try_from((cursor_fp + 8) >> 4).ok()?;
+            let mut probe = self.spacing;
+            let (metric, x) = self.preview_glyph_at(face, ch, cursor_fp, &mut probe)?;
             if metric.width > 0 && metric.height > 0 {
-                let left = i32::from(x) + i32::from(metric.x_offset);
+                let left = x + i32::from(metric.x_offset);
                 let right = left + i32::from(metric.width);
                 if left < i32::from(bounds.left) || right > i32::from(bounds.right) {
                     return None;
@@ -1430,6 +1497,7 @@ impl<F: FaceFile> CustomFontFile<'_, F> {
 struct PreviewInk {
     /// The last codepoint drawn, which the next one kerns against.
     previous: Option<u16>,
+    spacing: EvenSpacing,
     advance_fp: i32,
     left: i32,
     right: i32,
@@ -1438,8 +1506,8 @@ struct PreviewInk {
 }
 
 impl PreviewInk {
-    fn push(&mut self, metric: GlyphMetric) {
-        let x = ((self.advance_fp + 8) >> 4) + i32::from(metric.x_offset);
+    fn push(&mut self, at: i32, metric: GlyphMetric) {
+        let x = at + i32::from(metric.x_offset);
         if metric.width > 0 && metric.height > 0 {
             self.left = self.left.min(x);
             self.right = self.right.max(x + i32::from(metric.width));
@@ -1619,5 +1687,220 @@ impl CustomInkCursor {
 
     fn width(&self) -> i16 {
         self.right.max(fixed_ceil(self.advance_fp))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ui::custom_font::{MetricRecord, PackReader};
+
+    struct MockReader {
+        metric: MetricRecord,
+    }
+
+    impl PackReader for MockReader {
+        fn read_records(&mut self, _offset: u32, records: &mut [MetricRecord]) -> Option<()> {
+            records.fill(self.metric);
+            Some(())
+        }
+
+        fn read_bytes(&mut self, _offset: u32, bytes: &mut [u8]) -> Option<()> {
+            bytes.fill(0);
+            Some(())
+        }
+    }
+
+    struct MockGrayFace {
+        metric: MetricRecord,
+        width: u8,
+        height: u8,
+        x_offset: i8,
+        y_offset: i8,
+        shift_fp: i8,
+        bits: [u8; 32],
+    }
+
+    impl FaceFile for MockGrayFace {
+        const LINES_MAY_TOUCH: bool = true;
+
+        fn reader<'a>(
+            &'a self,
+            _go_on: &'a mut dyn FnMut() -> bool,
+            _aborted: &'a mut bool,
+        ) -> impl PackReader + 'a {
+            MockReader {
+                metric: self.metric,
+            }
+        }
+
+        fn letter(&self, _face: FontPackFaceRecord, ch: char) -> Option<GrayGlyph<'_>> {
+            if ch == ' ' {
+                return None;
+            }
+            let pixels = usize::from(self.width) * usize::from(self.height);
+            let bytes = (pixels * 2).div_ceil(8);
+            Some(GrayGlyph {
+                width: self.width,
+                height: self.height,
+                x_offset: self.x_offset,
+                y_offset: self.y_offset,
+                shift_fp: self.shift_fp,
+                bits: &self.bits[..bytes],
+            })
+        }
+
+        fn read_bitmap(
+            &self,
+            _offset: u32,
+            _bytes: &mut [u8],
+            _go_on: &mut dyn FnMut() -> bool,
+            _aborted: &mut bool,
+        ) -> Option<()> {
+            None
+        }
+    }
+
+    fn metric_record(width: u8, x_offset: i8, advance_fp: u16) -> MetricRecord {
+        let [adv_lo, adv_hi] = advance_fp.to_le_bytes();
+        // offset=0, len=1 (present), width, height=1, x_offset, y_offset=0, advance_fp
+        [
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            width,
+            1,
+            x_offset as u8,
+            0,
+            adv_lo,
+            adv_hi,
+        ]
+    }
+
+    fn black_bits() -> [u8; 32] {
+        // 0b10 per pixel draws black in GrayGlyph encoding.
+        [0xAA; 32]
+    }
+
+    #[test]
+    fn preview_checks_stored_letter_horizontal_extent() {
+        let face = FontPackFaceRecord {
+            size_px: 20,
+            style: 0,
+            line_height: 24,
+            baseline: 18,
+            metrics_offset: 0,
+            metric_count: proto::font_pack::FONT_PACK_CODEPOINT_COUNT as u32,
+            kerning_offset: 0,
+            kerning_count: 0,
+            ..FontPackFaceRecord::EMPTY
+        };
+        let settings = TypeSettings {
+            family: display::font::FontFamily::Custom,
+            size: FontSize::Medium,
+            weight: FontWeight::Normal,
+            alignment: Alignment::Left,
+            spacing: display::font::LineSpacing::Normal,
+            suppress_images: false,
+            margins: display::font::Margins::default(),
+            pack: 0,
+        };
+        let bounds = ui::render::SettingsPreviewBounds {
+            rule_y: 36,
+            left: 100,
+            right: 120,
+            top: 40,
+            bottom: 90,
+        };
+        let source = ReaderStore::new();
+        let mut glyphs = GlyphCache::new();
+        let mut cache = MetricCache::new();
+
+        // The pack metric reports width 4 and x_offset 0, but the rasterized
+        // letter is 10 px wide with negative x_offset -2 and +8/16 px shift_fp.
+        // Without measuring the stored letter's horizontal placement, ink would
+        // spill left of bounds.left (100).
+        let wide_fit = MockGrayFace {
+            metric: metric_record(4, 0, 4 << 4),
+            width: 10,
+            height: 2,
+            x_offset: -2,
+            y_offset: -2,
+            shift_fp: 8,
+            bits: black_bits(),
+        };
+        let mut fb = Framebuffer::new();
+        let outcome = draw_preview_in(
+            &mut fb,
+            CustomFontFile {
+                file: &wide_fit,
+                source: &source,
+                identity: 1,
+                cache: &mut cache.metrics,
+                bitmaps: &mut glyphs,
+                go_on: &mut || true,
+                aborted: false,
+                spacing: EvenSpacing::default(),
+            },
+            face,
+            settings,
+            bounds,
+            "A",
+        );
+        assert_eq!(outcome, CustomPreviewOutcome::Drawn);
+        for y in 0..fb.frame_height() {
+            for x in 0..fb.frame_width() {
+                if x < bounds.left as usize || x >= bounds.right as usize {
+                    assert!(
+                        fb.pixel(x, y),
+                        "ink escaped horizontal bounds at ({x}, {y})"
+                    );
+                }
+            }
+        }
+
+        // An 18 px wide letter plus READER_WRAP_SAFETY exceeds the 20 px box,
+        // even though the unhinted pack metric claims width 4.
+        let too_wide = MockGrayFace {
+            metric: metric_record(4, 0, 4 << 4),
+            width: 18,
+            height: 2,
+            x_offset: 0,
+            y_offset: -2,
+            shift_fp: 0,
+            bits: black_bits(),
+        };
+        let mut fb = Framebuffer::new();
+        let outcome = draw_preview_in(
+            &mut fb,
+            CustomFontFile {
+                file: &too_wide,
+                source: &source,
+                identity: 2,
+                cache: &mut cache.metrics,
+                bitmaps: &mut glyphs,
+                go_on: &mut || true,
+                aborted: false,
+                spacing: EvenSpacing::default(),
+            },
+            face,
+            settings,
+            bounds,
+            "A",
+        );
+        assert_eq!(outcome, CustomPreviewOutcome::FailedAfterClear);
+        for y in 0..fb.frame_height() {
+            for x in 0..fb.frame_width() {
+                if x < bounds.left as usize || x >= bounds.right as usize {
+                    assert!(
+                        fb.pixel(x, y),
+                        "failed preview drew out of bounds at ({x}, {y})"
+                    );
+                }
+            }
+        }
     }
 }

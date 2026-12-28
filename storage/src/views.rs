@@ -496,8 +496,9 @@ fn drawable_reading_page(
     Some(layout::ReaderPagePlan::new(sd_library, request.page).page())
 }
 
-/// Makes the letters of the page `request` asks for ready, when it is set in a
-/// TTF or OTF family. Call it before the render, outside an SD session.
+/// Makes the letters of the page or the type sample `request` asks for ready,
+/// when it is set in a TTF or OTF family. Call it before the render, outside an
+/// SD session.
 #[cfg(feature = "outline-fonts")]
 pub fn prepare_letters(
     card: &mut impl crate::card::Card,
@@ -507,6 +508,10 @@ pub fn prepare_letters(
 ) {
     if let Some(page) = drawable_reading_page(request, sd_library) {
         crate::outline_fonts::prepare_page(card, sd_library, metrics, page);
+    } else if settings_custom_preview_on_card(request, sd_library) {
+        if let Some((settings, _, text)) = preview_passage(request) {
+            crate::outline_fonts::prepare_sample(card, sd_library, metrics, settings, text);
+        }
     }
 }
 
@@ -682,6 +687,31 @@ where
     finish_sd_reading_overlay(fb, request, sd_library, outcome, hit_map)
 }
 
+/// The type, place and text of the portrait Settings preview or the Type
+/// sheet's sample.
+fn preview_passage(
+    request: RenderRequest,
+) -> Option<(
+    display::font::TypeSettings,
+    ui::render::SettingsPreviewBounds,
+    &'static str,
+)> {
+    #[cfg(feature = "touch-ui")]
+    if shows_type_sample(request) {
+        return Some((
+            request.type_settings(),
+            app_render::type_sample_bounds(request),
+            app_render::TYPE_SAMPLE_TEXT,
+        ));
+    }
+    let bounds = ui::render::settings_preview_bounds(
+        app_render::ui_orientation(request.orientation),
+        request.frontlight_available,
+    )?;
+    let settings = ui::render::settings_preview_type(request);
+    Some((settings, bounds, ui::render::SETTINGS_PREVIEW_TEXT))
+}
+
 /// Replace the portrait Settings preview or the Type sheet's sample with the
 /// SD pack's face when available, restoring the built-in fallback if drawing
 /// fails after clearing the preview region.
@@ -706,32 +736,9 @@ pub fn overlay_settings_custom_preview_from_root<
         return;
     }
     fb.set_frame(app_render::fb_frame(request.orientation));
-    #[cfg(feature = "touch-ui")]
-    if shows_type_sample(request) {
-        let bounds = app_render::type_sample_bounds(request);
-        if crate::custom_font::draw_settings_preview(
-            root,
-            fb,
-            sd_library,
-            font_metrics,
-            font_glyphs,
-            request.type_settings(),
-            bounds,
-            app_render::TYPE_SAMPLE_TEXT,
-        ) == crate::custom_font::CustomPreviewOutcome::FailedAfterClear
-        {
-            ui::render::clear_settings_preview_area(fb, bounds);
-            app_render::draw_type_sample(fb, request);
-        }
-        return;
-    }
-    let Some(bounds) = ui::render::settings_preview_bounds(
-        app_render::ui_orientation(request.orientation),
-        request.frontlight_available,
-    ) else {
+    let Some((settings, bounds, text)) = preview_passage(request) else {
         return;
     };
-    let settings = ui::render::settings_preview_type(request);
     if crate::custom_font::draw_settings_preview(
         root,
         fb,
@@ -740,10 +747,15 @@ pub fn overlay_settings_custom_preview_from_root<
         font_glyphs,
         settings,
         bounds,
-        ui::render::SETTINGS_PREVIEW_TEXT,
+        text,
     ) == crate::custom_font::CustomPreviewOutcome::FailedAfterClear
     {
         ui::render::clear_settings_preview_area(fb, bounds);
+        #[cfg(feature = "touch-ui")]
+        if shows_type_sample(request) {
+            app_render::draw_type_sample(fb, request);
+            return;
+        }
         let _ = ui::render::draw_settings_preview_builtin(fb, bounds, settings);
     }
 }

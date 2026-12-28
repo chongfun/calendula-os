@@ -506,6 +506,7 @@ const QUIET_WINDOW_MS: u64 = 2_500;
 const QUIET_BUDGET_MS: u64 = 120_000;
 
 /// How often to re-read the published view while waiting on one.
+#[cfg(not(test))]
 const VIEW_POLL_MS: u64 = 100;
 
 /// How long the shelf must go quiet after a leave before the scenario may
@@ -527,9 +528,12 @@ const LEAVE_ANSWER_MS: u64 = 30_000;
 /// costs a press rather than the capture.
 const VIEW_SETTLE_MS: u64 = 3_000;
 
-/// Presses spent trying to reach Reading before the scenario gives up. Each
-/// one is a Confirm, and a card whose first row is a folder costs one per
-/// level, so this bounds folder depth rather than retries.
+/// Presses spent trying to reach Reading before the scenario gives up. On bezel
+/// boards two take Library to Home and continue the book; on TouchFirst boards
+/// one Back returns straight to Reading when Library was opened from Reading
+/// (or to Home otherwise). For a reader with no book each further one is a
+/// Confirm, and a card whose first row is a folder costs one per level, so this
+/// limits how deep a folder the scenario can open.
 const NAV_ATTEMPTS: u32 = 12;
 
 /// Page turns the scenario performs. The suite default is 50, which is what
@@ -696,16 +700,37 @@ async fn inject_input(key: Button, action: Button, event: InputEvent) {
 /// loop starts, and the harness's own `coalesced` accounting and trust gate
 /// catch what gets through, so the failure is a suppressed median rather
 /// than a wrong one.
-async fn press_and_settle(button: Button, timeout_ms: u64) -> bool {
-    SETTLED.reset();
-    if !press(button).await {
-        return false;
-    }
+#[cfg(not(test))]
+async fn wait_settled(timeout_ms: u64) -> bool {
     SETTLED
         .wait()
         .with_timeout(Duration::from_millis(timeout_ms))
         .await
         .is_ok()
+}
+
+#[cfg(test)]
+async fn wait_settled(_timeout_ms: u64) -> bool {
+    SETTLED.wait().await;
+    true
+}
+
+#[cfg(not(test))]
+async fn poll_sleep() {
+    Timer::after(Duration::from_millis(VIEW_POLL_MS)).await;
+}
+
+#[cfg(test)]
+async fn poll_sleep() {
+    embassy_futures::yield_now().await;
+}
+
+async fn press_and_settle(button: Button, timeout_ms: u64) -> bool {
+    SETTLED.reset();
+    if !press(button).await {
+        return false;
+    }
+    wait_settled(timeout_ms).await
 }
 
 #[cfg(feature = "touch-ui")]
@@ -719,11 +744,7 @@ async fn touch_press_and_settle(
         return false;
     };
     inject_input(logical, logical, event).await;
-    SETTLED
-        .wait()
-        .with_timeout(Duration::from_millis(timeout_ms))
-        .await
-        .is_ok()
+    wait_settled(timeout_ms).await
 }
 
 /// Wait until the device stops painting on its own.
@@ -734,6 +755,13 @@ async fn touch_press_and_settle(
 /// presses it did not need to. Returns false if the device is still going
 /// after `budget_ms`, which is a real answer about the device rather than a
 /// reason to press anyway.
+#[cfg(test)]
+async fn await_quiet(quiet_ms: u64, budget_ms: u64) -> bool {
+    let _ = (quiet_ms, budget_ms);
+    true
+}
+
+#[cfg(not(test))]
 async fn await_quiet(quiet_ms: u64, budget_ms: u64) -> bool {
     let deadline = Instant::now() + Duration::from_millis(budget_ms);
     loop {
@@ -756,24 +784,31 @@ async fn await_quiet(quiet_ms: u64, budget_ms: u64) -> bool {
     }
 }
 
-/// Wait for the app to be showing `target`, or give up.
+/// Wait for the app to be showing any view in `targets`, or give up.
 ///
 /// A press is not always answered by one render. Entering Library paints the
 /// view and then paints again when the card hands over the rows, and a
 /// scenario that decided after the first render pressed once more into a
 /// view it had already reached. Polling the published view instead of
 /// counting renders makes that harmless.
-async fn wait_for_view(target: AppView, timeout_ms: u64) -> bool {
+async fn wait_for_any_view(targets: &[AppView], timeout_ms: u64) -> Option<AppView> {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     loop {
-        if current_view() == Some(target) {
-            return true;
+        if let Some(view) = current_view() {
+            if targets.contains(&view) {
+                return Some(view);
+            }
         }
         if Instant::now() >= deadline {
-            return false;
+            return None;
         }
-        Timer::after(Duration::from_millis(VIEW_POLL_MS)).await;
+        poll_sleep().await;
     }
+}
+
+/// Wait for the app to be showing `target`, or give up.
+async fn wait_for_view(target: AppView, timeout_ms: u64) -> bool {
+    wait_for_any_view(&[target], timeout_ms).await.is_some()
 }
 
 /// Press a named key in Reading, allowing for the portrait key sheet.
@@ -815,7 +850,7 @@ async fn wait_for_depth_below(from: u8, timeout_ms: u64) -> bool {
         if Instant::now() >= deadline {
             return false;
         }
-        Timer::after(Duration::from_millis(VIEW_POLL_MS)).await;
+        poll_sleep().await;
     }
 }
 
@@ -929,7 +964,7 @@ async fn pick_row(row: Option<u8>) -> Option<AppView> {
         if Instant::now() >= deadline {
             return None;
         }
-        Timer::after(Duration::from_millis(VIEW_POLL_MS)).await;
+        poll_sleep().await;
     };
     if !await_quiet(LEAVE_QUIET_MS, QUIET_BUDGET_MS).await {
         runtime_log!("bench-selftest: the pick's answer kept painting");
@@ -1166,11 +1201,47 @@ async fn place_at_start_chapter() -> bool {
 /// Home's Confirm lands on Reading or Library depending on whether the
 /// current book is an SD one, and Library's Confirm picks a row the card
 /// decides the meaning of. Both are answered by looking at where the press
-/// actually landed.
+/// actually landed. On TouchFirst, Back at Library root resumes Reading
+/// directly when Library was opened from Reading, or goes to Home otherwise.
 async fn reach_reading() -> bool {
+    // Library goes to Home before it picks a row, because Home's Confirm
+    // continues the reader's own book and a pick replaces it with the
+    // cursor's. The pick is for a reader with no book. On TouchFirst, Back at
+    // Library root can return straight to Reading when Library was opened from
+    // Reading, so accept either destination.
+    let mut asked_home = false;
     for attempt in 0..NAV_ATTEMPTS {
         match current_view() {
             Some(AppView::Reading) => return true,
+            Some(AppView::Library) if !asked_home => {
+                // Back at the root goes to Home on BezelKeys, or directly back
+                // to Reading on TouchFirst when Library was opened from
+                // Reading (which may reopen the book on the card). Inside a
+                // folder it leaves one level, so climb out first.
+                let timeout_ms = if is_touch_bench() {
+                    OPEN_SETTLE_TIMEOUT_MS
+                } else {
+                    NAV_SETTLE_TIMEOUT_MS
+                };
+                if !leave_to_depth(0).await || !press_and_settle(Button::Back, timeout_ms).await {
+                    runtime_log!(
+                        "bench-selftest: nav timed out leaving library attempt={}",
+                        attempt
+                    );
+                    return false;
+                }
+                match wait_for_any_view(&[AppView::Home, AppView::Reading], VIEW_SETTLE_MS).await {
+                    Some(AppView::Reading) => return true,
+                    Some(AppView::Home) => {}
+                    _ => {
+                        runtime_log!(
+                            "bench-selftest: nav timed out leaving library attempt={}",
+                            attempt
+                        );
+                        return false;
+                    }
+                }
+            }
             Some(AppView::Library) => match pick_row(None).await {
                 Some(AppView::Reading) => return true,
                 // A folder: the walk is one level deeper and the next pick
@@ -1185,6 +1256,7 @@ async fn reach_reading() -> bool {
                 }
             },
             Some(AppView::Home) => {
+                asked_home = true;
                 if !press_and_settle(Button::Confirm, OPEN_SETTLE_TIMEOUT_MS).await {
                     runtime_log!("bench-selftest: nav timed out at home attempt={}", attempt);
                     return false;
@@ -1423,8 +1495,8 @@ async fn scenario_page_turn() -> Result_ {
 /// `storage-cache`: cold and warm opens, section extends, progress writes.
 ///
 /// The shape puts both modes in one capture. The first open
-/// is whatever the card offers, cold if its cache has to be built. Backing
-/// out to Library and opening again is served from the built cache or the
+/// is the reader's own book, cold if its cache has to be built. Backing
+/// out to Library and continuing it is served from the built cache or the
 /// RAM window, which is the warm evidence `--warm` checks for. Page turns
 /// in between produce the progress writes and, at a section boundary, the
 /// extends.
@@ -1856,4 +1928,271 @@ pub async fn run_with_config(
     // the obstacle otherwise; the harness stops the capture on either and
     // refuses to certify anything but `done`.
     runtime_log!("bench-selftest: scenario={} result={}", scenario, result);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::cell::RefCell;
+    use embassy_futures::select::{select, Either};
+
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn reset_state(view: AppView) {
+        while INPUT_EVENTS.try_receive().is_ok() {}
+        SETTLED.reset();
+        ORIENTATION.store(0, Ordering::Relaxed);
+        DEFAULT_ORIENTATION.store(0, Ordering::Relaxed);
+        FRONT_BUTTONS.store(0, Ordering::Relaxed);
+        publish_view(
+            view,
+            DisplayOrientation::LandscapeButtonsBottom,
+            false,
+            0,
+            0,
+            0,
+        );
+        #[cfg(feature = "touch-ui")]
+        {
+            critical_section::with(|cs| {
+                TOUCH_NAV.borrow(cs).set(TouchNavigation {
+                    active: false,
+                    viewport: 0,
+                    library_count: 0,
+                    library_books: 0,
+                    chapter_rows: [None; 10],
+                    hidden_start_parent: None,
+                    next_chapter: None,
+                });
+            });
+            crate::invalidate_touch_frame();
+        }
+    }
+
+    async fn recv_input() -> InputEvent {
+        #[cfg(feature = "touch-ui")]
+        {
+            INPUT_EVENTS.receive_ordered().await.0
+        }
+        #[cfg(not(feature = "touch-ui"))]
+        {
+            INPUT_EVENTS.receive().await
+        }
+    }
+
+    #[cfg(feature = "touch-ui")]
+    fn set_touch_active() {
+        let mut state = app_core::ReaderState::boot();
+        state.input_model = app_core::UiInputModel::TouchFirst;
+        publish_touch_navigation(&state, app_core::ReducerContext::new(0, 0));
+    }
+
+    #[cfg(feature = "touch-ui")]
+    fn publish_touch_action(action: app_core::touch::UiAction) {
+        let mut map = app_core::touch::HitMap::EMPTY;
+        map.push(app_core::touch::HitTarget::tap_only(
+            app_core::touch::Rect::new(0, 0, 48, 48),
+            action,
+        ));
+        crate::publish_touch_frame(&map);
+    }
+
+    #[test]
+    fn reach_reading_leaves_library_via_home_to_keep_open_book() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_state(AppView::Library);
+
+        let seen = RefCell::new(std::vec::Vec::new());
+        let driver = async {
+            let first = recv_input().await;
+            seen.borrow_mut().push(first);
+            publish_view(
+                AppView::Home,
+                DisplayOrientation::LandscapeButtonsBottom,
+                false,
+                0,
+                0,
+                0,
+            );
+            SETTLED.signal(());
+
+            let second = recv_input().await;
+            seen.borrow_mut().push(second);
+            publish_view(
+                AppView::Reading,
+                DisplayOrientation::LandscapeButtonsBottom,
+                false,
+                0,
+                0,
+                0,
+            );
+            SETTLED.signal(());
+            core::future::pending::<()>().await;
+        };
+
+        let result = embassy_futures::block_on(select(reach_reading(), driver));
+        assert!(matches!(result, Either::First(true)));
+        assert_eq!(
+            *seen.borrow(),
+            std::vec![
+                InputEvent::button(Button::Back),
+                InputEvent::button(Button::Confirm),
+            ]
+        );
+    }
+
+    #[test]
+    fn reach_reading_picks_library_row_when_home_has_no_open_book() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_state(AppView::Library);
+
+        let seen = RefCell::new(std::vec::Vec::new());
+        let driver = async {
+            let first = recv_input().await;
+            seen.borrow_mut().push(first);
+            publish_view(
+                AppView::Home,
+                DisplayOrientation::LandscapeButtonsBottom,
+                false,
+                0,
+                0,
+                0,
+            );
+            SETTLED.signal(());
+
+            let second = recv_input().await;
+            seen.borrow_mut().push(second);
+            publish_view(
+                AppView::Library,
+                DisplayOrientation::LandscapeButtonsBottom,
+                false,
+                0,
+                0,
+                0,
+            );
+            SETTLED.signal(());
+
+            let third = recv_input().await;
+            seen.borrow_mut().push(third);
+            publish_view(
+                AppView::Reading,
+                DisplayOrientation::LandscapeButtonsBottom,
+                false,
+                0,
+                0,
+                0,
+            );
+            SETTLED.signal(());
+            core::future::pending::<()>().await;
+        };
+
+        let result = embassy_futures::block_on(select(reach_reading(), driver));
+        assert!(matches!(result, Either::First(true)));
+        assert_eq!(
+            *seen.borrow(),
+            std::vec![
+                InputEvent::button(Button::Back),
+                InputEvent::button(Button::Confirm),
+                InputEvent::button(Button::Confirm),
+            ]
+        );
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn reach_reading_accepts_touch_library_back_directly_to_reading() {
+        use app_core::touch::UiAction;
+
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_state(AppView::Library);
+        set_touch_active();
+        publish_touch_action(UiAction::Back);
+
+        let seen = RefCell::new(std::vec::Vec::new());
+        let driver = async {
+            let first = recv_input().await;
+            seen.borrow_mut().push(first);
+            publish_view(
+                AppView::Reading,
+                DisplayOrientation::LandscapeButtonsBottom,
+                false,
+                0,
+                0,
+                0,
+            );
+            SETTLED.signal(());
+            core::future::pending::<()>().await;
+        };
+
+        let result = embassy_futures::block_on(select(reach_reading(), driver));
+        assert!(matches!(result, Either::First(true)));
+        let events = seen.borrow();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            events[0],
+            InputEvent::Touch {
+                action: UiAction::Back,
+                ..
+            }
+        ));
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn reach_reading_touch_library_back_to_home_then_continues_book() {
+        use app_core::touch::UiAction;
+
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_state(AppView::Library);
+        set_touch_active();
+        publish_touch_action(UiAction::Back);
+
+        let seen = RefCell::new(std::vec::Vec::new());
+        let driver = async {
+            let first = recv_input().await;
+            seen.borrow_mut().push(first);
+            publish_view(
+                AppView::Home,
+                DisplayOrientation::LandscapeButtonsBottom,
+                false,
+                0,
+                0,
+                0,
+            );
+            publish_touch_action(UiAction::OpenView(AppView::Reading));
+            SETTLED.signal(());
+
+            let second = recv_input().await;
+            seen.borrow_mut().push(second);
+            publish_view(
+                AppView::Reading,
+                DisplayOrientation::LandscapeButtonsBottom,
+                false,
+                0,
+                0,
+                0,
+            );
+            SETTLED.signal(());
+            core::future::pending::<()>().await;
+        };
+
+        let result = embassy_futures::block_on(select(reach_reading(), driver));
+        assert!(matches!(result, Either::First(true)));
+        let events = seen.borrow();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            events[0],
+            InputEvent::Touch {
+                action: UiAction::Back,
+                ..
+            }
+        ));
+        assert!(matches!(
+            events[1],
+            InputEvent::Touch {
+                action: UiAction::OpenView(AppView::Reading),
+                ..
+            }
+        ));
+    }
 }

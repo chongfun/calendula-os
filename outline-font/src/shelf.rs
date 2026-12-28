@@ -100,6 +100,10 @@ struct Cut {
 }
 
 impl Cut {
+    fn is(&self, style: Style, px: u8) -> bool {
+        self.style == style && self.px == px
+    }
+
     fn insert(&mut self, ch: char, letter: Option<Letter>) {
         self.bytes += Self::bytes_of(&letter);
         self.letters.insert(ch, letter);
@@ -136,6 +140,10 @@ pub struct Shelf {
     /// Least recently used first, as are `cuts`.
     files: Vec<Loaded>,
     cuts: Vec<Cut>,
+    /// The letters of a sample.
+    sample: Option<Cut>,
+    /// What `cuts` had before a sample took its place.
+    pages: Option<Vec<Cut>>,
     unusable: Vec<u64>,
 }
 
@@ -146,6 +154,8 @@ impl Shelf {
             tones,
             files: Vec::new(),
             cuts: Vec::new(),
+            sample: None,
+            pages: None,
             unusable: Vec::new(),
         }
     }
@@ -167,18 +177,37 @@ impl Shelf {
         if self.unusable.contains(&style.file) {
             return Err(Refused::Unusable);
         }
-        self.use_cut(style, px);
-        let Some(cut) = self.cuts.last() else {
-            return Ok(());
+        let (first, rest) = if self.pages.is_some() {
+            let page = self.page_cut(style, px);
+            let sample = self.cut(style, px);
+            let missing = |ch: &char| {
+                !sample.is_some_and(|cut| cut.letters.contains_key(ch))
+                    && !page.is_some_and(|cut| cut.letters.contains_key(ch))
+            };
+            let mut text = text.filter(missing);
+            let Some(first) = text.next() else {
+                return Ok(());
+            };
+            if !files.go_on() {
+                return Err(Refused::Stopped);
+            }
+            let rest = text.collect::<Vec<_>>();
+            self.use_cut(style, px);
+            (first, rest)
+        } else {
+            self.use_cut(style, px);
+            let Some(cut) = self.cuts.last() else {
+                return Ok(());
+            };
+            let mut text = text.skip_while(|ch| cut.letters.contains_key(ch));
+            let Some(first) = text.next() else {
+                return Ok(());
+            };
+            if !files.go_on() {
+                return Err(Refused::Stopped);
+            }
+            (first, text.collect::<Vec<_>>())
         };
-        let mut text = text.skip_while(|ch| cut.letters.contains_key(ch));
-        let Some(first) = text.next() else {
-            return Ok(());
-        };
-        if !files.go_on() {
-            return Err(Refused::Stopped);
-        }
-        let rest = text.collect::<Vec<_>>();
         self.load(style.file, files)?;
         let tones = self.tones;
         self.with_face(|_, face, cut| {
@@ -241,22 +270,70 @@ impl Shelf {
         })
     }
 
-    /// A letter [`Self::prepare`] has drawn. `None` when the font lacks it, or
-    /// when it is not drawn yet.
+    /// Keeps the letters made until [`Self::end_sample`] apart, so that a sample
+    /// takes no room from the pages and leaves their cuts untouched. Only the
+    /// last sample style stays; letters already in a page cut are reused in place.
+    pub fn begin_sample(&mut self, style: Style, px: u8) {
+        if self.pages.is_none() {
+            let sample = self
+                .sample
+                .take()
+                .filter(|cut| cut.is(style, px))
+                .into_iter()
+                .collect();
+            self.pages = Some(core::mem::replace(&mut self.cuts, sample));
+        }
+    }
+
+    pub fn end_sample(&mut self) {
+        if let Some(pages) = self.pages.take() {
+            self.sample = core::mem::replace(&mut self.cuts, pages).pop();
+        }
+    }
+
+    /// Drops the letters of the last sample.
+    pub fn drop_sample(&mut self) {
+        self.sample = None;
+    }
+
+    /// Whether it has letters of a style, other than those of a sample.
+    pub fn holds(&self, style: Style, px: u8) -> bool {
+        self.cut(style, px).is_some() || self.page_cut(style, px).is_some()
+    }
+
+    /// A letter [`Self::prepare`] has drawn, for a page or a sample. `None` when
+    /// the font lacks it, or when it is not drawn yet.
     pub fn letter(&self, style: Style, px: u8, ch: char) -> Option<&Letter> {
-        self.cut(style, px)?.letters.get(&ch)?.as_ref()
+        self.entry(style, px, ch)?.as_ref()
     }
 
     /// Whether [`Self::prepare`] has found that the font lacks a letter. False
     /// for a letter it has not drawn yet.
     pub fn lacks(&self, style: Style, px: u8, ch: char) -> bool {
-        self.cut(style, px)
-            .is_some_and(|cut| matches!(cut.letters.get(&ch), Some(None)))
+        matches!(self.entry(style, px, ch), Some(None))
     }
 
     fn cut(&self, style: Style, px: u8) -> Option<&Cut> {
-        let mut cuts = self.cuts.iter();
-        cuts.find(|cut| cut.style == style && cut.px == px)
+        self.cuts.iter().find(|cut| cut.is(style, px))
+    }
+
+    fn page_cut(&self, style: Style, px: u8) -> Option<&Cut> {
+        self.pages.as_deref()?.iter().find(|cut| cut.is(style, px))
+    }
+
+    fn entry(&self, style: Style, px: u8, ch: char) -> Option<&Option<Letter>> {
+        self.cut(style, px)
+            .and_then(|cut| cut.letters.get(&ch))
+            .or_else(|| {
+                self.page_cut(style, px)
+                    .and_then(|cut| cut.letters.get(&ch))
+            })
+            .or_else(|| {
+                self.sample
+                    .as_ref()
+                    .filter(|cut| cut.is(style, px))
+                    .and_then(|cut| cut.letters.get(&ch))
+            })
     }
 
     /// Whether a style has letters that a copy lacks. `copy` is below 8, for a
@@ -268,7 +345,7 @@ impl Shelf {
 
     pub fn mark_saved(&mut self, style: Style, px: u8, copy: u8) {
         let mut cuts = self.cuts.iter_mut();
-        if let Some(cut) = cuts.find(|cut| cut.style == style && cut.px == px) {
+        if let Some(cut) = cuts.find(|cut| cut.is(style, px)) {
             cut.saved |= 1 << copy;
         }
     }
@@ -389,22 +466,23 @@ impl Shelf {
     /// Moves the cut to the end of `cuts`, as the most recently used, and leaves
     /// room in it for a page of letters.
     fn use_cut(&mut self, style: Style, px: u8) {
-        let at = self
-            .cuts
-            .iter()
-            .position(|cut| cut.style == style && cut.px == px);
+        let at = self.cuts.iter().position(|cut| cut.is(style, px));
         let mut cut = match at {
             Some(at) => self.cuts.remove(at),
             None => {
                 if self.cuts.len() == MAX_CUTS {
                     self.cuts.remove(0);
                 }
+                // A sample that is chosen has its first letters.
+                let sample = self.sample.take_if(|cut| cut.is(style, px));
+                let letters = sample.map(|cut| (cut.hints, cut.letters, cut.bytes));
+                let (hints, letters, bytes) = letters.unwrap_or_default();
                 Cut {
                     style,
                     px,
-                    hints: None,
-                    letters: BTreeMap::new(),
-                    bytes: 0,
+                    hints,
+                    letters,
+                    bytes,
                     saved: 0,
                 }
             }
