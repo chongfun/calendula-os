@@ -45,9 +45,12 @@ use proto::epub::{
     entry_payload_at, inflate_to_sink, read_payload_at, OwnedZipEntry, ReadAt, ZipError,
     ZipInflateScratch,
 };
+use proto::image::cover::{
+    fit_cover_slots, CoverScaler, CoverSet, CoverSlot, COVER_FILE, COVER_SLOT_COUNT,
+};
 use proto::image::dither::Ditherer;
 use proto::image::index::{
-    DecodeState, DecodeStatus, ImageEntry, ImageFormat, ImagePlace, ProbeStatus,
+    DecodeState, DecodeStatus, ImageEntry, ImageFormat, ImagePlace, ImageSearch, ProbeStatus,
 };
 use proto::image::jpeg::{decode_from_reader, JpegDecodeQuality, JpegError};
 pub use proto::image::pack::SPOOL_FILE;
@@ -91,6 +94,21 @@ pub struct ImageScratch<'a> {
     /// The ZIP inflater: a deflated JPEG's stream, or the spool's outer
     /// stream, then the PNG's zlib stream.
     pub inflate: &'a mut ZipInflateScratch,
+}
+
+/// Extra idle EPUB scratch borrowed only while generating a multi-slot
+/// `COVER.BIN`: backs the shared horizontal resample row and up to three
+/// secondary `CoverScaler`s, `Ditherer`s, row buffers, and write buffers.
+pub struct CoverScratch<'a> {
+    /// `opf` scratch (`16,384` B): `row_h` + secondary scalers, ditherers,
+    /// `luma_out`, and `packed`.
+    pub work: &'a mut [u8],
+    /// Secondary write buffer 1 (`container`, `4,096` B).
+    pub stage1: &'a mut [u8],
+    /// Secondary write buffer 2 (`tail` first half, `2,048` B).
+    pub stage2: &'a mut [u8],
+    /// Secondary write buffer 3 (`tail` second half, `2,048` B).
+    pub stage3: &'a mut [u8],
 }
 
 /// How one image's decode ended.
@@ -149,6 +167,39 @@ impl SessionStats {
             DecodeOutcome::Retry => &mut self.retry,
         };
         *count = count.saturating_add(1);
+    }
+}
+
+/// How a cover pass ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CoverOutcome {
+    /// The thumbnail is in the cover file.
+    Made,
+    /// The book has no cover the decoders take, and the file says so.
+    NoCover,
+    /// A press stopped it, and nothing is kept.
+    Cancelled,
+    /// A card fault. Nothing is kept, and it is tried again later.
+    Retry,
+    /// Nothing says whether the book has a cover: its cache directory is
+    /// another book's, or its image index cannot answer. Nothing is kept,
+    /// and the next time the book is loaded asks again.
+    Unknown,
+}
+
+impl CoverOutcome {
+    /// Its name in bench lines, cut out of one string as
+    /// [`DecodeOutcome::label`] is.
+    pub fn label(self) -> &'static str {
+        const NAMES: &str = "made      none      cancelled retry     unknown   ";
+        let at = self as usize * 10;
+        NAMES.get(at..at + 10).map_or("", str::trim_end)
+    }
+
+    /// Whether the pass has nothing more to do while this book is loaded.
+    pub fn settled(self) -> bool {
+        matches!(self, Self::Made | Self::NoCover | Self::Unknown)
     }
 }
 
@@ -243,6 +294,8 @@ pub enum IdleImageStep {
     Window,
     /// The rest of the book, once its text is laid out.
     Rest,
+    /// The book's cover thumbnail, made once.
+    Cover,
     /// Nothing.
     Nothing,
 }
@@ -256,19 +309,27 @@ pub enum IdleImageStep {
 pub struct IdleImageWork {
     pub window_tried: bool,
     pub rest_stuck: bool,
+    /// The cover pass last stopped on a card fault.
+    pub cover_stuck: bool,
 }
 
 impl IdleImageWork {
-    /// What an idle step on `page` does about images first. A book without
-    /// images, or whose images are all settled, does nothing, so it opens no
-    /// image session after a page turn; nor does a window the note already
-    /// covers. The rest pass waits for the text layout.
+    /// What an idle step on `page` does about images first: the window
+    /// unless the note covers it, then, once the text is laid out, the cover,
+    /// once per loaded book, and the rest. A book with all of it settled
+    /// opens no image session after a page turn.
     pub fn next(self, store: &ReaderStore, page: u32, layout_pending: bool) -> IdleImageStep {
-        if store.image_mode() != 0 || !store.book_has_images() || store.book_images_settled() {
-            IdleImageStep::Nothing
-        } else if !self.window_tried && !window_settled(store, page) {
+        if store.image_mode() != 0 {
+            return IdleImageStep::Nothing;
+        }
+        let images_left = store.book_has_images() && !store.book_images_settled();
+        if images_left && !self.window_tried && !window_settled(store, page) {
             IdleImageStep::Window
-        } else if !layout_pending && !self.rest_stuck {
+        } else if layout_pending {
+            IdleImageStep::Nothing
+        } else if !store.cover_settled() && !self.cover_stuck {
+            IdleImageStep::Cover
+        } else if images_left && !self.rest_stuck {
             IdleImageStep::Rest
         } else {
             IdleImageStep::Nothing
@@ -721,6 +782,343 @@ where
         }
     }
 
+    /// Makes the v3 cover file of the book `source` from the image filed under
+    /// `cover`: four pre-dithered thumbnails in one decode pass, or the
+    /// no-cover mark when the book has no such image or the decoders do not
+    /// take it. An index that cannot answer and an image not probed yet prove
+    /// neither, and write nothing.
+    pub fn make_cover(
+        &mut self,
+        cover: Option<u64>,
+        source: (u32, u32),
+        scratch: &mut ImageScratch<'_>,
+        cover_scratch: &mut CoverScratch<'_>,
+        gives_way: &dyn Fn() -> bool,
+    ) -> CoverOutcome {
+        let started = (self.now_ms)();
+        let found = match cover.map(|hash| self.images.search(hash)) {
+            Some(Ok(ImageSearch::Found(_, entry))) => Some(entry),
+            Some(Ok(ImageSearch::Absent)) | None => None,
+            Some(Ok(ImageSearch::Damaged)) => return CoverOutcome::Unknown,
+            Some(Err(CardFault)) => return CoverOutcome::Retry,
+        };
+        if found.is_some_and(|entry| entry.probe == ProbeStatus::Unprobed) {
+            return CoverOutcome::Unknown;
+        }
+        let target = found.and_then(|entry| {
+            let sizes = (entry.probe == ProbeStatus::Supported)
+                .then(|| fit_cover_slots(entry.width, entry.height))
+                .flatten()?;
+            let mut records = [PackRecord::new(entry.path_hash, 1, 1)?; COVER_SLOT_COUNT];
+            for (slot, (w, h)) in CoverSlot::ALL.into_iter().zip(sizes) {
+                records[slot.index()] = PackRecord::new(entry.path_hash, w, h)?;
+            }
+            let set = CoverSet::from_records(records)?;
+            Some((entry, set))
+        });
+        let mut times = DecodeTimes::default();
+        let outcome = match target {
+            None => self.mark_no_cover(source),
+            Some((entry, set)) => {
+                match self.write_cover(
+                    &entry,
+                    set,
+                    source,
+                    scratch,
+                    cover_scratch,
+                    gives_way,
+                    &mut times,
+                ) {
+                    Ok(()) => CoverOutcome::Made,
+                    Err(Fault::Content) => self.mark_no_cover(source),
+                    Err(fault) => {
+                        // What was written is not a whole thumbnail. A file
+                        // the card will not remove reads as not made.
+                        let _ = upload_store::remove_file_reclaiming_clusters(self.dir, COVER_FILE);
+                        if fault == Fault::Cancelled {
+                            CoverOutcome::Cancelled
+                        } else {
+                            CoverOutcome::Retry
+                        }
+                    }
+                }
+            }
+        };
+        let (src_bytes, width, height) = target.map_or((0, 0, 0), |(entry, set)| {
+            let (primary, _) = set.slot(CoverSlot::PortraitSleep);
+            (entry.compressed_size, primary.width, primary.height)
+        });
+        bench_log!(
+            "bench: cover_decode src_bytes={} out={}x{} ms={} spool_ms={} read_ms={} feed_ms={} sink_ms={} outcome={}",
+            src_bytes,
+            width,
+            height,
+            (self.now_ms)().saturating_sub(started),
+            times.spool_ms,
+            times.read_ms,
+            times.feed_ms,
+            times.sink_ms,
+            outcome.label()
+        );
+        outcome
+    }
+
+    /// Decodes `entry` once at the primary slot's size, simultaneously
+    /// downscaling and dithering all distinct secondary slots into a
+    /// pre-extended `COVER.BIN`, and writes the valid v3 header last.
+    #[inline(never)]
+    #[expect(clippy::too_many_arguments)] // Self, entry, cover set, book id, two scratch bundles, stop check, and timing counters.
+    fn write_cover(
+        &mut self,
+        entry: &ImageEntry,
+        set: CoverSet,
+        source: (u32, u32),
+        scratch: &mut ImageScratch<'_>,
+        cover_scratch: &mut CoverScratch<'_>,
+        gives_way: &dyn Fn() -> bool,
+        times: &mut DecodeTimes,
+    ) -> Result<(), Fault> {
+        if self.archive.is_none() {
+            self.archive = (self.open_archive)();
+        }
+        let archive = self.archive.as_mut().ok_or(Fault::Io)?;
+        let file = self
+            .dir
+            .open_file_in_dir(COVER_FILE, Mode::ReadWriteCreateOrTruncate)
+            .map_err(|_| Fault::Io)?;
+        // Pre-extend with zeros so bytes 0..COVER_HEAD_BYTES stay invalid
+        // until every slot has been written and verified.
+        scratch.stage.fill(0);
+        let mut left = set.total_len();
+        while left > 0 {
+            if gives_way() {
+                return Err(Fault::Cancelled);
+            }
+            let chunk = (left as usize).min(scratch.stage.len());
+            file.write(&scratch.stage[..chunk]).map_err(|_| Fault::Io)?;
+            left -= chunk as u32;
+        }
+
+        let (primary, primary_offset) = set.slot(CoverSlot::PortraitSleep);
+        let src_w = u32::from(primary.width);
+        let src_h = u32::from(primary.height);
+
+        let zip = OwnedZipEntry {
+            compression_method: entry.method,
+            compressed_size: entry.compressed_size,
+            uncompressed_size: entry.uncompressed_size,
+            local_header_offset: entry.local_header_offset,
+        };
+        let path_hash = entry.path_hash;
+        let payload = entry_payload_at(archive, zip, scratch.name, &mut |name| {
+            core::str::from_utf8(name)
+                .is_ok_and(|name| proto::image::path::path_hash(name) == path_hash)
+        })
+        .map_err(zip_fault)?;
+
+        let run_decode = |total_len: u32,
+                          read: &mut ReadPiece<'_>,
+                          scratch: &mut ImageScratch<'_>,
+                          cover_scratch: &mut CoverScratch<'_>,
+                          times: &mut DecodeTimes|
+         -> Result<(), Fault> {
+            let (cells, rest) = scratch
+                .window
+                .split_at_mut_checked(Ditherer::scratch_bytes(src_w))
+                .ok_or(Fault::Content)?;
+            let (packed, decoder_scratch) = rest
+                .split_at_mut_checked(usize::from(primary.stride))
+                .ok_or(Fault::Content)?;
+            let mut max_sec_w = 0u16;
+            for i in 1..COVER_SLOT_COUNT {
+                if set.is_primary(i) {
+                    max_sec_w = max_sec_w.max(set.records()[i].width);
+                }
+            }
+            let row_h_bytes = if max_sec_w > 0 {
+                3 + 4 * usize::from(max_sec_w)
+            } else {
+                0
+            };
+            let (row_h_raw, mut work_rest) = cover_scratch
+                .work
+                .split_at_mut_checked(row_h_bytes)
+                .ok_or(Fault::Content)?;
+            let row_h = if max_sec_w > 0 {
+                CoverScaler::row_h_from_scratch(row_h_raw, max_sec_w).ok_or(Fault::Content)?
+            } else {
+                &mut []
+            };
+            let mut stages: [Option<&mut [u8]>; 3] = [
+                Some(&mut *cover_scratch.stage1),
+                Some(&mut *cover_scratch.stage2),
+                Some(&mut *cover_scratch.stage3),
+            ];
+            let mut stage_idx = 0usize;
+            let mut extras: [Option<SecondaryCoverSlot<'_, '_, D, T, ND, NF, NV>>; 3] =
+                [None, None, None];
+            for (slot_pos, slot) in CoverSlot::ALL[1..].iter().enumerate() {
+                let i = slot.index();
+                if !set.is_primary(i) {
+                    continue;
+                }
+                let (rec, offset) = set.slot(*slot);
+                let (scaler_buf, r1) = work_rest
+                    .split_at_mut_checked(CoverScaler::scratch_bytes(rec.width))
+                    .ok_or(Fault::Content)?;
+                let (dither_buf, r2) = r1
+                    .split_at_mut_checked(Ditherer::scratch_bytes(u32::from(rec.width)))
+                    .ok_or(Fault::Content)?;
+                let (luma_out, r3) = r2
+                    .split_at_mut_checked(usize::from(rec.width))
+                    .ok_or(Fault::Content)?;
+                let (sec_packed, r4) = r3
+                    .split_at_mut_checked(usize::from(rec.stride))
+                    .ok_or(Fault::Content)?;
+                work_rest = r4;
+                let stage_buf = stages[stage_idx].take().ok_or(Fault::Content)?;
+                stage_idx += 1;
+                extras[slot_pos] = Some(SecondaryCoverSlot {
+                    scaler: CoverScaler::new(
+                        scaler_buf,
+                        (primary.width, primary.height),
+                        (rec.width, rec.height),
+                    )
+                    .ok_or(Fault::Content)?,
+                    ditherer: Ditherer::new(dither_buf, u32::from(rec.width))
+                        .map_err(|_| Fault::Content)?,
+                    luma_out,
+                    packed: sec_packed,
+                    out: SeekStaged::new(&file, stage_buf, offset),
+                    expected_rows: rec.height,
+                    expected_bytes: rec.rows_len(),
+                });
+            }
+
+            let mut sink = CoverPackSink {
+                ditherer: Ditherer::new(cells, src_w).map_err(|_| Fault::Content)?,
+                packed,
+                out: SeekStaged::new(&file, &mut *scratch.stage, primary_offset),
+                row_h,
+                extras,
+                gives_way,
+                height: src_h,
+                rows: 0,
+                now_ms: self.now_ms,
+                sink_ms: 0,
+            };
+
+            if entry.format == ImageFormat::Jpeg {
+                let mut read_ms = 0u64;
+                let total_started = (self.now_ms)();
+                let decoded = decode_from_reader(
+                    decoder_scratch,
+                    &mut *scratch.input,
+                    total_len,
+                    (src_w, src_h),
+                    &mut |at, buf| {
+                        if gives_way() {
+                            return Err(JpegError::Sink(SinkError::Cancelled));
+                        }
+                        let started = (self.now_ms)();
+                        let res = read(at, buf);
+                        read_ms += (self.now_ms)().saturating_sub(started);
+                        res.map_err(fault_to_jpeg)
+                    },
+                    gives_way,
+                    &mut sink,
+                );
+                let total_ms = (self.now_ms)().saturating_sub(total_started);
+                times.read_ms = read_ms;
+                times.feed_ms = total_ms.saturating_sub(read_ms);
+                times.sink_ms = sink.sink_ms;
+                let _ = decoded.map_err(jpeg_fault)?;
+            } else {
+                let mut decoder =
+                    PngDecoder::new(decoder_scratch, src_w, src_h).map_err(png_fault)?;
+                let inflate = &mut *scratch.inflate;
+                let input = &mut *scratch.input;
+                let mut fed = 0u32;
+                while fed < total_len && !decoder.is_complete() {
+                    let len = (total_len - fed).min(input.len() as u32) as usize;
+                    let piece = &mut input[..len];
+                    read(fed, piece)?;
+                    for bytes in piece.chunks(FEED_BYTES) {
+                        if gives_way() {
+                            return Err(Fault::Cancelled);
+                        }
+                        decoder.feed(inflate, bytes, &mut sink).map_err(png_fault)?;
+                        if decoder.is_complete() {
+                            break;
+                        }
+                    }
+                    fed += len as u32;
+                }
+                decoder.finish(inflate, &mut sink).map_err(png_fault)?;
+            }
+
+            if sink.rows != src_h {
+                return Err(Fault::Content);
+            }
+            sink.out.flush().map_err(|_| Fault::Io)?;
+            if sink.out.written != primary.rows_len() {
+                return Err(Fault::Content);
+            }
+            for extra in sink.extras.iter_mut().flatten() {
+                extra.out.flush().map_err(|_| Fault::Io)?;
+                if extra.scaler.emitted_rows() != extra.expected_rows
+                    || extra.out.written != extra.expected_bytes
+                {
+                    return Err(Fault::Content);
+                }
+            }
+            Ok(())
+        };
+
+        match entry.method {
+            0 => {
+                let mut read = |at, buf: &mut [u8]| {
+                    read_payload_at(archive, payload + at, buf).map_err(zip_fault)
+                };
+                run_decode(
+                    entry.compressed_size,
+                    &mut read,
+                    scratch,
+                    cover_scratch,
+                    times,
+                )?;
+            }
+            8 => {
+                if entry.uncompressed_size > DEFLATED_MAX_BYTES {
+                    return Err(Fault::Content);
+                }
+                let started = (self.now_ms)();
+                let spooled = spool(archive, zip, payload, self.dir, scratch, gives_way);
+                times.spool_ms = (self.now_ms)().saturating_sub(started);
+                let decoded = spooled.and_then(|(spool_file, len)| {
+                    let mut read = |at, buf: &mut [u8]| read_spool(&spool_file, at, buf);
+                    run_decode(len, &mut read, scratch, cover_scratch, times)
+                });
+                let _ = upload_store::remove_file_reclaiming_clusters(self.dir, SPOOL_FILE);
+                decoded?;
+            }
+            _ => return Err(Fault::Content),
+        }
+
+        file.seek_from_start(0).map_err(|_| Fault::Io)?;
+        file.write(&set.encode_header(source))
+            .map_err(|_| Fault::Io)?;
+        file.flush().map_err(|_| Fault::Io)
+    }
+
+    fn mark_no_cover(&self, source: (u32, u32)) -> CoverOutcome {
+        if crate::cover::mark_no_cover(self.dir, source) {
+            CoverOutcome::NoCover
+        } else {
+            CoverOutcome::Retry
+        }
+    }
+
     /// Decodes one image at `size` into the pack and records the outcome in
     /// its entry, logging a `bench: image_decode` line.
     fn decode(
@@ -815,76 +1213,17 @@ where
         };
         let offset = pack.length();
         pack.seek_from_end(0).map_err(|_| Fault::Io)?;
-        let zip = OwnedZipEntry {
-            compression_method: entry.method,
-            compressed_size: entry.compressed_size,
-            uncompressed_size: entry.uncompressed_size,
-            local_header_offset: entry.local_header_offset,
-        };
-        let path_hash = entry.path_hash;
-        let payload = entry_payload_at(archive, zip, scratch.name, &mut |name| {
-            core::str::from_utf8(name)
-                .is_ok_and(|name| proto::image::path::path_hash(name) == path_hash)
-        })
-        .map_err(zip_fault)?;
-        let status = match entry.method {
-            0 => {
-                let read = &mut |at, buf: &mut [u8]| {
-                    read_payload_at(archive, payload + at, buf).map_err(zip_fault)
-                };
-                if entry.format == ImageFormat::Jpeg {
-                    decode_jpeg_reader(
-                        record,
-                        entry.compressed_size,
-                        read,
-                        pack,
-                        scratch,
-                        gives_way,
-                        (self.now_ms, times),
-                    )?
-                } else {
-                    decode_stream(
-                        record,
-                        entry.compressed_size,
-                        read,
-                        pack,
-                        scratch,
-                        gives_way,
-                    )?;
-                    DecodeStatus::Decoded
-                }
-            }
-            8 => {
-                if entry.uncompressed_size > DEFLATED_MAX_BYTES {
-                    return Err(Fault::Content);
-                }
-                let started = (self.now_ms)();
-                let spooled = spool(archive, zip, payload, self.dir, scratch, gives_way);
-                times.spool_ms = (self.now_ms)().saturating_sub(started);
-                let now_ms = self.now_ms;
-                let decoded = spooled.and_then(|(spool, len)| {
-                    let read = &mut |at, buf: &mut [u8]| read_spool(&spool, at, buf);
-                    if entry.format == ImageFormat::Jpeg {
-                        decode_jpeg_reader(
-                            record,
-                            len,
-                            read,
-                            pack,
-                            scratch,
-                            gives_way,
-                            (now_ms, times),
-                        )
-                    } else {
-                        decode_stream(record, len, read, pack, scratch, gives_way)?;
-                        Ok(DecodeStatus::Decoded)
-                    }
-                });
-                // The spool's handle is closed by now: delete it.
-                let _ = upload_store::remove_file_reclaiming_clusters(self.dir, SPOOL_FILE);
-                decoded?
-            }
-            _ => return Err(Fault::Content),
-        };
+        let status = decode_entry(
+            archive,
+            self.dir,
+            self.now_ms,
+            entry,
+            record,
+            pack,
+            scratch,
+            gives_way,
+            times,
+        )?;
         // The index may point at the record only once the pack's directory
         // entry covers it.
         pack.flush().map_err(|_| Fault::Io)?;
@@ -927,6 +1266,90 @@ where
         slog!("images: pack started afresh; {} bytes were in use", live);
         self.pack.as_ref().map(|_| ()).ok_or(Fault::Io)
     }
+}
+
+/// Decodes the image `entry` names out of `archive` into `record`'s header
+/// and rows, written to `out` from where it stands. A deflated image goes
+/// through the spool in `dir`.
+#[expect(clippy::too_many_arguments)] // Archive, cache dir, clock, entry, record, output file, scratch, stop check, and timing counters.
+fn decode_entry<R, D, T, const ND: usize, const NF: usize, const NV: usize>(
+    archive: &mut R,
+    dir: &Directory<'_, D, T, ND, NF, NV>,
+    now_ms: fn() -> u64,
+    entry: &ImageEntry,
+    record: PackRecord,
+    pack: &File<'_, D, T, ND, NF, NV>,
+    scratch: &mut ImageScratch<'_>,
+    gives_way: &dyn Fn() -> bool,
+    times: &mut DecodeTimes,
+) -> Result<DecodeStatus, Fault>
+where
+    R: ReadAt,
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let zip = OwnedZipEntry {
+        compression_method: entry.method,
+        compressed_size: entry.compressed_size,
+        uncompressed_size: entry.uncompressed_size,
+        local_header_offset: entry.local_header_offset,
+    };
+    let path_hash = entry.path_hash;
+    let payload = entry_payload_at(archive, zip, scratch.name, &mut |name| {
+        core::str::from_utf8(name)
+            .is_ok_and(|name| proto::image::path::path_hash(name) == path_hash)
+    })
+    .map_err(zip_fault)?;
+    let status = match entry.method {
+        0 => {
+            let read = &mut |at, buf: &mut [u8]| {
+                read_payload_at(archive, payload + at, buf).map_err(zip_fault)
+            };
+            if entry.format == ImageFormat::Jpeg {
+                decode_jpeg_reader(
+                    record,
+                    entry.compressed_size,
+                    read,
+                    pack,
+                    scratch,
+                    gives_way,
+                    (now_ms, times),
+                )?
+            } else {
+                decode_stream(
+                    record,
+                    entry.compressed_size,
+                    read,
+                    pack,
+                    scratch,
+                    gives_way,
+                )?;
+                DecodeStatus::Decoded
+            }
+        }
+        8 => {
+            if entry.uncompressed_size > DEFLATED_MAX_BYTES {
+                return Err(Fault::Content);
+            }
+            let started = now_ms();
+            let spooled = spool(archive, zip, payload, dir, scratch, gives_way);
+            times.spool_ms = now_ms().saturating_sub(started);
+            let decoded = spooled.and_then(|(spool, len)| {
+                let read = &mut |at, buf: &mut [u8]| read_spool(&spool, at, buf);
+                if entry.format == ImageFormat::Jpeg {
+                    decode_jpeg_reader(record, len, read, pack, scratch, gives_way, (now_ms, times))
+                } else {
+                    decode_stream(record, len, read, pack, scratch, gives_way)?;
+                    Ok(DecodeStatus::Decoded)
+                }
+            });
+            // The spool's handle is closed by now: delete it.
+            let _ = upload_store::remove_file_reclaiming_clusters(dir, SPOOL_FILE);
+            decoded?
+        }
+        _ => return Err(Fault::Content),
+    };
+    Ok(status)
 }
 
 /// Inflates a deflated image to the spool, through `scratch.input` and the
@@ -1295,6 +1718,142 @@ where
         let taken = self.sink.take_row(luma);
         self.sink_ms += (self.now_ms)().saturating_sub(started);
         taken
+    }
+}
+
+/// Write buffer targeting a fixed offset range inside a pre-extended file.
+struct SeekStaged<'a, 'f, D, T, const ND: usize, const NF: usize, const NV: usize>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    file: &'f File<'f, D, T, ND, NF, NV>,
+    buf: &'a mut [u8],
+    len: usize,
+    file_pos: u32,
+    written: u32,
+}
+
+impl<'a, 'f, D, T, const ND: usize, const NF: usize, const NV: usize>
+    SeekStaged<'a, 'f, D, T, ND, NF, NV>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    fn new(file: &'f File<'f, D, T, ND, NF, NV>, buf: &'a mut [u8], start_offset: u32) -> Self {
+        Self {
+            file,
+            buf,
+            len: 0,
+            file_pos: start_offset,
+            written: 0,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> Result<(), ()> {
+        if bytes.len() > self.buf.len() - self.len {
+            self.flush()?;
+        }
+        match self.buf.get_mut(self.len..self.len + bytes.len()) {
+            Some(room) => {
+                room.copy_from_slice(bytes);
+                self.len += bytes.len();
+                Ok(())
+            }
+            None => {
+                self.file.seek_from_start(self.file_pos).map_err(|_| ())?;
+                self.file.write(bytes).map_err(|_| ())?;
+                let n = bytes.len() as u32;
+                self.file_pos = self.file_pos.checked_add(n).ok_or(())?;
+                self.written = self.written.checked_add(n).ok_or(())?;
+                Ok(())
+            }
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), ()> {
+        let len = core::mem::take(&mut self.len);
+        if len == 0 {
+            return Ok(());
+        }
+        self.file.seek_from_start(self.file_pos).map_err(|_| ())?;
+        self.file.write(&self.buf[..len]).map_err(|_| ())?;
+        let n = len as u32;
+        self.file_pos = self.file_pos.checked_add(n).ok_or(())?;
+        self.written = self.written.checked_add(n).ok_or(())?;
+        Ok(())
+    }
+}
+
+/// One distinct secondary cover slot fed by [`CoverPackSink`].
+struct SecondaryCoverSlot<'a, 'f, D, T, const ND: usize, const NF: usize, const NV: usize>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    scaler: CoverScaler<'a>,
+    ditherer: Ditherer<'a>,
+    luma_out: &'a mut [u8],
+    packed: &'a mut [u8],
+    out: SeekStaged<'a, 'f, D, T, ND, NF, NV>,
+    expected_rows: u16,
+    expected_bytes: u32,
+}
+
+/// Multi-slot sink for a single cover decode pass: dithers the primary slot
+/// directly and downscales+dithers up to three distinct secondary slots into
+/// their pre-extended offsets inside `COVER.BIN`.
+struct CoverPackSink<'a, 'f, D, T, const ND: usize, const NF: usize, const NV: usize>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    ditherer: Ditherer<'a>,
+    packed: &'a mut [u8],
+    out: SeekStaged<'a, 'f, D, T, ND, NF, NV>,
+    row_h: &'a mut [u32],
+    extras: [Option<SecondaryCoverSlot<'a, 'f, D, T, ND, NF, NV>>; 3],
+    gives_way: &'a dyn Fn() -> bool,
+    height: u32,
+    rows: u32,
+    now_ms: fn() -> u64,
+    sink_ms: u64,
+}
+
+impl<D, T, const ND: usize, const NF: usize, const NV: usize> LumaSink
+    for CoverPackSink<'_, '_, D, T, ND, NF, NV>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    fn row(&mut self, _y: u32, luma: &[u8]) -> Result<(), SinkError> {
+        if self.rows >= self.height {
+            self.rows += 1;
+            return Ok(());
+        }
+        let started = (self.now_ms)();
+        if (self.gives_way)() {
+            return Err(SinkError::Cancelled);
+        }
+        self.ditherer
+            .row(luma, self.packed)
+            .map_err(|_| SinkError::Io)?;
+        self.out.push(self.packed).map_err(|_| SinkError::Io)?;
+        for extra in self.extras.iter_mut().flatten() {
+            let dst_w = usize::from(extra.scaler.dst_width());
+            let row_h = &mut self.row_h[..dst_w];
+            let luma_out = &mut extra.luma_out[..dst_w];
+            let ditherer = &mut extra.ditherer;
+            let packed = &mut *extra.packed;
+            let out = &mut extra.out;
+            extra.scaler.push_row(luma, row_h, luma_out, |scaled| {
+                ditherer.row(scaled, packed).map_err(|_| SinkError::Io)?;
+                out.push(packed).map_err(|_| SinkError::Io)
+            })?;
+        }
+        self.rows += 1;
+        self.sink_ms += (self.now_ms)().saturating_sub(started);
+        Ok(())
     }
 }
 

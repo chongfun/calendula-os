@@ -7,6 +7,7 @@
 //! idle while an image decodes: the XHTML window for scratch and the ZIP
 //! inflater for the zlib stream.
 
+pub mod cover;
 pub mod dither;
 mod fit;
 pub mod index;

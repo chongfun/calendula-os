@@ -363,6 +363,34 @@ impl<'a> ReaderCacheScratch<'a> {
         )
     }
 
+    /// Idle EPUB scratch borrowed by the single-pass cover generator:
+    /// `ImageScratch` for the primary slot and decoder, plus `CoverScratch`
+    /// for up to three secondary downscalers, ditherers, and write buffers.
+    pub fn cover_parts(
+        &mut self,
+    ) -> (
+        crate::image_decode::ImageScratch<'_>,
+        crate::image_decode::CoverScratch<'_>,
+    ) {
+        let (input, stage) = self.compressed.split_at_mut(READER_COMPRESSED_SCRATCH / 2);
+        let (stage2, stage3) = self.tail.split_at_mut(READER_TAIL_SCRATCH / 2);
+        (
+            crate::image_decode::ImageScratch {
+                input,
+                stage,
+                window: &mut self.xhtml[..],
+                name: &mut self.name[..],
+                inflate: &mut *self.zip_inflate,
+            },
+            crate::image_decode::CoverScratch {
+                work: &mut self.opf[..],
+                stage1: &mut self.container[..],
+                stage2,
+                stage3,
+            },
+        )
+    }
+
     /// The buffer a page's image rows stream through as the page draws: the
     /// XHTML window, idle while no spine is being laid out.
     pub fn image_band(&mut self) -> &mut [u8] {
@@ -1178,7 +1206,13 @@ pub(crate) fn book_locator(library: &ReaderStore, index: usize) -> Option<(BookR
 /// the record is unreadable, names a root this build does not know, or no
 /// longer carries this identity, so no keyed cache access can prove ownership.
 #[inline(never)]
-fn record_location<D, T, const MAX_DIRS: usize, const MAX_FILES: usize, const MAX_VOLUMES: usize>(
+pub(crate) fn record_location<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
     root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
     index: usize,
     identity: (u32, u32),
@@ -2054,7 +2088,12 @@ impl CatalogReadingSection {
                 )
             })
             .unwrap_or(false);
-        if !restored {
+        if restored {
+            // `load_v2_section_by_global_page` verified the directory's claim
+            // for `owner`, so adopt `key` even when `follow_move` cleared it
+            // after a transient claim-lookup fault during a move carry.
+            library.set_cache_key(key.as_str());
+        } else {
             library.clear_lines();
             slog!("storage: catalog refresh could not restore the resident reading section");
         }
@@ -3115,6 +3154,7 @@ where
         stylesheet_read_ops: 0,
         stylesheet_read_bytes: 0,
         read_budget_exceeded: false,
+        stop: None,
     };
     let zip = ZipStream::new(reader, scratch.tail)?;
     slog!(
@@ -5032,6 +5072,9 @@ pub(crate) struct SdFileReadAt<
     stylesheet_read_ops: u32,
     stylesheet_read_bytes: u32,
     read_budget_exceeded: bool,
+    /// Asked before each read. True refuses the read, for a caller that
+    /// gives way to a press.
+    stop: Option<&'a dyn Fn() -> bool>,
 }
 
 struct ReadBudgetSnapshot {
@@ -5060,7 +5103,15 @@ where
             stylesheet_read_ops: 0,
             stylesheet_read_bytes: 0,
             read_budget_exceeded: false,
+            stop: None,
         }
+    }
+
+    /// Refuse every read once `stop` answers true. The refusal reads as a
+    /// failed read, so the caller keeps its own note of why it stopped.
+    pub(crate) fn stopping_when(mut self, stop: &'a dyn Fn() -> bool) -> Self {
+        self.stop = Some(stop);
+        self
     }
 
     fn snapshot_read_budget(&self) -> ReadBudgetSnapshot {
@@ -5165,6 +5216,9 @@ where
     }
 
     fn read_at(&mut self, offset: u32, out: &mut [u8]) -> Result<usize, Self::Error> {
+        if self.stop.is_some_and(|stop| stop()) {
+            return Err(());
+        }
         if self.read_ops >= self.max_read_ops || self.read_bytes >= self.max_read_bytes {
             self.read_budget_exceeded = true;
             slog!(

@@ -3257,6 +3257,114 @@ where
     Ok(collector.finish())
 }
 
+/// How a manifest item can be the package's cover image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoverItem {
+    /// It carries the `cover-image` property.
+    Declared,
+    /// It is an image whose id or path says cover.
+    Named,
+}
+
+/// Whether a manifest item can be the cover image. The first declared item
+/// is the cover, and with none declared the first named one is.
+fn manifest_cover_item(
+    id: &str,
+    href: &str,
+    media_type: &str,
+    properties: &str,
+) -> Option<CoverItem> {
+    let declared = properties
+        .split_ascii_whitespace()
+        .any(|prop| prop == "cover-image");
+    if declared {
+        Some(CoverItem::Declared)
+    } else if media_type.starts_with("image/")
+        && (id.eq_ignore_ascii_case("cover") || href.to_ascii_lowercase_contains("cover"))
+    {
+        Some(CoverItem::Named)
+    } else {
+        None
+    }
+}
+
+/// Outcome of scanning an OPF package for its cover image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpfCover<T> {
+    /// The package names this cover item.
+    Found(T),
+    /// The whole manifest was scanned without an overflow and names no cover item.
+    None,
+    /// A `manifest` or `item` tag overflowed the tokenizer buffer before a
+    /// `cover-image` item was found, so the scan cannot prove the book has no cover.
+    Unknown,
+}
+
+/// Finds the package's cover image, the one [`parse_opf_streamed`] reports,
+/// in one pass that keeps nothing else. `keep` is handed the href of each
+/// item that may be the cover, and what it returns for the cover comes back.
+/// With no arena to fill, a package of any length gives a whole answer unless
+/// a `manifest` or `item` tag overflows the tokenizer buffer before a declared
+/// `cover-image` item is found, in which case it returns [`OpfCover::Unknown`].
+#[inline(never)]
+pub fn find_opf_cover_streamed<R, T>(
+    mut replay: R,
+    mut keep: impl FnMut(&str) -> T,
+) -> Result<OpfCover<T>, EpubError>
+where
+    R: FnMut(&mut dyn FnMut(&[u8]) -> Result<(), EpubError>) -> Result<(), EpubError>,
+{
+    let mut tokenizer = StreamingXmlTokenizer::new();
+    let mut in_manifest = false;
+    let mut overflow = false;
+    let mut declared = None;
+    let mut named = None;
+    let mut handle = |event: TokEvent<'_>| {
+        match event {
+            TokEvent::StartTag(tag) if tag_name_is(tag, "manifest") => {
+                in_manifest = !tag.ends_with('/');
+            }
+            TokEvent::EndTag(tag) if tag_name_is(tag, "manifest") => in_manifest = false,
+            TokEvent::StartTag(tag) if in_manifest && tag_name_is(tag, "item") => {
+                if let (Some(id), Some(href)) = (attr_value(tag, "id"), attr_value(tag, "href")) {
+                    let media_type = attr_value(tag, "media-type").unwrap_or("");
+                    let properties = attr_value(tag, "properties").unwrap_or("");
+                    match manifest_cover_item(id, href, media_type, properties) {
+                        Some(CoverItem::Declared) if declared.is_none() => {
+                            declared = Some(keep(href));
+                        }
+                        Some(CoverItem::Named) if named.is_none() => named = Some(keep(href)),
+                        _ => {}
+                    }
+                }
+            }
+            TokEvent::TagOverflow { tag, is_end, .. } => {
+                if tag_name_is(tag, "manifest") {
+                    if is_end {
+                        in_manifest = false;
+                    } else if declared.is_none() {
+                        overflow = true;
+                    }
+                } else if in_manifest && !is_end && tag_name_is(tag, "item") && declared.is_none() {
+                    overflow = true;
+                }
+            }
+            _ => {}
+        }
+        Ok::<(), EpubError>(())
+    };
+    // `finish` emits TagOverflow for an unclosed oversized tag at EOF.
+    replay(&mut |chunk| tokenizer.feed(chunk, &mut handle))?;
+    tokenizer.finish(&mut handle)?;
+    Ok(if overflow {
+        OpfCover::Unknown
+    } else if let Some(cover) = declared.or(named) {
+        OpfCover::Found(cover)
+    } else {
+        OpfCover::None
+    })
+}
+
 /// Compatibility helper for callers that only need the historical title.
 #[inline(never)]
 pub fn parse_opf_metadata_streamed<R>(replay: R) -> Result<Option<heapless::String<64>>, EpubError>
@@ -3898,12 +4006,9 @@ impl<'b> OpfCollector<'b> {
             .any(|prop| prop == "nav");
         let is_ncx =
             media_type.eq_ignore_ascii_case("application/x-dtbncx+xml") || href.ends_with(".ncx");
-        let is_cover_image = properties
-            .split_ascii_whitespace()
-            .any(|prop| prop == "cover-image");
+        let cover = manifest_cover_item(id, href, media_type, properties);
         let names_cover = id == "cover" || href.contains("cover");
-        let is_image = media_type.starts_with("image/");
-        if names_cover || is_cover_image {
+        if names_cover || cover == Some(CoverItem::Declared) {
             self.any_cover = true;
         }
         if is_nav && self.nav.is_none() {
@@ -3912,13 +4017,12 @@ impl<'b> OpfCollector<'b> {
         if is_ncx && self.ncx.is_none() {
             self.ncx = self.push(href);
         }
-        if is_cover_image && self.cover.is_none() {
-            self.cover = self.push(href);
-        } else if is_image
-            && self.image_cover.is_none()
-            && (id.eq_ignore_ascii_case("cover") || href.to_ascii_lowercase_contains("cover"))
-        {
-            self.image_cover = self.push(href);
+        match cover {
+            Some(CoverItem::Declared) if self.cover.is_none() => self.cover = self.push(href),
+            Some(CoverItem::Named) if self.image_cover.is_none() => {
+                self.image_cover = self.push(href);
+            }
+            _ => {}
         }
         // Fill every spine slot that names this item (a spine may list an
         // item twice); its strings are stored once.
@@ -15687,6 +15791,155 @@ mod tests {
             0,
             "OPS/content.opf",
         )
+    }
+
+    fn scan_cover_in_chunks(opf: &str, chunk: usize) -> OpfCover<std::string::String> {
+        find_opf_cover_streamed(
+            |feed| {
+                for piece in opf.as_bytes().chunks(chunk) {
+                    feed(piece)?;
+                }
+                Ok(())
+            },
+            |href| std::string::String::from(href),
+        )
+        .expect("the scan reads the package")
+    }
+
+    #[test]
+    fn the_cover_scan_names_the_cover_the_package_parser_names() {
+        let chapter = r#"<item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>"#;
+        let declared = r#"<item id="front" href="art/front.png" media-type="image/png" properties="x cover-image"/>"#;
+        let named_by_id = r#"<item id="Cover" href="art/one.jpg" media-type="image/jpeg"/>"#;
+        let named_by_path = r#"<item id="i2" href="art/COVER-2.jpg" media-type="image/jpeg"/>"#;
+        let cover_page =
+            r#"<item id="cover" href="cover.xhtml" media-type="application/xhtml+xml"/>"#;
+        let no_id =
+            r#"<item href="art/cover.png" media-type="image/png" properties="cover-image"/>"#;
+        let manifests: [(&[&str], Option<&str>); 7] = [
+            (&[chapter, declared], Some("art/front.png")),
+            (&[named_by_id, chapter, declared], Some("art/front.png")),
+            (
+                &[chapter, named_by_path, named_by_id],
+                Some("art/COVER-2.jpg"),
+            ),
+            (&[named_by_id, named_by_path], Some("art/one.jpg")),
+            (&[chapter, cover_page], None),
+            (&[no_id, chapter], None),
+            (&[chapter], None),
+        ];
+        for (items, cover) in manifests {
+            let opf = std::format!(
+                "<package><metadata><dc:title>T</dc:title></metadata><manifest>{}</manifest>\
+                 <spine><itemref idref=\"c1\"/></spine></package>",
+                items.concat()
+            );
+            let mut arena = [0u8; 4096];
+            let package = parse_streamed_in_chunks(&opf, 64, &mut arena).expect("opf parses");
+            assert_eq!(package.cover_href, cover, "{opf}");
+            let expected = match cover {
+                Some(href) => OpfCover::Found(std::string::String::from(href)),
+                None => OpfCover::None,
+            };
+            for chunk in [1, 7, opf.len()] {
+                assert_eq!(scan_cover_in_chunks(&opf, chunk), expected, "{opf}");
+            }
+        }
+        // An item outside the manifest is no cover to either.
+        let outside = std::format!("<package>{declared}<manifest>{chapter}</manifest></package>");
+        assert_eq!(scan_cover_in_chunks(&outside, 16), OpfCover::None);
+    }
+
+    #[test]
+    fn the_cover_scan_reports_unknown_on_manifest_or_item_overflow() {
+        let padding = "x".repeat(1200);
+        let declared = r#"<item id="front" href="art/front.png" media-type="image/png" properties="cover-image"/>"#;
+        let named = r#"<item id="cover" href="art/named.jpg" media-type="image/jpeg"/>"#;
+        let huge_item = std::format!(
+            r#"<item id="front" data-pad="{padding}" href="art/huge.jpg" media-type="image/jpeg" properties="cover-image"/>"#
+        );
+
+        // Overflowed item carrying cover-image (alone and with a later named cover).
+        let opf_item = std::format!("<package><manifest>{huge_item}</manifest></package>");
+        assert_eq!(scan_cover_in_chunks(&opf_item, 128), OpfCover::Unknown);
+        let opf_item_named =
+            std::format!("<package><manifest>{huge_item}{named}</manifest></package>");
+        assert_eq!(
+            scan_cover_in_chunks(&opf_item_named, 128),
+            OpfCover::Unknown
+        );
+
+        // Overflowed manifest start tag hides all items inside it.
+        let opf_manifest = std::format!(
+            "<package><manifest data-pad=\"{padding}\">{declared}</manifest></package>"
+        );
+        assert_eq!(scan_cover_in_chunks(&opf_manifest, 128), OpfCover::Unknown);
+
+        // An overflowed item after an already-declared cover-image keeps the found cover.
+        let opf_after_declared =
+            std::format!("<package><manifest>{declared}{huge_item}</manifest></package>");
+        assert_eq!(
+            scan_cover_in_chunks(&opf_after_declared, 128),
+            OpfCover::Found(std::string::String::from("art/front.png"))
+        );
+
+        // An overflowed tag outside manifest/item does not affect the result.
+        let opf_meta = std::format!(
+            "<package><metadata><meta data-pad=\"{padding}\" name=\"n\" content=\"c\"/></metadata>\
+             <manifest>{declared}</manifest></package>"
+        );
+        assert_eq!(
+            scan_cover_in_chunks(&opf_meta, 128),
+            OpfCover::Found(std::string::String::from("art/front.png"))
+        );
+
+        // Unclosed overflowed <manifest> or <item> at EOF must still report Unknown.
+        let unclosed_manifest = std::format!("<package><manifest data-pad=\"{padding}");
+        assert_eq!(
+            scan_cover_in_chunks(&unclosed_manifest, 128),
+            OpfCover::Unknown
+        );
+        let unclosed_item =
+            std::format!("<package><manifest><item id=\"front\" data-pad=\"{padding}");
+        assert_eq!(scan_cover_in_chunks(&unclosed_item, 128), OpfCover::Unknown);
+        let unclosed_item_after_named =
+            std::format!("<package><manifest>{named}<item id=\"front\" data-pad=\"{padding}");
+        assert_eq!(
+            scan_cover_in_chunks(&unclosed_item_after_named, 128),
+            OpfCover::Unknown
+        );
+    }
+
+    #[test]
+    fn the_cover_scan_finds_a_cover_the_arena_has_no_room_for() {
+        // 520 chapters fill the reader's 16 KB arena before the cover item,
+        // the last in the manifest, streams by.
+        let mut opf = std::format!(
+            "<package><metadata><dc:title>{}</dc:title></metadata><manifest>",
+            "T".repeat(200)
+        );
+        for index in 0..520 {
+            opf.push_str(&std::format!(
+                "<item id=\"ch{index}\" href=\"Text/chapter-{index:04}.xhtml\" \
+                 media-type=\"application/xhtml+xml\"/>"
+            ));
+        }
+        let cover = std::format!("Images/{}.jpg", "front".repeat(13));
+        opf.push_str(&std::format!(
+            "<item id=\"art\" href=\"{cover}\" media-type=\"image/jpeg\" \
+             properties=\"cover-image\"/></manifest><spine>"
+        ));
+        for index in 0..520 {
+            opf.push_str(&std::format!("<itemref idref=\"ch{index}\"/>"));
+        }
+        opf.push_str("</spine></package>");
+
+        let mut arena = [0u8; 16_384];
+        let package = parse_streamed_in_chunks(&opf, 512, &mut arena).expect("opf parses");
+        assert_eq!(package.cover_href, None, "the arena had no room for it");
+        assert!(package.spine_truncated);
+
+        assert_eq!(scan_cover_in_chunks(&opf, 512), OpfCover::Found(cover));
     }
 
     #[test]

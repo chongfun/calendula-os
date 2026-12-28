@@ -7,7 +7,7 @@
 
 use crate::book_build::{self, ReaderCacheScratch};
 use crate::card::Card;
-use crate::image_decode::{IdleImageStep, IdleImageWork};
+use crate::image_decode::{CoverOutcome, IdleImageStep, IdleImageWork};
 use crate::image_session::{self, ImagePass};
 use crate::metadata::{self, MetadataDiscovery, ProbeOutcome};
 use app_core::storage_loop::{OpenAction, OpenSequence};
@@ -692,7 +692,15 @@ impl StorageTask {
             .background_build
             .is_some_and(|pending| pending.book_id == request.book_id);
         let step = self.images.next(sd_library, request.page, layout_pending);
-        (step != IdleImageStep::Nothing).then_some((index, request.page, step))
+        // The cover waits for a place the reader is waiting on.
+        let place_due = self
+            .pending_place
+            .as_ref()
+            .is_some_and(|waiting| pending_place_due(waiting, last_request));
+        if step == IdleImageStep::Nothing || (step == IdleImageStep::Cover && place_due) {
+            return None;
+        }
+        Some((index, request.page, step))
     }
 
     /// One idle image pass, in a slice of its own. A window pass that
@@ -716,6 +724,20 @@ impl StorageTask {
         let pass = match step {
             IdleImageStep::Window => ImagePass::Window,
             IdleImageStep::Rest => ImagePass::Rest,
+            IdleImageStep::Cover => {
+                let made = image_session::make_cover_while_idle(
+                    card, sd_library, index, scratch, &gives_way,
+                );
+                // After a card fault or a book it could not reach, the cover
+                // pass waits for the reader's next action. A pass a press
+                // stopped runs again by itself.
+                if !matches!(made, Some(outcome) if outcome.settled())
+                    && made != Some(CoverOutcome::Cancelled)
+                {
+                    self.images.cover_stuck = true;
+                }
+                return;
+            }
             IdleImageStep::Nothing => return,
         };
         let end = image_session::decode_images_while_idle(
@@ -6459,7 +6481,8 @@ mod tests {
         );
         assert!(sd_library.adopt_active_as_reading_book(0));
         sd_library.finish_book_load(0, 0, BookLoadStatus::Ready);
-        sd_library.follow_move(old_id, new_id, root, "Shelf/Zeta.epub");
+        let copy = proto::identity::BookId::from_bytes([7; 16]).expect("a copy id");
+        sd_library.follow_move(old_id, copy, new_id, root, "Shelf/Zeta.epub", true);
         sd_library.set_active_entry(
             2,
             "Zeta",

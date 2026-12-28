@@ -26,10 +26,7 @@ use embedded_sdmmc::{
     Block, BlockCount, BlockDevice, BlockIdx, Directory, Mode, TimeSource, Timestamp, VolumeIdx,
     VolumeManager,
 };
-use proto::cache::{
-    BookV2SectionRecord, CoverCacheHeader, CACHE_COVER_FILE, COVER_BYTES, COVER_HEIGHT,
-    COVER_STRIDE, COVER_WIDTH,
-};
+use proto::cache::{BookV2SectionRecord, CACHE_COVER_FILE};
 use proto::source::CachedSourceDigest;
 use proto::text::{TextAlign, TextRole};
 use reader_cache::files::CacheLoadResult;
@@ -638,8 +635,8 @@ fn write_stray_file(root: &Dir<'_>, name: &str) {
     });
 }
 
-/// Lay down a valid COVER.BIN for the book, as the host preview tool does.
-/// The firmware neither writes nor reads one. It only clears it with the book.
+/// Lay down a whole COVER.BIN for the book, as the idle cover pass does. A
+/// carry does not move one, and the book's cache clears it with the rest.
 fn write_cover(root: &Dir<'_>) {
     let dir = files::open_v2_book_dir(root, &OWNER).expect("book cache dir");
     let file = dir
@@ -648,18 +645,10 @@ fn write_cover(root: &Dir<'_>) {
             embedded_sdmmc::Mode::ReadWriteCreateOrTruncate,
         )
         .expect("create COVER.BIN");
-    let mut header = [0u8; proto::cache::COVER_HEADER_BYTES];
-    proto::cache::encode_cover_header(
-        CoverCacheHeader {
-            width: COVER_WIDTH as u16,
-            height: COVER_HEIGHT as u16,
-            stride: COVER_STRIDE as u16,
-        },
-        &mut header,
-    )
-    .expect("encode cover header");
-    file.write(&header).expect("write cover header");
-    file.write(&[0xA5u8; COVER_BYTES])
+    let (width, height) = proto::image::cover::CoverSlot::PortraitSleep.box_size();
+    let record = proto::image::pack::PackRecord::new(7, width, height).expect("a cover size");
+    file.write(&record.encode()).expect("write cover header");
+    file.write(&vec![0xA5u8; record.rows_len() as usize])
         .expect("write cover bits");
     file.flush().expect("flush cover");
 }
@@ -6846,6 +6835,46 @@ fn finishing_an_older_cut_carry_unlinks_the_cover_it_shared() {
         assert!(files::empty_cache_dir(&root, NOW.key), "{context}");
         assert!(!chain_is_allocated(&root, cover), "{context}");
     }
+}
+
+/// A writer that acts on a miss settles that carry before it gets the
+/// directory. The cover is then the writer's alone, so truncating or removing
+/// it frees no chain the other side names.
+#[test]
+fn the_checked_writer_open_settles_an_older_cut_carry() {
+    for (context, owner, other) in [("departed", &OWNER, NOW.key), ("destination", &NOW, KEY)] {
+        let (disk, cover) = older_cut_carry_sharing_a_cover(&|_| true);
+        let mgr = open_mgr(&disk);
+        let root = open_root(&mgr);
+
+        let dir = files::open_v2_book_dir_for_writer_checked(&root, owner)
+            .unwrap_or_else(|()| panic!("{context}: the card would not settle"))
+            .unwrap_or_else(|| panic!("{context}: the directory is this book's"));
+
+        assert!(
+            !marker_present(&root, KEY, FORWARD_MARKER)
+                && !marker_present(&root, NOW.key, BACK_MARKER),
+            "{context}: the markers stand"
+        );
+        assert_eq!(cover_cluster(&root, owner.key), Some(cover), "{context}");
+        assert_eq!(
+            cover_cluster(&root, other),
+            None,
+            "{context}: the other side still names the shared cover"
+        );
+
+        assert!(chain_is_allocated(&root, cover), "{context}");
+        drop(dir);
+    }
+
+    // A missing directory returns `Ok(None)`.
+    let disk = new_card();
+    let mgr = open_mgr(&disk);
+    let root = open_root(&mgr);
+    assert!(matches!(
+        files::open_v2_book_dir_for_writer_checked(&root, &OWNER),
+        Ok(None)
+    ));
 }
 
 /// Clearing either side of that carry before anything finishes it follows the

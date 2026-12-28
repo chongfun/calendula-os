@@ -184,9 +184,11 @@ pub fn scan_books(card: &mut impl Card, library: &mut ReaderStore) -> bool {
                         for moved in &followed {
                             library.follow_move(
                                 moved.was,
+                                moved.copy,
                                 moved.now,
                                 moved.root,
                                 moved.locator.as_str(),
+                                moved.holds_new_cache,
                             );
                         }
                         library.clear_catalog();
@@ -760,9 +762,14 @@ fn fold_walk_entry(
 /// [`ReaderStore::follow_move`] once the scan's borrow of the store ends.
 struct FollowedMove {
     was: (u32, u32),
+    /// The id of the copy that moved, which tells it from a copy that shares
+    /// `was`.
+    copy: proto::identity::BookId,
     now: (u32, u32),
     root: BookRoot,
     locator: String<{ proto::library_path::MAX_PATH_BYTES }>,
+    /// The cache directory named after `now` is claimed for the book there.
+    holds_new_cache: bool,
 }
 
 fn write_catalog_streaming<
@@ -929,19 +936,6 @@ where
             root: found.now.0,
             locator: found.now.1,
         };
-        // The open or loaded book: the store follows it to its new place
-        // once the scan returns.
-        if (was_hash, found.was.2) != (0, 0) && follow.contains(&(was_hash, found.was.2)) {
-            let mut locator = String::new();
-            if locator.push_str(found.now.1).is_ok() {
-                let _ = followed.push(FollowedMove {
-                    was: (was_hash, found.was.2),
-                    now: (now_hash, found.now.2),
-                    root: found.now.0,
-                    locator,
-                });
-            }
-        }
         let carry_start = Instant::now();
         let carry_io = crate::sd_stats::snapshot();
         // A failed carry loses the place or pagination but not the scan: the
@@ -955,6 +949,27 @@ where
             (was_hash, found.was.2),
             (now_hash, found.now.2),
         );
+        // The open or loaded book: the store follows it to its new place
+        // once the scan returns. It follows the cache only into a directory
+        // the carry claimed for the book, since another book can hold the
+        // directory and share the identity its files are checked against.
+        if (was_hash, found.was.2) != (0, 0) && follow.contains(&(was_hash, found.was.2)) {
+            let mut locator = String::new();
+            if locator.push_str(found.now.1).is_ok() {
+                let holds_new_cache = matches!(
+                    reader_cache::files::cache_dir_claim(root, &now),
+                    reader_cache::files::ClaimState::MineActive
+                );
+                let _ = followed.push(FollowedMove {
+                    was: (was_hash, found.was.2),
+                    copy: found.id,
+                    now: (now_hash, found.now.2),
+                    root: found.now.0,
+                    locator,
+                    holds_new_cache,
+                });
+            }
+        }
         // The saved reader state names its book by place and holds the
         // reading settings, so it moves too or the next restore loses both.
         match reader_cache::files::carry_app_state_for_move(

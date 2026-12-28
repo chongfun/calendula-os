@@ -289,6 +289,8 @@ pub struct Emulator {
     chapter_titles: Vec<String>,
     /// The display names of the scenario's SD font packs, in card order.
     font_packs: Vec<String>,
+    /// The labels and cover a scenario gives its card books.
+    card_book: crate::render::CardBook,
     /// The folder being shown, empty at the library root.
     library_folder: String,
     /// The listing a folder was entered from, and the row it was entered on,
@@ -405,6 +407,7 @@ impl Emulator {
             library_entries: Vec::new(),
             chapter_titles: Vec::new(),
             font_packs: Vec::new(),
+            card_book: crate::render::CardBook::default(),
             library_folder: String::new(),
             library_parent: Vec::new(),
             open_book_listing: (0, Vec::new()),
@@ -474,6 +477,12 @@ impl Emulator {
 
     pub fn set_chapter_titles(&mut self, titles: Vec<String>) {
         self.chapter_titles = titles;
+    }
+
+    /// Give every card book these labels and this cover thumbnail, for Home
+    /// and the sleep screen to show.
+    pub fn set_card_book(&mut self, book: crate::render::CardBook) {
+        self.card_book = book;
     }
 
     pub fn set_frontlight_available(&mut self, available: bool) {
@@ -2221,6 +2230,7 @@ impl Emulator {
             && ReaderSource::from_book_id(request.book_id).is_sd()
             && self.sd_reader_status != EmulatedReaderStatus::Ready
             && self.type_relayout_pending.is_none();
+        let mut shows_cover = false;
         if loading_plate {
             // This stand-in plate has always been drawn in raw buffer
             // coordinates (the old pipeline never flipped this branch), and
@@ -2236,7 +2246,7 @@ impl Emulator {
             self.displayed_hit_map = HitMap::empty_plate(request.orientation, request.view);
         } else {
             let open_row = self.open_library_row();
-            crate::render::render_request_with_hit_map(
+            shows_cover = crate::render::render_request_with_hit_map(
                 &mut self.fb,
                 &self.state,
                 request,
@@ -2245,10 +2255,18 @@ impl Emulator {
                 &self.library_folder,
                 &self.chapter_titles,
                 &self.font_packs,
+                &self.card_book,
                 &mut self.displayed_hit_map,
             );
         }
-        let mode = self.refresh_planner.mode_for(request);
+        // The firmware's rule (`fw::tasks::display`): a cover coming onto the
+        // glass takes the full refresh a picture does, and a repaint over the
+        // cover already there does not. The cover is the emulator's one picture.
+        let mode = if shows_cover {
+            self.refresh_planner.mode_for_cover_frame(request)
+        } else {
+            self.refresh_planner.mode_for_frame(request, false)
+        };
         let flushed = self
             .panel
             .flush(&self.fb, &self.prev_fb, mode, self.prev_prestaged)
@@ -2259,8 +2277,11 @@ impl Emulator {
             self.refresh_planner
                 .record_loading_plate(request, flushed.effective_mode);
         } else {
-            self.refresh_planner
-                .record_render(request, flushed.effective_mode);
+            self.refresh_planner.record_render_showing(
+                request,
+                flushed.effective_mode,
+                shows_cover,
+            );
         }
         self.prev_fb.copy_from(&self.fb);
         self.fb_revision = self.fb_revision.wrapping_add(1);
@@ -2288,6 +2309,7 @@ impl Emulator {
             &self.library_entries,
             open_row,
             &self.library_folder,
+            &self.card_book,
         );
         #[cfg(feature = "device-x3")]
         let sleep_mode = display::epd::RefreshMode::PowerDown;
@@ -11099,6 +11121,7 @@ mod tests {
                 &emu.library_folder,
                 &emu.chapter_titles,
                 &emu.font_packs,
+                &crate::render::CardBook::default(),
                 &mut hit_map,
             );
             assert_eq!(

@@ -720,6 +720,25 @@ impl RefreshPlanner {
         }
     }
 
+    /// [`Self::mode_for_frame`] for a Home that shows its book's cover, which
+    /// is a picture when it comes onto the glass. A Home that repaints over
+    /// the cover it already shows changes none of the cover's pixels, so it
+    /// keeps [`Self::mode_for`]'s answer.
+    pub fn mode_for_cover_frame(&self, request: RenderRequest) -> RefreshMode {
+        let cover_stays = self.last_showed_picture
+            && self.last_request.is_some_and(|last| {
+                last.view == AppView::Home
+                    && request.view == AppView::Home
+                    && last.book_id == request.book_id
+                    && last.orientation == request.orientation
+            });
+        if cover_stays {
+            self.mode_for(request)
+        } else {
+            self.mode_for_frame(request, true)
+        }
+    }
+
     /// The mode for a frame with gray text, given [`Self::mode_for_frame`]'s
     /// answer. Gray turns leave a residue that builds up, so every
     /// `full_refresh_interval` turns one cleans, whatever the refresh policy.
@@ -15017,6 +15036,51 @@ mod tests {
         state.page = 5;
         let later = state.render_request(RenderKind::Page);
         assert_eq!(planner.mode_for_frame(later, false), RefreshMode::Fast);
+    }
+
+    #[test]
+    fn refresh_plan_fully_refreshes_home_when_its_cover_arrives_and_not_while_it_stays() {
+        let mut planner = RefreshPlanner::new();
+        let mut state = ReaderState::boot();
+        state.view = AppView::Reading;
+        let page = state.render_request(RenderKind::Page);
+        planner.record_render_showing(page, RefreshMode::Full, false);
+
+        // Home takes the clean after a page of text. With a cover it takes
+        // the full refresh, as a page with a picture does.
+        state.view = AppView::Home;
+        let home = state.render_request(RenderKind::Page);
+        assert_eq!(planner.mode_for_frame(home, false), RefreshMode::FastClean);
+        assert_eq!(planner.mode_for_cover_frame(home), RefreshMode::Full);
+        planner.record_render_showing(home, RefreshMode::Full, true);
+
+        // Moving the selection repaints Home over the same cover, so it
+        // takes a fast diff.
+        state.selection = 1;
+        let moved = state.render_request(RenderKind::Page);
+        assert_eq!(moved.view, AppView::Home);
+        assert_eq!(planner.mode_for_frame(moved, false), RefreshMode::FastClean);
+        assert_eq!(planner.mode_for_cover_frame(moved), RefreshMode::Fast);
+        planner.record_render_showing(moved, RefreshMode::Fast, true);
+
+        // Turned to another hold, the cover stands somewhere else.
+        let mut turned = moved;
+        turned.orientation = DisplayOrientation::LandscapeButtonsTop;
+        assert_ne!(turned.orientation, moved.orientation);
+        assert_eq!(planner.mode_for_cover_frame(turned), RefreshMode::Full);
+
+        // The frame that replaces Home is another view, which cleans, and
+        // the cover's dots are recorded for the frame after that.
+        state.view = AppView::Library;
+        let library = state.render_request(RenderKind::Page);
+        assert_eq!(
+            planner.mode_for_frame(library, false),
+            RefreshMode::FastClean
+        );
+
+        // The first frame after a sleep: the cover arrives again.
+        planner.record_sleep(true);
+        assert_eq!(planner.mode_for_cover_frame(home), RefreshMode::Full);
     }
 
     #[test]

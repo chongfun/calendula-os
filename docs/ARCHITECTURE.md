@@ -1449,6 +1449,15 @@ set, at start and on a switch to that board. A scenario's
 can check `clock_format`. The web emulator starts a touch board at the
 visitor's local time (`x4_set_clock`) and keeps the format in its snapshot.
 
+The desktop emulator has no card, so a scenario stands in for the cover file:
+`cover = "fixtures/images/cover.png"` gives the card's books that cover (an
+8-bit gray PNG from 48x48 to 448x720, made into the four sizes with the
+firmware's scaler and ditherer), and `book_title` and `book_author` give them labels.
+It takes the firmware's refresh for a frame that shows the cover
+(`RefreshPlanner::mode_for_cover_frame`), so the cover scenarios check that
+the cover comes onto the glass on a full refresh. The web emulator shows no
+covers.
+
 A touch Library row marks the book the reader has open with a bar in the left
 margin and a heavier title (`UiLibraryRow::open`). The store answers it by
 place and size (`ReaderStore::folder_row_is_reading_book`), so a book of the
@@ -2363,9 +2372,10 @@ book is hashed once.
 The pagination moves by directory entry, through the fork's batched
 short-name `move_files_in_dir`: each resident layout's sections, sixteen
 names per batch, then the content stream, the chapter list, the
-image index and the two image packs, and `BOOK.BIN` last and alone. A cover
-sidecar (`COVER.BIN`) is not carried: nothing reads one, so it stays in the
-departed directory and is freed with it. Older firmware did carry it, and a
+image index and the two image packs, and `BOOK.BIN` last and alone. The cover
+thumbnail (`COVER.BIN`) is not carried: it stays in the departed directory
+and is freed with it, and the idle cover pass makes it again under the new
+key. Older firmware did carry a file of that name, and a
 carry it left cut can hold the cover under both keys on one chain, so the
 paths that settle a cut carry still unlink that name. A batch walks each directory twice whatever
 its size, where a move per name walked six times, and writes each source
@@ -2814,12 +2824,10 @@ would count its pages again under the page number the reader holds. One pack's
 display name is resident too, read by the display task before it draws Settings
 or the Type sheet.
 
-`COVER.BIN` is an optional cover sidecar for the same cache key. It stores
-a tiny header followed by a 202x303, 1-bit, row-packed bitmap. Only the host
-preview tool writes one, from an EPUB's JPEG or PNG cover, with `--cover-bin`
-or straight to a mounted SD cache path with `--sd-root`. The firmware does not
-read it, and no screen draws a cover, so `ReaderStore` does not hold a cover buffer.
-The firmware only deletes the file with the rest of its book's cache.
+`COVER.BIN` is the book's cover thumbnail for the same cache key, made by the
+firmware and drawn on Home and the sleep screen (see Covers).
+`ReaderStore` holds no cover pixels, only a flag that the loaded book's file
+is settled.
 
 ### Pictures
 
@@ -2958,6 +2966,118 @@ Under the pin every shipped table reproduces byte for byte, so a regeneration
 diff contains only what was intended. Adopting newer metrics is a deliberate
 typography change: move the pin, bump `READER_LAYOUT_VERSION`, and re-bless
 the goldens and `display/tests/glyph_tables.rs` in the same commit.
+
+### Covers
+
+Home and the sleep screen show the book's cover on every board. When a cover is
+shown, neither screen duplicates the book's title or author: the sleep screen
+shows the centered cover alone in a hairline frame, and Home pairs the cover
+with the progress rule, chapter/page line, and its Continue control (touch) or
+bezel rail. When a book has no cover, both screens fall back to the existing
+typographic bookplate.
+
+The thumbnails live in the book's cache directory as `COVER.BIN` v3
+(`proto::image::cover`). The file opens with its book's identity (the source
+hash and the byte size, 8 bytes), followed by an 8-byte format tag:
+
+- `X4CV\x03PIC` followed by four 16-byte `X4PK` pack record headers (80 bytes
+  total), then 1 bpp row payloads for the four slots:
+  - `PortraitSleep`: fitted inside `448x720` (2:3 -> `448x672`)
+  - `PortraitHome`: fitted inside `400x520` (2:3 -> `346x520`)
+  - `LandscapeSleep`: fitted inside `448x432` (2:3 -> `288x432`)
+  - `LandscapeHome`: fitted inside `256x336` (2:3 -> `224x336`)
+  Slots whose fitted dimensions match an earlier slot share its byte offset, so
+  no payload is stored twice.
+- `X4CV\x03NON` (16 bytes total) says the book has no cover to show: the
+  package names none, the book has no such image, the decoders do not take it,
+  or `PortraitSleep` would be under 48 pixels on a side.
+- Any other file, or none, means the cover has not been made yet, and the
+  cover pass makes it. That includes another book's file, a zeroed header left
+  by an interrupted write, a v1 `X4CV\x01` sidecar and a v2 `COVER.BIN`.
+
+A cache directory's name is 28 bits of the source hash, so two books can share
+one, and the identity refuses a file that a book with another hash left there.
+Two books can share the whole hash and the size too, since the hash covers a
+book's place and size and not its content. The directory's claim tells those
+apart, and both the cover pass and the frames that draw a cover check it.
+
+The storage task makes the file once per book, in an idle image pass of its
+own (`image_session::make_cover_while_idle`, `IdleImageStep::Cover`): after
+the window pass and once the text is laid out, before the rest of the book's
+pictures. The pass opens the cache directory only when its claim names the
+book (`reader_cache::files::open_v2_book_dir_for_writer_checked`), so a book
+that shares a directory's name with the book that holds it writes nothing
+there. That open also settles a carry left cut, as every writer in a claimed
+directory must, because the pass truncates or removes `COVER.BIN` and older
+firmware's cut carry can leave that file under two keys on one chain. It reads
+the container and the package through the EPUB scratch to learn which image
+the package names: the `cover-image` item, else an image whose id or path
+says cover. A scan of its own finds it
+(`proto::epub::find_opf_cover_streamed`), in one pass that keeps nothing but
+the cover. The package parser keeps the spine in a 16 KB arena, which a long
+package fills. The scan and the parser share one rule for which item is the
+cover (`manifest_cover_item`). If the `manifest` start tag, or an `item` start
+tag inside the manifest, overflows the tokenizer buffer before a declared
+`cover-image` item is found, the scan returns `OpfCover::Unknown` and the pass
+leaves no mark. With no cover and no such overflow it returns `OpfCover::None`,
+and the pass writes the no-cover mark. The pass finds the image in the image index by
+path hash, and runs a single decode pass at `PortraitSleep`'s size (`image_decode::ImageSession::make_cover`).
+Inside that single pass, `CoverPackSink` dithers the primary slot directly and
+feeds every distinct secondary slot through a pure-integer exact area-averaging
+grayscale downscaler (`proto::image::cover::CoverScaler`) and its own ditherer,
+all carved from the idle EPUB scratch with zero extra static RAM and no extra
+temp files. The file is pre-extended with zeros first so bytes `0..80` stay
+invalid until all slot payloads are flushed and verified; only then is the v3
+header written at offset `0`. Because the pass needs only the index, it works
+for a book whose cache an earlier build made. It runs only while the Images
+setting shows pictures.
+
+A press cancels the pass, and it runs again in the next idle slice. A card
+fault stops it, and it waits for the next storage command, which clears
+`IdleImageWork::cover_stuck`. Both remove what they wrote. If the card refuses
+the removal too, a file cut short or with a zeroed header stays: it reads as
+not made, and the next pass writes over it. The pass writes the `X4CV\x03NON`
+mark only on proof. An index search that a damaged entry cut short proves
+nothing, and neither does an image not probed yet, so the pass writes nothing
+then (`CoverOutcome::Unknown`) and asks again the next time the book is loaded.
+It does the same for a directory another book holds. The store's
+`cover_settled` flag keeps a settled book from opening the session again until
+another book loads, or a scan finds the open book moved
+(`ReaderStore::follow_move`). The store follows a move only when the copy id
+it holds is the one that moved, since another copy can share the hash and the
+size. That call also points the store's cache key at
+the directory the move carried the image index and packs to, when the
+directory's claim names the book there; otherwise it clears the key so image
+reads stop until an owner-checked restore (`CatalogReadingSection::restore`)
+verifies the new directory and adopts its key. The index and the packs are checked
+by source hash and byte size alone, which another book can share, so the
+reader does not follow its book into a directory that book holds.
+
+Home and the sleep screen read the matching slot from the card each time they
+are drawn (`views::render_home_with_cover`, `views::render_sleep_from_card`):
+one SD session opens the cache directory only when its claim names the book
+(`views::cover_dir`), opens the file, checks its identity against the book and
+its header against the file's length, seeks to the slot's offset, draws the
+frame with room for a cover of that size (`ui::app_render::cover_rect` is the
+one answer for where), and streams the rows through a 448-byte stack buffer
+into `Framebuffer::blit`. Nothing is decoded and no cover pixels stay in RAM.
+The claim check needs the book's place. The store keeps it for the book the
+app holds, loaded or restored at boot (`ReaderStore::retained_reader_snapshot`),
+and follows that book when a scan moves its row. Any other book's comes from
+its catalog record, one more read. When there is no thumbnail, the directory is
+another book's, a read fails, the Images setting hides pictures, or a
+wireless session has the card, the firmware draws the frame from RAM without a
+cover. The wake path draws the sleep screen the same way before it compares
+the frame with the sleep marker's digest, so a sleep screen with a cover is
+still recognized.
+
+A dithered cover is a picture to the refresh planner, as an image block on a
+page is (see Pictures). The frame that brings the cover onto the glass takes
+the full refresh (`RefreshPlanner::mode_for_cover_frame`), and the display
+tasks count it as a frame that shows images, which keeps the X4's quick turn
+away from it. A Home that repaints over the cover it already shows, as when
+the selection moves, changes none of the cover's pixels and keeps the mode it
+would take without one.
 
 ### Gray faces
 
@@ -3350,6 +3470,7 @@ storage::book_build     book open, cache build and replay, saved state (host-tes
 storage::book_images    the book's image index on the card, probing, the chapter lookup
 storage::image_decode   decoding images into the orientation packs, nearest the reader first
 storage::image_session  the request and idle image passes, one SD session each
+storage::cover          the cover thumbnail: which image the package names, and drawing it on Home and sleep
 fw_common::sticky_sleep    what each reTerminal Sticky pad does in deep sleep, and why (host-tested)
 fw_common::sticky_touch    the reTerminal Sticky's touch mapping and the start steps of its GT911 (host-tested)
 fw_common::sleep_run       the verdict of the Sticky's `deep-sleep` bench run, kept in RTC memory (host-tested)

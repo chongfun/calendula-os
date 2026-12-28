@@ -5,7 +5,7 @@
 
 mod support;
 
-use app_core::{AppView, Button, DisplayOrientation, LibraryEvent};
+use app_core::{AppView, Button, DisplayOrientation, LibraryEvent, StorageCommand};
 use display::font::{FontSize, LineSpacing};
 use proto::anchor::ContentAnchor;
 use proto::image::pack::{pack_file, SPOOL_FILE};
@@ -222,6 +222,215 @@ fn a_press_leaves_the_open_page_to_the_idle_pass() {
             .iter()
             .any(|event| matches!(event, LibraryEvent::Loaded { .. })),
         "the book was announced"
+    );
+}
+
+/// A file name whose place in the library, at `size` bytes, has the source
+/// hash `target`: a full twin of the book that hashes there. The hash is
+/// FNV-1a, which runs backward as well as forward, so seven letters meet in
+/// the middle.
+fn twin_name(target: u32, size: u32) -> String {
+    use proto::library_path::BookRoot::Library;
+    const PRIME: u32 = 0x0100_0193;
+    let mut inverse = PRIME;
+    for _ in 0..5 {
+        inverse = inverse.wrapping_mul(2u32.wrapping_sub(PRIME.wrapping_mul(inverse)));
+    }
+    let back = |hash: u32, byte: u8| hash.wrapping_mul(inverse) ^ u32::from(byte);
+    let letters = || (b'a'..=b'z').chain(b'0'..=b'9');
+    // The hash once the name's first three letters are in: the hash of
+    // the name alone, with the terminator and a zero size taken back out.
+    let mut heads = std::collections::HashMap::new();
+    for a in letters() {
+        for b in letters() {
+            for c in letters() {
+                let head = String::from_utf8(vec![a, b, c]).expect("letters");
+                let hashed = proto::cache::source_hash_at(Library, &head, 0);
+                heads.insert((0..5).fold(hashed, |hash, _| back(hash, 0)), head);
+            }
+        }
+    }
+    let mut end = size
+        .to_le_bytes()
+        .iter()
+        .rev()
+        .fold(target, |hash, byte| back(hash, *byte));
+    end = back(end, 0);
+    end = b".epub"
+        .iter()
+        .rev()
+        .fold(end, |hash, byte| back(hash, *byte));
+    for a in letters() {
+        for b in letters() {
+            for c in letters() {
+                for d in letters() {
+                    let tail = [a, b, c, d];
+                    let met = tail.iter().rev().fold(end, |hash, byte| back(hash, *byte));
+                    if let Some(head) = heads.get(&met) {
+                        let name = format!("{head}{}.epub", String::from_utf8_lossy(&tail));
+                        assert_eq!(proto::cache::source_hash_at(Library, &name, size), target);
+                        return name;
+                    }
+                }
+            }
+        }
+    }
+    panic!("no seven-letter twin of {target:08x}");
+}
+
+#[test]
+fn a_loaded_book_moved_onto_its_twins_cache_stays_out_of_it() {
+    // The two books have one size, and the second's name hashes as the first
+    // will once it has moved. They then share the source hash and the byte
+    // size, the only two values the store checks on an index or a pack.
+    let book = picture_book();
+    let twin = picture_book_with_prefixes(
+        PLATE_PNG,
+        MARK_PNG,
+        r#"<p><img src="images/plate.png" alt="B plate"/></p>"#,
+        r#"<p>A mark <img src="images/mark.png" alt="*"/> stands inside this line of the second chapter.</p>"#,
+    );
+    assert_eq!(twin.len(), book.len());
+    let size = book.len() as u32;
+    let moved = proto::cache::source_hash_at(
+        proto::library_path::BookRoot::Library,
+        "Art/Pictures.epub",
+        size,
+    );
+    let twin_file = twin_name(moved, size);
+    let card = Card::blank();
+    card.put(HOME, &book);
+    card.put(&format!("BOOKS/{twin_file}"), &twin);
+
+    // The twin is read first, so its claim holds the directory.
+    let mut device = Device::wake(&card);
+    device.open_library();
+    device.choose(&twin_file);
+    assert_eq!(device.app.view, AppView::Reading, "{:?}", device.log);
+    device.settle();
+    assert!(device.store.book_images_settled());
+    let twin_key = proto::cache::cache_key_from(moved);
+    assert_eq!(device.store.cache_key(), twin_key.as_str());
+    let dir = format!("READER/CACHE2/{twin_key}");
+    let held: Vec<(String, Option<Vec<u8>>)> = card
+        .list(&dir)
+        .into_iter()
+        .map(|name| {
+            let bytes = card.read(&format!("{dir}/{name}"));
+            (name, bytes)
+        })
+        .collect();
+    device.sleep();
+
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    device.settle();
+    let own_key = device.store.cache_key().to_string();
+    assert_ne!(own_key, twin_key.as_str());
+
+    card.rename(HOME, MOVED);
+    device.send(StorageCommand::RefreshCatalog);
+    device.run_queued();
+    // The moved book is still loaded, at its new place, and the scan dropped
+    // its pages. Nothing may send it to the twin's index and packs, or back
+    // to its departed directory.
+    let loaded = device.store.loaded_book_snapshot().expect("still loaded");
+    assert_eq!(loaded.path, "Art/Pictures.epub", "{:?}", device.log);
+    assert_eq!(
+        device.store.cache_key(),
+        "",
+        "the reader kept an unverified cache key after a twin blocked the move"
+    );
+    device.settle();
+
+    // The twin holds the directory, so the moved book cannot open there.
+    assert!(device.store.loaded_book_snapshot().is_none());
+    for (name, bytes) in &held {
+        assert_eq!(
+            &card.read(&format!("{dir}/{name}")),
+            bytes,
+            "the twin's {name}"
+        );
+    }
+}
+
+#[test]
+fn a_moved_picture_book_adopts_its_cache_key_after_a_claim_check_fault() {
+    let base = Card::blank();
+    base.put(HOME, &picture_book());
+    let mut setup = Device::wake(&base);
+    open_book(&mut setup);
+    setup.settle();
+    assert!(setup.store.book_images_settled());
+    let expected_hash = proto::cache::source_hash_at(
+        proto::library_path::BookRoot::Library,
+        "Art/Pictures.epub",
+        picture_book().len() as u32,
+    );
+    let expected_key = proto::cache::cache_key_from(expected_hash);
+    let old_key = setup.store.cache_key().to_string();
+    assert_ne!(old_key, expected_key.as_str());
+    setup.sleep();
+
+    // Sweep read refusals during RefreshCatalog to hit the read where the
+    // carry finishes, the follow-up claim lookup faults (so follow_move clears
+    // cache_key), and the owner-checked section restore still succeeds and
+    // adopts the verified new key.
+    let mut hit_case = false;
+    let mut finished = false;
+    for refusal in 0..2000u32 {
+        let trial = base.duplicate();
+        let mut device = Device::wake(&trial);
+        open_book(&mut device);
+        device.settle();
+        assert_eq!(device.store.cache_key(), old_key);
+
+        trial.rename(HOME, MOVED);
+        trial.disk.refuse_read_in(Some(refusal));
+        device.send(StorageCommand::RefreshCatalog);
+        device.run_queued();
+        let fired = !trial.disk.read_refusal_armed();
+        let refused_blocks = trial.disk.last_refused_read_blocks();
+        trial.disk.refuse_read_in(None);
+        if !fired {
+            finished = true;
+            break;
+        }
+        if device
+            .store
+            .loaded_book_snapshot()
+            .is_some_and(|b| b.path == "Art/Pictures.epub")
+            && device.store.page_count() > 0
+            && trial
+                .read(&format!("READER/CACHE2/{expected_key}/IMAGES.BIN"))
+                .is_some()
+        {
+            assert_eq!(
+                device.store.cache_key(),
+                expected_key.as_str(),
+                "refusal {refusal}: restored reading section must adopt verified cache key"
+            );
+            let claim_extents = trial.file_extents(&format!(
+                "READER/CACHE2/{expected_key}/{}",
+                proto::cache::CACHE_CLAIM_FILE
+            ));
+            let refused_claim = refused_blocks.is_some_and(|(start, count)| {
+                let r0 = usize::try_from(start).unwrap_or(usize::MAX) * 512;
+                let r1 = r0.saturating_add(usize::try_from(count).unwrap_or(0) * 512);
+                claim_extents.iter().any(|&(e0, e1)| r0 < e1 && e0 < r1)
+            });
+            if refused_claim {
+                hit_case = true;
+            }
+        }
+    }
+    assert!(
+        finished,
+        "the sweep ran out before covering every read in RefreshCatalog"
+    );
+    assert!(
+        hit_case,
+        "sweep did not hit a post-carry claim-lookup fault that restored"
     );
 }
 

@@ -1,8 +1,9 @@
-use display::fb::Framebuffer;
+use display::fb::{Framebuffer, ImageRows};
 #[cfg(feature = "gui")]
 use display::{HEIGHT, WIDTH};
 #[cfg(feature = "gui")]
 use egui::{Color32, ColorImage};
+use proto::image::dither::Ditherer;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -56,7 +57,172 @@ const DEMO_CHAPTERS: [UiTocItem<'static>; 4] = [
     },
 ];
 
-#[expect(clippy::too_many_arguments)] // Framebuffer, state, request, library/TOC fixtures, font packs, and hit-map sink.
+/// A scenario's stand-in for the cover thumbnails the firmware keeps on the
+/// card: one 1 bpp bitmap per [`proto::image::cover::CoverSlot`], white as 1,
+/// built with the firmware's [`proto::image::cover::CoverScaler`] and
+/// [`Ditherer`].
+pub struct Cover {
+    slots: [CoverBitmap; proto::image::cover::COVER_SLOT_COUNT],
+}
+
+struct CoverBitmap {
+    size: (u16, u16),
+    stride: usize,
+    bits: Vec<u8>,
+}
+
+impl Cover {
+    /// Reads an 8-bit gray PNG up to the primary cover slot box and builds
+    /// all four pre-dithered slots using `CoverScaler` and `Ditherer`,
+    /// matching firmware output.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        use proto::image::cover::{
+            fit_cover_slots, CoverScaler, CoverSlot, COVER_MAX_WIDTH, COVER_MIN_SIDE,
+        };
+        let file = std::fs::File::open(path).map_err(|err| format!("{}: {err}", path.display()))?;
+        let mut reader = png::Decoder::new(std::io::BufReader::new(file))
+            .read_info()
+            .map_err(|err| format!("{}: {err}", path.display()))?;
+        let mut luma = vec![0u8; reader.output_buffer_size()];
+        let info = reader
+            .next_frame(&mut luma)
+            .map_err(|err| format!("{}: {err}", path.display()))?;
+        let (box_w, box_h) = CoverSlot::PortraitSleep.box_size();
+        if info.color_type != png::ColorType::Grayscale
+            || info.bit_depth != png::BitDepth::Eight
+            || info.width < u32::from(COVER_MIN_SIDE)
+            || info.height < u32::from(COVER_MIN_SIDE)
+            || info.width > u32::from(box_w)
+            || info.height > u32::from(box_h)
+        {
+            return Err(format!(
+                "{}: a cover is an 8-bit gray PNG between {COVER_MIN_SIDE}x{COVER_MIN_SIDE} and {box_w}x{box_h}",
+                path.display()
+            ));
+        }
+        let src = (info.width as u16, info.height as u16);
+        let sizes = fit_cover_slots(src.0, src.1)
+            .ok_or_else(|| format!("{}: cover does not fit slot boxes", path.display()))?;
+        let mut row_h = vec![0u32; usize::from(COVER_MAX_WIDTH)];
+        let mut dither_one = |dst: (u16, u16)| -> Result<CoverBitmap, String> {
+            let (dw, dh) = dst;
+            let stride = usize::from(dw).div_ceil(8);
+            let mut dither_scratch = vec![0u8; Ditherer::scratch_bytes(u32::from(dw))];
+            let mut ditherer =
+                Ditherer::new(&mut dither_scratch, u32::from(dw)).map_err(|e| format!("{e:?}"))?;
+            let mut bits = vec![0u8; stride * usize::from(dh)];
+            if dst == src {
+                for (row, packed) in luma
+                    .chunks_exact(usize::from(src.0))
+                    .zip(bits.chunks_exact_mut(stride))
+                {
+                    ditherer.row(row, packed).map_err(|e| format!("{e:?}"))?;
+                }
+            } else {
+                let mut scaler_scratch = vec![0u8; CoverScaler::scratch_bytes(dw)];
+                let mut scaler = CoverScaler::new(&mut scaler_scratch, src, dst)
+                    .ok_or_else(|| format!("{}: scaler init failed", path.display()))?;
+                let mut out_luma = vec![0u8; usize::from(dw)];
+                let mut row_idx = 0usize;
+                for row in luma.chunks_exact(usize::from(src.0)) {
+                    scaler.push_row(
+                        row,
+                        &mut row_h[..usize::from(dw)],
+                        &mut out_luma,
+                        |scaled| {
+                            let packed = &mut bits[row_idx * stride..(row_idx + 1) * stride];
+                            ditherer.row(scaled, packed).map_err(|e| format!("{e:?}"))?;
+                            row_idx += 1;
+                            Ok::<(), String>(())
+                        },
+                    )?;
+                }
+            }
+            Ok(CoverBitmap {
+                size: dst,
+                stride,
+                bits,
+            })
+        };
+        let slots = [
+            dither_one(sizes[0])?,
+            dither_one(sizes[1])?,
+            dither_one(sizes[2])?,
+            dither_one(sizes[3])?,
+        ];
+        Ok(Self { slots })
+    }
+
+    fn slot_bitmap(&self, request: app_core::RenderRequest, sleep: bool) -> &CoverBitmap {
+        let slot = proto::image::cover::CoverSlot::for_frame(
+            app_core::is_portrait(request.orientation),
+            sleep,
+        );
+        &self.slots[slot.index()]
+    }
+
+    /// Where a card book's frame shows the cover, by the firmware's rule:
+    /// Home or the sleep screen, while the Images setting shows pictures.
+    fn place(&self, request: app_core::RenderRequest, sleep: bool) -> Option<display::Rect> {
+        if request.image_mode != app_core::ImageMode::Display {
+            return None;
+        }
+        let bitmap = self.slot_bitmap(request, sleep);
+        ui::app_render::cover_rect(request, sleep, bitmap.size)
+    }
+
+    fn draw(&self, fb: &mut Framebuffer, bitmap: &CoverBitmap, at: display::Rect) {
+        fb.blit(
+            i32::from(at.x),
+            i32::from(at.y),
+            ImageRows {
+                width: usize::from(bitmap.size.0),
+                stride: bitmap.stride,
+                first_row: 0,
+                bits: &bitmap.bits,
+            },
+        );
+    }
+}
+
+/// What a scenario says of the card's books beyond their rows: the labels
+/// and the cover the firmware would read from the card.
+#[derive(Default)]
+pub struct CardBook {
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub cover: Option<Cover>,
+}
+
+impl CardBook {
+    /// Puts the scenario's labels and cover size into `model` when the frame
+    /// is a card book's, and returns the cover with where the frame shows it.
+    fn dress<'a>(
+        &'a self,
+        model: &mut UiRenderModel<'a>,
+        request: app_core::RenderRequest,
+        sleep: bool,
+    ) -> Option<(&'a Cover, &'a CoverBitmap, display::Rect)> {
+        if !app_core::ReaderSource::from_book_id(request.book_id).is_sd() {
+            return None;
+        }
+        if let Some(title) = &self.title {
+            model.active_book.title = title;
+        }
+        if let Some(author) = &self.author {
+            model.active_book.author = author;
+        }
+        let cover = self.cover.as_ref()?;
+        let bitmap = cover.slot_bitmap(request, sleep);
+        let at = cover.place(request, sleep)?;
+        model.active_book.cover = Some(bitmap.size);
+        Some((cover, bitmap, at))
+    }
+}
+
+/// Draws the frame, and says whether it shows the card book's cover, which
+/// the firmware's refresh planner treats as a picture.
+#[expect(clippy::too_many_arguments)] // Framebuffer, state, request, library/TOC fixtures, font packs, card book, and hit-map sink.
 pub fn render_request_with_hit_map(
     fb: &mut Framebuffer,
     state: &app_core::ReaderState,
@@ -66,8 +232,9 @@ pub fn render_request_with_hit_map(
     library_folder: &str,
     chapter_titles: &[String],
     font_packs: &[String],
+    book: &CardBook,
     hit_map: &mut HitMap,
-) {
+) -> bool {
     let rows = library_rows(library_entries, open_row);
     let sd_toc = (request.view == app_core::AppView::Chapters)
         .then(|| sd_chapter_storage(state, request, chapter_titles))
@@ -86,7 +253,12 @@ pub fn render_request_with_hit_map(
     if let Some(name) = font_packs.get(usize::from(request.font_pack)) {
         model.custom_font_name = name;
     }
+    let cover = book.dress(&mut model, request, false);
     render_shared_request(fb, request, &model, hit_map);
+    let shows_cover = cover.is_some();
+    if let Some((cover, bitmap, at)) = cover {
+        cover.draw(fb, bitmap, at);
+    }
     if request.view == app_core::AppView::Reading {
         if request.touch_reading_hub.type_sample() {
             // The stand-in page is already under the sheet, so the sample is
@@ -102,6 +274,7 @@ pub fn render_request_with_hit_map(
             *hit_map = HitMap::empty_plate(request.orientation, request.view);
         }
     }
+    shows_cover
 }
 
 /// The scenario's rows in the shape the shell draws them. `open_row` is the
@@ -130,10 +303,15 @@ pub fn render_sleep(
     library_entries: &[(String, bool)],
     open_row: Option<usize>,
     library_folder: &str,
+    book: &CardBook,
 ) {
     let rows = library_rows(library_entries, open_row);
-    let model = demo_model(state, request, &rows, library_folder, &None);
+    let mut model = demo_model(state, request, &rows, library_folder, &None);
+    let cover = book.dress(&mut model, request, true);
     render_shared_sleep(fb, request, &model);
+    if let Some((cover, bitmap, at)) = cover {
+        cover.draw(fb, bitmap, at);
+    }
 }
 
 struct SdTocStorage<'a> {
@@ -308,6 +486,7 @@ fn demo_model<'a>(
             title,
             author,
             progress_permille: progress_permille(request),
+            cover: None,
         },
         library_status: if library_entries.is_empty() {
             UiLibraryStatus::Empty
@@ -386,6 +565,7 @@ mod tests {
             "",
             &[],
             &[],
+            &CardBook::default(),
             &mut hit_map,
         );
         assert_eq!(

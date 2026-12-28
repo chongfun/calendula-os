@@ -1,0 +1,46 @@
+# Home for a card book with a cover thumbnail, in portrait: a large centered
+# cover above the progress rule and chapter colophon (no duplicated title or
+# author).
+cover = "fixtures/images/cover.png"
+book_title = "The Left Hand of Darkness"
+book_author = "Ursula K. Le Guin"
+
+[[steps]]
+library = "Scanned"
+count = 1
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+library = "Loaded"
+book_id = 2
+pages = 90
+chapters = 3
+chapter = 2
+page = 37
+chapter_pages = [0, 11, 30]
+
+# The landing on a scripted page asks for that page, and this answers it.
+[[steps]]
+library = "Loaded"
+book_id = 2
+pages = 90
+chapters = 3
+chapter = 2
+page = 37
+chapter_pages = [0, 11, 30]
+
+# The first Back raises the key sheet, the second goes Home.
+[[steps]]
+button = "Back"
+
+[[steps]]
+button = "Back"
+
+[expect]
+view = "Home"
+orientation = "portrait-left"
+book_id = 2
+# The cover comes onto the glass as a picture does, on a full refresh.
+last_refresh = "Full"

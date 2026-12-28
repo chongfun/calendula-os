@@ -1,0 +1,54 @@
+# Touch Home in portrait for a card book with a cover thumbnail: a large
+# centered cover above the progress rule, chapter/page line, and Continue bar
+# (no duplicated title or author).
+cover = "fixtures/images/cover.png"
+book_title = "The Left Hand of Darkness"
+book_author = "Ursula K. Le Guin"
+input_model = "touch-first"
+frontlight = true
+
+[[steps]]
+library = "Scanned"
+count = 3
+
+# Tap dock Library (80, 768) and open first book, then return Home via capacitive HomeTap.
+[[steps]]
+touch = "down"
+x = 80
+y = 768
+at_ms = 10
+
+[[steps]]
+touch = "up"
+x = 80
+y = 768
+advance_ms = 40
+
+[[steps]]
+touch = "down"
+x = 240
+y = 92
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 240
+y = 92
+advance_ms = 40
+
+[[steps]]
+library = "Loaded"
+book_id = 2
+pages = 12
+chapters = 4
+
+[[steps]]
+home_tap = true
+
+[expect]
+view = "Home"
+orientation = "portrait-left"
+book_id = 2
+reader_status = "Ready"
+# The cover comes onto the glass as a picture does, on a full refresh.
+last_refresh = "Full"
