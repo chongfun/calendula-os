@@ -530,7 +530,7 @@ const VIEW_SETTLE_MS: u64 = 3_000;
 /// Presses spent trying to reach Reading before the scenario gives up. Two
 /// take Library to Home and continue the book. For a reader with no book each
 /// further one is a Confirm, and a card whose first row is a folder costs one
-/// per level, so this bounds folder depth rather than retries.
+/// per level, so this limits how deep a folder the scenario can open.
 const NAV_ATTEMPTS: u32 = 12;
 
 /// Page turns the scenario performs. The suite default is 50, which is what
