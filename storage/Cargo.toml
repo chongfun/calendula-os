@@ -11,7 +11,7 @@ workspace = true
 # slog! to the platform-installed line sink; `serial-log` adds bench_log! telemetry, matching fw-c3's
 # own `serial-log` feature.
 esp-log = []
-serial-log = ["esp-log"]
+serial-log = ["esp-log", "fw-common/serial-log"]
 device-x3 = ["display/device-x3", "reader-cache/device-x3", "ui/device-x3"]
 bench-selftest = ["upload-store/bench-selftest"]
 powercut-selftest = []

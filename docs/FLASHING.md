@@ -269,7 +269,10 @@ log says `s3-ota: slot 0 holds another firmware identity`. Write this build to
 
 The USB port is a UART bridge (115200 baud) whose DTR and RTS lines drive `GPIO0`
 and `EN`. A serial monitor that sets one of them without the other resets the
-board or leaves it in the bootloader. Hold **Down + OK** (`GPIO6 + GPIO4`) at
+board or leaves it in the bootloader. A release image logs its boot, errors and
+book opens, but not page turns, refreshes or touches. For those lines, build with
+`tools/cargo-s3.sh build --release --no-default-features --features sticky,serial-log`.
+Hold **Down + OK** (`GPIO6 + GPIO4`) at
 reset, or while waking the board from sleep, to go back from `app1` to `app0`.
 
 ## Flashing an unlocked unit

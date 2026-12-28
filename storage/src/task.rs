@@ -3835,7 +3835,7 @@ pub fn handle_storage_command(
             let Some(mut open) =
                 OpenSequence::begin(&command, latest_request_id, sd_library.catalog_epoch())
             else {
-                slog!(
+                bench_log!(
                     "storage: stale open skipped request={} latest={} book_id={} index={}",
                     request_id,
                     latest_request_id,
@@ -4151,7 +4151,7 @@ pub fn handle_storage_command(
                             && sd_library.covers_global_page(index as usize, page as u32);
                         section_loaded = Some(ram_hit);
                         if ram_hit {
-                            slog!(
+                            bench_log!(
                                 "storage: open hit in RAM request={} book_id={} page={}",
                                 request_id,
                                 book_id,

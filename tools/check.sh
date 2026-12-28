@@ -423,7 +423,9 @@ case "$COMMAND" in
             tools/cargo-s3.sh clippy --release --locked --no-default-features \
                 --features "$S3_BOARD" -- -D warnings
         else
-            echo "Building S3 $S3_BOARD release firmware and checking Rust stack frames..."
+            # The same features as tools/build-release.sh.
+            [ "$S3_BOARD" = sticky ] && S3_FEATURES=sticky
+            echo "Building S3 $S3_BOARD release firmware ($S3_FEATURES) and checking Rust stack frames..."
             tools/cargo-s3.sh build --release --locked --no-default-features \
                 --features "$S3_FEATURES"
             require_s3_objdump

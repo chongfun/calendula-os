@@ -942,6 +942,12 @@ with the action. It gets a last line when the controller reports the lift, or wh
 a failed read cancels it. A second finger also gets a line. The X4 Pro only logs
 the actions.
 
+`tools/build-release.sh sticky` leaves `serial-log` off, so a release image has
+none of these lines and no `bench:` or refresh lines. The Sticky prints on a UART,
+which waits for every byte whether or not anybody listens. A swipe that turned a
+page used to print about 1,070 bytes, or 93 ms at 115200 baud. Boot identity,
+errors and lines about opening a book stay.
+
 GPIO3 is also a strap. The chip reads it at a reset only when the
 `STRAP_JTAG_SEL` fuse is set. The boot log prints the fuse and the level it read.
 
@@ -3513,7 +3519,7 @@ fw_s3::display_flush       runtime X4ControllerVariant SPI DMA init, flush, pres
 fw_s3::frontlight          10 kHz 10-bit LEDC cool/warm frontlight (GPIO8/GPIO9)
 fw_s3::hw_sha              hardware SHA-256 adapter for storage
 fw_s3::input               InterruptExecutor<2> (FROM_CPU_INTR2, Priority1) input task: I2C0 (Bm8563/Cw2017/Gt911), digital buttons, charger stat, wake-pin handoff, `TouchPollController` + `HitMap` touch, clock reads and sets through `fw_common::clock`
-fw_s3::log                 `bench_log!` telemetry macro gated on `serial-log`
+fw_s3::log                 `bench_log!` telemetry macro gated on `serial-log`, which the Sticky release leaves off
 fw_s3::bench_selftest      thin S3 wrapper over fw_common::bench_selftest (`bench-selftest` feature)
 fw_s3::sd_session          native 1-bit SDMMC bus (GPIO41/42/40, GPIO5 power) + storage::card::Card + uploads
 fw_s3::views               thin S3 wrapper over storage::views (`HitMap`-populated renders and SD reader frames)

@@ -2315,7 +2315,7 @@ fn dispatch_storage(parked: &mut ParkedStorage, command: StorageCommand) -> Stor
         crate::touch_input::set_app_frontlight_parked(outcome == StorageDispatch::Parked);
     }
     match outcome {
-        StorageDispatch::Sent => log_storage_command("send", command),
+        StorageDispatch::Sent => log_storage_sent(command),
         StorageDispatch::Parked => log_storage_command("queue", command),
         StorageDispatch::Rejected => log_storage_command("rejected", command),
     }
@@ -2709,7 +2709,7 @@ fn accept_parked_storage(
     if matches!(command, StorageCommand::StoreFrontlight { .. }) {
         crate::touch_input::set_app_frontlight_parked(false);
     }
-    log_storage_command("send", command);
+    log_storage_sent(command);
     if let Some((book_id, tag, kind)) = open_book_id_and_tag(
         command,
         #[cfg(feature = "touch-ui")]
@@ -3078,6 +3078,18 @@ fn apply_storage_dispatch_outcome(
             }
             dispatch
         }
+    }
+}
+
+/// Every page turn sends an extend and a progress write, so those two lines need
+/// `serial-log`. A command that has to wait or is refused always gets its line.
+fn log_storage_sent(command: StorageCommand) {
+    let every_turn = matches!(
+        command,
+        StorageCommand::ExtendSection { .. } | StorageCommand::StoreProgress { .. }
+    );
+    if cfg!(feature = "serial-log") || !every_turn {
+        log_storage_command("send", command);
     }
 }
 
