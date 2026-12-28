@@ -41,7 +41,7 @@ flowchart TD
     fw_common["fw-common<br/>shared app::run, channels, log,<br/>app_desc, bench_selftest, pad, upload, catalog, wifi_server"]
     display_crate["display<br/>1 bpp framebuffer<br/>drawing + fonts<br/>EPD transforms"]
     proto["proto<br/>bounded book/storage/text/cache models<br/>ZIP/EPUB/XHTML parser pieces"]
-    hal_ext["hal-ext<br/>MCU-neutral drivers: bq27220,<br/>cw2017, bm8563, sht40, gt911, spi_dma"]
+    hal_ext["hal-ext<br/>MCU-neutral drivers: bq27220,<br/>cw2017, bm8563, sht40, gt911,<br/>lsm6ds3, spi_dma"]
     ui["ui<br/>bounded layout/render helpers"]
 
     epd["EPD panel (X4: SSD1677/UC8179, X3: UC8253/UC8279d)<br/>framebuffer / previous-frame RAM"]
@@ -111,7 +111,7 @@ flowchart TD
 app-core/  app state reducer and Copy message contracts shared by firmware/tools
 display/   framebuffer, drawing primitives, EPD controller constants and address math
 hal-ext/   MCU-neutral embedded-hal / embedded-hal-async drivers
-           (bq27220, cw2017, bm8563, sht40, gt911, spi_dma including EpdBus::rst_mut
+           (bq27220, cw2017, bm8563, sht40, gt911, lsm6ds3, spi_dma including EpdBus::rst_mut
            and EpdBus::wait_uc_idle_high); no ESP dependency
 fw-common/ shared #![no_std] firmware seams (app::run, channels/holders, app_desc,
            log, bench, bench_selftest, pad, upload, catalog, wifi_server,
@@ -864,6 +864,10 @@ next boot inherited.
 
 This board builds with `display/one-bit`, which drops the gray layer and the gray
 faces, and logs over UART0 because its USB port is a UART bridge.
+
+The motion sensor (LSM6DS3TR-C, I2C1) keeps its supply in deep sleep, and only a
+loss of power resets it. Nothing here uses it, so `InputHardware::init` turns it
+off at every boot and logs what it found as `s3-imu:`.
 
 ### The Sticky's touch controller
 
