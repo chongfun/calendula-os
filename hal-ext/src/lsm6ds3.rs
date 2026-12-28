@@ -9,7 +9,8 @@ use embedded_hal_async::i2c::I2c;
 /// 7-bit I2C address with the address pin low, as on the Sticky.
 pub const DEFAULT_ADDR: u8 = 0x6A;
 
-/// What drives INT1. [`REG_MD1_CFG`] holds the rest.
+/// What drives INT1. The routes in [`REG_CTRL4_C`], [`REG_MASTER_CONFIG`] and
+/// [`REG_MD1_CFG`] add to it.
 const REG_INT1_CTRL: u8 = 0x0D;
 const REG_WHO_AM_I: u8 = 0x0F;
 /// Accelerometer rate and range. A rate of 0 turns that half off.
@@ -18,6 +19,10 @@ const REG_CTRL1_XL: u8 = 0x10;
 const REG_CTRL2_G: u8 = 0x11;
 /// Bus options and the polarity and drive of the interrupt pins.
 const REG_CTRL3_C: u8 = 0x12;
+/// Can send the sources of INT2 to INT1 too. Everything in it is off by default.
+const REG_CTRL4_C: u8 = 0x13;
+/// Sensor hub, which has its own route to INT1. Also off by default.
+const REG_MASTER_CONFIG: u8 = 0x1A;
 const REG_MD1_CFG: u8 = 0x5E;
 
 const WHO_AM_I: u8 = 0x6A;
@@ -72,6 +77,8 @@ pub async fn power_down<I: I2c>(i2c: &mut I, addr: u8) -> Result<Found, Error<I:
         (REG_CTRL1_XL, POWER_DOWN),
         (REG_CTRL2_G, POWER_DOWN),
         (REG_INT1_CTRL, NO_SOURCE),
+        (REG_CTRL4_C, NO_SOURCE),
+        (REG_MASTER_CONFIG, NO_SOURCE),
         (REG_MD1_CFG, NO_SOURCE),
         (REG_CTRL3_C, found.ctrl3_c & !CTRL3_COMMANDS | INT_RELEASED),
     ] {
@@ -129,6 +136,8 @@ mod tests {
                 writes(0x10, 0x00, Ok(())),
                 writes(0x11, 0x00, Ok(())),
                 writes(0x0D, 0x00, Ok(())),
+                writes(0x13, 0x00, Ok(())),
+                writes(0x1A, 0x00, Ok(())),
                 writes(0x5E, 0x00, Ok(())),
                 writes(0x12, 0x34, Ok(())),
             ]);
@@ -154,7 +163,7 @@ mod tests {
             (0x44, 0x74),
             // A second boot changes nothing.
             (0x34, 0x34),
-            // A reboot or a reset is not started again.
+            // The write clears BOOT and SW_RESET, so it starts neither.
             (0x85, 0x34),
         ] {
             let mut i2c = ScriptedI2c::new([
@@ -165,6 +174,8 @@ mod tests {
                 writes(0x10, 0x00, Ok(())),
                 writes(0x11, 0x00, Ok(())),
                 writes(0x0D, 0x00, Ok(())),
+                writes(0x13, 0x00, Ok(())),
+                writes(0x1A, 0x00, Ok(())),
                 writes(0x5E, 0x00, Ok(())),
                 writes(0x12, after, Ok(())),
             ]);
