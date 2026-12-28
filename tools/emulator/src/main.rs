@@ -2259,9 +2259,9 @@ impl Emulator {
                 &mut self.displayed_hit_map,
             );
         }
-        // Follows the firmware's rule in `fw::tasks::display`. Home takes the
-        // same refresh with a cover as without one, and the frame after a
-        // cover cleans. The cover is the emulator's one picture.
+        // The emulator matches the firmware's display task here. Home takes the
+        // same refresh with a cover as without one, and the frame after a cover
+        // cleans. The cover is the emulator's one picture.
         let mode = if shows_cover {
             self.refresh_planner.mode_for_cover_frame(request)
         } else {
