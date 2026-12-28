@@ -2358,4 +2358,378 @@ mod tests {
 
         drain_all_fw_common_channels();
     }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn touch_hub_cancelled_deferred_sleep_and_inflight_render_keep_light_repaint() {
+        use app_core::touch::{
+            CancelReason, ContactIdentity, EdgeSide, EdgeSlideEndReason, EdgeSlideEvent,
+            EdgeSlideKind, HitMap, Rect, TouchModal, UiAction,
+        };
+        use app_core::{
+            JumpLanding, ReadingOverlay, UiInputModel, MAX_SD_CHAPTERS, MAX_SD_CHAPTER_SUBSECTIONS,
+        };
+
+        let _global_guard = channels::test_global_lock();
+        let mut cx = Context::from_waker(Waker::noop());
+
+        fn open_hub<F: core::future::Future<Output = ()>>(
+            task: &mut core::pin::Pin<&mut F>,
+            cx: &mut Context<'_>,
+        ) -> u32 {
+            drain_all_fw_common_channels();
+            assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
+            assert!(matches!(
+                STORAGE_COMMANDS.try_receive(),
+                Ok(StorageCommand::LoadCatalogCache)
+            ));
+            INPUT_EVENTS
+                .try_send(InputEvent::Sample {
+                    button: None,
+                    battery_percent: 80,
+                })
+                .unwrap();
+            LIBRARY_EVENTS
+                .try_send(LibraryEvent::Scanned {
+                    count: 0,
+                    catalog_epoch: 1,
+                })
+                .unwrap();
+            assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
+            let DisplayCommand::Render(home_req) = DISPLAY_COMMANDS.try_receive().unwrap() else {
+                panic!("Home render expected");
+            };
+            assert_eq!(home_req.view, AppView::Home);
+            let mut home_map = HitMap::EMPTY;
+            home_map.reset(
+                DisplayOrientation::PortraitButtonsLeft,
+                AppView::Home,
+                TouchModal::None,
+            );
+            publish_touch_frame(&home_map);
+            let home_ep = published_touch_frame_meta().epoch;
+            DISPLAY_EVENTS
+                .try_send(DisplayEvent::Settled {
+                    chapter_cursor: None,
+                })
+                .unwrap();
+            assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
+
+            INPUT_EVENTS
+                .try_send(InputEvent::Touch {
+                    action: UiAction::OpenView(AppView::Reading),
+                    frame_epoch: home_ep,
+                })
+                .unwrap();
+            assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
+            let _ = DISPLAY_COMMANDS.try_receive().unwrap();
+            let read_ep = publish_reading_hit_map(true);
+            DISPLAY_EVENTS
+                .try_send(DisplayEvent::Settled {
+                    chapter_cursor: None,
+                })
+                .unwrap();
+            assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
+
+            INPUT_EVENTS
+                .try_send(InputEvent::Touch {
+                    action: UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub),
+                    frame_epoch: read_ep,
+                })
+                .unwrap();
+            assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
+            let DisplayCommand::Render(hub_req) = DISPLAY_COMMANDS.try_receive().unwrap() else {
+                panic!("Hub render expected");
+            };
+            assert_eq!(hub_req.reading_overlay, ReadingOverlay::TouchHub);
+            let mut hub_map = HitMap::EMPTY;
+            hub_map.reset(
+                DisplayOrientation::PortraitButtonsLeft,
+                AppView::Reading,
+                TouchModal::ReadingSheet,
+            );
+            hub_map.push_light_track(false, Rect::new(88, 600, 304, 56));
+            hub_map.push_light_track(true, Rect::new(88, 656, 304, 56));
+            publish_touch_frame(&hub_map);
+            let hub_ep = published_touch_frame_meta().epoch;
+            DISPLAY_EVENTS
+                .try_send(DisplayEvent::Settled {
+                    chapter_cursor: None,
+                })
+                .unwrap();
+            assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
+            while STORAGE_COMMANDS.try_receive().is_ok() {}
+            while POWER_EVENTS.try_receive().is_ok() {}
+            hub_ep
+        }
+
+        let loaded_event = || LibraryEvent::Loaded {
+            book_id: 1,
+            pages: 1,
+            complete: true,
+            chapters: 1,
+            current_chapter: 0,
+            chapter_pages: [0; MAX_SD_CHAPTERS],
+            chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: None,
+            text_replaced: true,
+            request_tag: 0,
+            place_pending: false,
+            jump_landing: JumpLanding::Chosen,
+            layout_stamp: None,
+        };
+
+        // 1. Cancelled deferred sleep resumes the owed hub repaint.
+        {
+            let mut task = pin!(app::run_with_input_model(
+                None,
+                true,
+                false,
+                UiInputModel::TouchFirst
+            ));
+            let hub_ep = open_hub(&mut task, &mut cx);
+            let c1 = ContactIdentity {
+                id: 1,
+                frame_epoch: hub_ep,
+            };
+            assert!(publish_edge_slide_event(EdgeSlideEvent {
+                contact: c1,
+                side: EdgeSide::BrightnessTrack,
+                total_dy: 500,
+                kind: EdgeSlideKind::Start,
+            }));
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            while POWER_EVENTS.try_receive().is_ok() {}
+            for _ in 0..STORAGE_COMMANDS.capacity() {
+                STORAGE_COMMANDS
+                    .try_send(StorageCommand::RefreshCatalog)
+                    .unwrap();
+            }
+            assert!(publish_edge_slide_event(EdgeSlideEvent {
+                contact: c1,
+                side: EdgeSide::BrightnessTrack,
+                total_dy: 500,
+                kind: EdgeSlideKind::End(EdgeSlideEndReason::Canceled(CancelReason::Canceled)),
+            }));
+            set_touch_contact_veto(false);
+            note_physical_input_activity(AppView::Reading);
+            INPUT_EVENTS
+                .try_send(InputEvent::button(Button::Power))
+                .unwrap();
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            assert!(
+                DISPLAY_COMMANDS.try_receive().is_err(),
+                "deferred sleep must hold the hub repaint while StoreFrontlight is parked"
+            );
+            while let Ok(pev) = POWER_EVENTS.try_receive() {
+                assert!(
+                    !matches!(pev, PowerEvent::SleepNow { .. }),
+                    "SleepNow must wait until StoreFrontlight lands"
+                );
+            }
+
+            // Simulate a touch-down cancelling sleep without dispatching an InputEvent.
+            note_physical_input_activity(AppView::Reading);
+            while STORAGE_COMMANDS.try_receive().is_ok() {}
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            assert_eq!(
+                STORAGE_COMMANDS.try_receive(),
+                Ok(StorageCommand::StoreFrontlight {
+                    brightness: 50,
+                    warmth: 0,
+                })
+            );
+            while let Ok(pev) = POWER_EVENTS.try_receive() {
+                assert!(
+                    !matches!(pev, PowerEvent::SleepNow { .. }),
+                    "cancelled deferred sleep must not emit SleepNow"
+                );
+            }
+            let DisplayCommand::Render(req) = DISPLAY_COMMANDS.try_receive().unwrap() else {
+                panic!("expected hub repaint after deferred sleep was cancelled");
+            };
+            assert_eq!(req.reading_overlay, ReadingOverlay::TouchHub);
+            assert_eq!((req.frontlight_brightness, req.frontlight_warmth), (50, 0));
+        }
+
+        // 2. Changed track drag + deferred FrontlightRestored interrupted by Loaded
+        //    repaints again after Settled with the merged light values.
+        {
+            let mut task = pin!(app::run_with_input_model(
+                None,
+                true,
+                false,
+                UiInputModel::TouchFirst
+            ));
+            let hub_ep = open_hub(&mut task, &mut cx);
+            let c2 = ContactIdentity {
+                id: 2,
+                frame_epoch: hub_ep,
+            };
+            assert!(publish_edge_slide_event(EdgeSlideEvent {
+                contact: c2,
+                side: EdgeSide::BrightnessTrack,
+                total_dy: 500,
+                kind: EdgeSlideKind::Start,
+            }));
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            LIBRARY_EVENTS
+                .try_send(LibraryEvent::FrontlightRestored {
+                    brightness: 40,
+                    warmth: 75,
+                })
+                .unwrap();
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            assert!(DISPLAY_COMMANDS.try_receive().is_err());
+
+            LIBRARY_EVENTS.try_send(loaded_event()).unwrap();
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            let DisplayCommand::Render(req1) = DISPLAY_COMMANDS.try_receive().unwrap() else {
+                panic!("expected first render from Loaded");
+            };
+            assert_eq!(
+                (req1.frontlight_brightness, req1.frontlight_warmth),
+                (50, 0)
+            );
+            assert_eq!(
+                STORAGE_COMMANDS.try_receive(),
+                Ok(StorageCommand::StoreFrontlight {
+                    brightness: 50,
+                    warmth: 75,
+                })
+            );
+
+            DISPLAY_EVENTS
+                .try_send(DisplayEvent::Settled {
+                    chapter_cursor: None,
+                })
+                .unwrap();
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            let DisplayCommand::Render(req2) = DISPLAY_COMMANDS.try_receive().unwrap() else {
+                panic!("expected follow-up hub render with merged deferred restore");
+            };
+            assert_eq!(req2.reading_overlay, ReadingOverlay::TouchHub);
+            assert_eq!(
+                (req2.frontlight_brightness, req2.frontlight_warmth),
+                (50, 75)
+            );
+        }
+
+        // 3. Unchanged track drag + deferred FrontlightRestored interrupted by Loaded
+        //    repaints again after Settled with the restored light values.
+        {
+            let mut task = pin!(app::run_with_input_model(
+                None,
+                true,
+                false,
+                UiInputModel::TouchFirst
+            ));
+            let hub_ep = open_hub(&mut task, &mut cx);
+            let c3 = ContactIdentity {
+                id: 3,
+                frame_epoch: hub_ep,
+            };
+            assert!(publish_edge_slide_event(EdgeSlideEvent {
+                contact: c3,
+                side: EdgeSide::BrightnessTrack,
+                total_dy: 200,
+                kind: EdgeSlideKind::Start,
+            }));
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            assert!(publish_edge_slide_event(EdgeSlideEvent {
+                contact: c3,
+                side: EdgeSide::BrightnessTrack,
+                total_dy: 0,
+                kind: EdgeSlideKind::Update,
+            }));
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            LIBRARY_EVENTS
+                .try_send(LibraryEvent::FrontlightRestored {
+                    brightness: 40,
+                    warmth: 75,
+                })
+                .unwrap();
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            assert!(DISPLAY_COMMANDS.try_receive().is_err());
+
+            LIBRARY_EVENTS.try_send(loaded_event()).unwrap();
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            let DisplayCommand::Render(req1) = DISPLAY_COMMANDS.try_receive().unwrap() else {
+                panic!("expected first render from Loaded");
+            };
+            assert_eq!((req1.frontlight_brightness, req1.frontlight_warmth), (0, 0));
+            assert!(STORAGE_COMMANDS.try_receive().is_err());
+
+            DISPLAY_EVENTS
+                .try_send(DisplayEvent::Settled {
+                    chapter_cursor: None,
+                })
+                .unwrap();
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            let DisplayCommand::Render(req2) = DISPLAY_COMMANDS.try_receive().unwrap() else {
+                panic!("expected follow-up hub render with deferred FrontlightRestored");
+            };
+            assert_eq!(req2.reading_overlay, ReadingOverlay::TouchHub);
+            assert_eq!(
+                (req2.frontlight_brightness, req2.frontlight_warmth),
+                (40, 75)
+            );
+        }
+
+        // 4. Changed track drag without deferred restore interrupted by Loaded
+        //    does not schedule a duplicate follow-up render.
+        {
+            let mut task = pin!(app::run_with_input_model(
+                None,
+                true,
+                false,
+                UiInputModel::TouchFirst
+            ));
+            let hub_ep = open_hub(&mut task, &mut cx);
+            let c4 = ContactIdentity {
+                id: 4,
+                frame_epoch: hub_ep,
+            };
+            assert!(publish_edge_slide_event(EdgeSlideEvent {
+                contact: c4,
+                side: EdgeSide::BrightnessTrack,
+                total_dy: 500,
+                kind: EdgeSlideKind::Start,
+            }));
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+
+            LIBRARY_EVENTS.try_send(loaded_event()).unwrap();
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            let DisplayCommand::Render(req1) = DISPLAY_COMMANDS.try_receive().unwrap() else {
+                panic!("expected first render from Loaded");
+            };
+            assert_eq!(
+                (req1.frontlight_brightness, req1.frontlight_warmth),
+                (50, 0)
+            );
+            assert_eq!(
+                STORAGE_COMMANDS.try_receive(),
+                Ok(StorageCommand::StoreFrontlight {
+                    brightness: 50,
+                    warmth: 0,
+                })
+            );
+
+            DISPLAY_EVENTS
+                .try_send(DisplayEvent::Settled {
+                    chapter_cursor: None,
+                })
+                .unwrap();
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            assert!(
+                DISPLAY_COMMANDS.try_receive().is_err(),
+                "Loaded already drew the dragged value; no duplicate render should follow"
+            );
+        }
+
+        drain_all_fw_common_channels();
+    }
 }
