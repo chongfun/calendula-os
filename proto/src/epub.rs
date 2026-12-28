@@ -3353,8 +3353,9 @@ where
         }
         Ok::<(), EpubError>(())
     };
-    // The tokenizer's finish step only flushes text, which this scan skips.
+    // `finish` emits TagOverflow for an unclosed oversized tag at EOF.
     replay(&mut |chunk| tokenizer.feed(chunk, &mut handle))?;
+    tokenizer.finish(&mut handle)?;
     Ok(if overflow {
         OpfCover::Unknown
     } else if let Some(cover) = declared.or(named) {
@@ -15890,6 +15891,22 @@ mod tests {
         assert_eq!(
             scan_cover_in_chunks(&opf_meta, 128),
             OpfCover::Found(std::string::String::from("art/front.png"))
+        );
+
+        // Unclosed overflowed <manifest> or <item> at EOF must still report Unknown.
+        let unclosed_manifest = std::format!("<package><manifest data-pad=\"{padding}");
+        assert_eq!(
+            scan_cover_in_chunks(&unclosed_manifest, 128),
+            OpfCover::Unknown
+        );
+        let unclosed_item =
+            std::format!("<package><manifest><item id=\"front\" data-pad=\"{padding}");
+        assert_eq!(scan_cover_in_chunks(&unclosed_item, 128), OpfCover::Unknown);
+        let unclosed_item_after_named =
+            std::format!("<package><manifest>{named}<item id=\"front\" data-pad=\"{padding}");
+        assert_eq!(
+            scan_cover_in_chunks(&unclosed_item_after_named, 128),
+            OpfCover::Unknown
         );
     }
 

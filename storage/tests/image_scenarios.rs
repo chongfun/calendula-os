@@ -390,6 +390,7 @@ fn a_moved_picture_book_adopts_its_cache_key_after_a_claim_check_fault() {
         device.send(StorageCommand::RefreshCatalog);
         device.run_queued();
         let fired = !trial.disk.read_refusal_armed();
+        let refused_blocks = trial.disk.last_refused_read_blocks();
         trial.disk.refuse_read_in(None);
         if !fired {
             finished = true;
@@ -409,7 +410,18 @@ fn a_moved_picture_book_adopts_its_cache_key_after_a_claim_check_fault() {
                 expected_key.as_str(),
                 "refusal {refusal}: restored reading section must adopt verified cache key"
             );
-            hit_case = true;
+            let claim_extents = trial.file_extents(&format!(
+                "READER/CACHE2/{expected_key}/{}",
+                proto::cache::CACHE_CLAIM_FILE
+            ));
+            let refused_claim = refused_blocks.is_some_and(|(start, count)| {
+                let r0 = usize::try_from(start).unwrap_or(usize::MAX) * 512;
+                let r1 = r0.saturating_add(usize::try_from(count).unwrap_or(0) * 512);
+                claim_extents.iter().any(|&(e0, e1)| r0 < e1 && e0 < r1)
+            });
+            if refused_claim {
+                hit_case = true;
+            }
         }
     }
     assert!(

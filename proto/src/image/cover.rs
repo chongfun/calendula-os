@@ -64,7 +64,7 @@ pub const COVER_HEAD_BYTES: usize =
 pub enum CoverSlot {
     /// Portrait sleep screen: up to 448x720 (2:3 -> 448x672).
     PortraitSleep = 0,
-    /// Portrait Home screen: up to 400x520 (2:3 -> 347x520).
+    /// Portrait Home screen: up to 400x520 (2:3 -> 346x520).
     PortraitHome = 1,
     /// Landscape sleep screen: up to 448x432 (2:3 -> 288x432).
     LandscapeSleep = 2,
