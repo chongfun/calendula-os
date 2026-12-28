@@ -2320,12 +2320,13 @@ impl ReaderStore {
     }
 
     /// Point the reading and loaded books at `locator` under `root`, identity
-    /// `now`, after a scan proved the book at `was` moved there. Otherwise a
-    /// departing save would name a place no catalog row has. `holds_new_cache`
+    /// `now`, after a scan proved the copy `copy` at `was` moved there. Otherwise
+    /// a departing save would name a place no catalog row has. `holds_new_cache`
     /// says the cache directory named after `now` is claimed for the book.
     pub fn follow_move(
         &mut self,
         was: (u32, u32),
+        copy: proto::identity::BookId,
         now: (u32, u32),
         root: proto::library_path::BookRoot,
         locator: &str,
@@ -2334,12 +2335,20 @@ impl ReaderStore {
         if was == (0, 0) {
             return;
         }
+        // Another copy can share the hash and size `was` names. A book the
+        // store holds under a different copy id is that other copy.
+        let other_copy = |held: Option<proto::identity::BookId>| held.is_some_and(|id| id != copy);
+        let active_was = self.active_reader_handle.is_some()
+            && (self.active_entry.source_hash, self.active_entry.byte_size) == was;
+        if (active_was && other_copy(self.active_copy_id))
+            || (self.loaded_identity == was && other_copy(self.loaded_copy_id))
+        {
+            return;
+        }
         if self.reading_identity == was {
             self.reading_identity = now;
         }
-        if self.active_reader_handle.is_some()
-            && (self.active_entry.source_hash, self.active_entry.byte_size) == was
-        {
+        if active_was {
             self.active_entry.source_hash = now.0;
             self.active_entry.byte_size = now.1;
             self.active_root = Some(root);
@@ -4428,6 +4437,12 @@ mod tests {
         assert_eq!(store.reading_book_identity(book_id5), None);
     }
 
+    /// The id the moves in these tests report for the copy that moved.
+    const MOVED_COPY: proto::identity::BookId = match proto::identity::BookId::from_bytes([7; 16]) {
+        Some(id) => id,
+        None => panic!("a copy id"),
+    };
+
     /// The restored and the loaded book both follow a proven move, so a
     /// departing save names the new place. Other books' moves change nothing.
     #[test]
@@ -4451,6 +4466,7 @@ mod tests {
 
         store.follow_move(
             (0x1234_5678, 99),
+            MOVED_COPY,
             (0x8765_4321, 99),
             proto::library_path::BookRoot::Library,
             "Elsewhere.epub",
@@ -4464,6 +4480,7 @@ mod tests {
 
         store.follow_move(
             was,
+            MOVED_COPY,
             now,
             proto::library_path::BookRoot::Library,
             "86/MOVED/86 - Volume 02.epub",
@@ -4484,6 +4501,7 @@ mod tests {
         let loaded = store.loaded_book_snapshot().expect("loaded").identity;
         store.follow_move(
             loaded,
+            MOVED_COPY,
             (0x0bad_cafe, loaded.1),
             proto::library_path::BookRoot::CardRoot,
             "Moved Again.epub",
@@ -4517,6 +4535,7 @@ mod tests {
         // Another book's move changes nothing here.
         store.follow_move(
             (0x1234_5678, 99),
+            MOVED_COPY,
             (0x8765_4321, 99),
             proto::library_path::BookRoot::Library,
             "Elsewhere.epub",
@@ -4528,6 +4547,7 @@ mod tests {
         // The cover is not carried, so the new directory has none yet.
         store.follow_move(
             loaded,
+            MOVED_COPY,
             (0x0bad_cafe, loaded.1),
             proto::library_path::BookRoot::Library,
             "Shelf/Dune.epub",
@@ -4542,6 +4562,7 @@ mod tests {
         let loaded = store.loaded_book_snapshot().expect("loaded").identity;
         store.follow_move(
             loaded,
+            MOVED_COPY,
             (0x0fee_d123, loaded.1),
             proto::library_path::BookRoot::Library,
             "Attic/Dune.epub",
@@ -4552,6 +4573,60 @@ mod tests {
         assert_eq!(snapshot.path, "Attic/Dune.epub");
         assert_eq!(store.cache_key(), "");
         assert!(!store.cover_settled());
+    }
+
+    /// Two copies can share a source hash and a byte size. The store follows
+    /// the move of the copy it holds, and no other.
+    #[test]
+    fn a_twin_copys_move_leaves_the_loaded_book_where_it_is() {
+        let held = proto::identity::BookId::from_bytes([3; 16]).expect("a copy id");
+        let mut store = ReaderStore::new();
+        store.set_active_entry(
+            0,
+            "Dune.epub",
+            Some(proto::library_path::BookRoot::Library),
+            "Dune.epub",
+            734_003,
+            0x0123_4567,
+            None,
+            Some(held),
+        );
+        store.set_cache_key(proto::cache::cache_key_from(0x0123_4567).as_str());
+        assert!(store.adopt_active_as_reading_book(0));
+        store.begin_book_load();
+        store.finish_book_load(0, 0, BookLoadStatus::Ready);
+        store.note_cover_settled();
+        let loaded = store.loaded_book_snapshot().expect("loaded").identity;
+        let book_id = app_core::ReaderSource::sd(0).book_id();
+
+        store.follow_move(
+            loaded,
+            MOVED_COPY,
+            (0x0bad_cafe, loaded.1),
+            proto::library_path::BookRoot::Library,
+            "Shelf/Twin.epub",
+            true,
+        );
+        let snapshot = store.loaded_book_snapshot().expect("still loaded");
+        assert_eq!(snapshot.identity, loaded);
+        assert_eq!(snapshot.path, "Dune.epub");
+        assert_eq!(store.reading_book_identity(book_id), Some(loaded));
+        assert_eq!(store.cache_key(), "E1234567");
+        assert!(store.cover_settled());
+
+        // Its own copy's move is followed.
+        store.follow_move(
+            loaded,
+            held,
+            (0x0bad_cafe, loaded.1),
+            proto::library_path::BookRoot::Library,
+            "Shelf/Dune.epub",
+            true,
+        );
+        let snapshot = store.loaded_book_snapshot().expect("still loaded");
+        assert_eq!(snapshot.identity, (0x0bad_cafe, loaded.1));
+        assert_eq!(snapshot.path, "Shelf/Dune.epub");
+        assert_eq!(store.cache_key(), "EBADCAFE");
     }
 
     #[test]

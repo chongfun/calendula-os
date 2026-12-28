@@ -184,6 +184,7 @@ pub fn scan_books(card: &mut impl Card, library: &mut ReaderStore) -> bool {
                         for moved in &followed {
                             library.follow_move(
                                 moved.was,
+                                moved.copy,
                                 moved.now,
                                 moved.root,
                                 moved.locator.as_str(),
@@ -761,6 +762,9 @@ fn fold_walk_entry(
 /// [`ReaderStore::follow_move`] once the scan's borrow of the store ends.
 struct FollowedMove {
     was: (u32, u32),
+    /// The id of the copy that moved, which tells it from a copy that shares
+    /// `was`.
+    copy: proto::identity::BookId,
     now: (u32, u32),
     root: BookRoot,
     locator: String<{ proto::library_path::MAX_PATH_BYTES }>,
@@ -958,6 +962,7 @@ where
                 );
                 let _ = followed.push(FollowedMove {
                     was: (was_hash, found.was.2),
+                    copy: found.id,
                     now: (now_hash, found.now.2),
                     root: found.now.0,
                     locator,
