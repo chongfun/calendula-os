@@ -5,8 +5,8 @@
 //! and weight has two files in `/READER/FONTSAVE`. The measures are written once.
 //! The letters are written again when there are new ones.
 //!
-//! Losing a file only costs time. One that is damaged, cut short or for another
-//! font is passed over.
+//! Losing a file only costs time. One that is damaged, cut short, for another
+//! font or for another copy of the same font is passed over.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -19,9 +19,9 @@ use crate::library_sd::open_or_make_dir;
 
 const SAVED_DIR: &str = "FONTSAVE";
 /// Raise the digit when a file is laid out or a letter is drawn differently.
-const MAGIC: [u8; 4] = *b"CFS1";
-const HEADER_BYTES: usize = 28;
-const CHECKSUM_AT: usize = 20;
+const MAGIC: [u8; 4] = *b"CFS2";
+const HEADER_BYTES: usize = 36;
+const CHECKSUM_AT: usize = 28;
 /// More than a file is ever written with.
 const MAX_BYTES: usize = 1024 * 1024;
 /// Moved to or from the card at once, on the stack, as PSRAM cannot take part.
@@ -40,6 +40,9 @@ pub(crate) enum Kind {
 pub(crate) struct Key {
     /// The family's, which changes with the fonts in it.
     pub identity: u64,
+    /// Changes when a font is copied to the card again. The identity does not,
+    /// as it is not made from all of the contents.
+    pub copies: u64,
     pub size: u8,
     pub weight: u8,
     /// Letters for a panel with gray differ from those for one without.
@@ -59,6 +62,7 @@ impl Key {
         header[4..8].copy_from_slice(&[kind as u8, self.size, self.weight, u8::from(self.gray)]);
         header[8..16].copy_from_slice(&self.identity.to_le_bytes());
         header[16..20].copy_from_slice(&(body.len() as u32).to_le_bytes());
+        header[20..28].copy_from_slice(&self.copies.to_le_bytes());
         let sum = checksum(&header[..CHECKSUM_AT], body);
         header[CHECKSUM_AT..].copy_from_slice(&sum.to_le_bytes());
         header

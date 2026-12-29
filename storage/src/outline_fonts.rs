@@ -19,7 +19,9 @@ use display::font::{
     STYLE_MARKER,
 };
 use display::gray::GrayGlyph;
-use embedded_sdmmc::{BlockDevice, Directory, LfnBuffer, Mode, ShortFileName, TimeSource};
+use embedded_sdmmc::{
+    BlockDevice, DirEntry, Directory, LfnBuffer, Mode, ShortFileName, TimeSource,
+};
 pub use outline_font::Tones;
 use outline_font::{closest, Files, Header, Measures, Refused, Shelf, Style, Width};
 use proto::font_pack::{
@@ -154,6 +156,9 @@ impl Want {
 struct FontOnCard {
     file: ShortFileName,
     size: u32,
+    /// Where it starts on the card and its dates. Another copy with the same
+    /// header differs in this, though its contents can be damaged.
+    copy: u64,
     header: Header,
 }
 
@@ -299,6 +304,13 @@ impl Family {
         });
         // Zero means no pack.
         mix(fonts.fold(MEASURE_REVISION, u64::wrapping_add)).max(1)
+    }
+
+    /// Which copies of its fonts are on the card, in any order.
+    fn copies(&self) -> u64 {
+        let fonts = self.fonts.iter();
+        let copies = fonts.map(|font| mix(font.header.identity ^ mix(font.copy)));
+        copies.fold(0, u64::wrapping_add)
     }
 
     /// The font that stands in for a style, out of those `shelf` can draw.
@@ -665,8 +677,10 @@ impl OutlineFonts {
     }
 
     fn key(&self, layout: Layout) -> saved_fonts::Key {
+        let family = self.family(layout.family);
         saved_fonts::Key {
             identity: layout.family,
+            copies: family.map_or(0, |family| self.families[family].copies()),
             size: layout.size as u8,
             weight: layout.weight as u8,
             gray: self.shelf.tones() == Tones::WithGray,
@@ -1355,7 +1369,7 @@ where
         .iterate_dir(|entry| {
             let font = matches!(entry.name.extension(), b"TTF" | b"OTF");
             if font && !entry.attributes.is_directory() {
-                files.push((entry.name, entry.size));
+                files.push((entry.name, entry.size, copy_of(entry)));
             }
             if files.len() == MAX_FILES_IN_FAMILY {
                 return ControlFlow::Break(());
@@ -1365,7 +1379,7 @@ where
         .map_err(|_| CardFault)?;
 
     let mut found = Vec::new();
-    for (file, size) in files {
+    for (file, size, copy) in files {
         let open = folder
             .open_file_in_dir(file, Mode::ReadOnly)
             .map_err(|_| CardFault)?;
@@ -1383,10 +1397,32 @@ where
             return Err(CardFault);
         }
         if let Some(header) = header {
-            found.push(FontOnCard { file, size, header });
+            found.push(FontOnCard {
+                file,
+                size,
+                copy,
+                header,
+            });
         }
     }
     Ok(found)
+}
+
+/// Stands for one copy of a file.
+fn copy_of(entry: &DirEntry) -> u64 {
+    let dates = [entry.ctime, entry.mtime].map(|at| {
+        let day = [
+            at.year_since_1970,
+            at.zero_indexed_month,
+            at.zero_indexed_day,
+        ];
+        let time = [at.hours, at.minutes, at.seconds];
+        day.into_iter().chain(time)
+    });
+    let dates = dates.into_iter().flatten();
+    dates.fold(mix(entry.cluster.value().into()), |copy, part| {
+        mix(copy ^ u64::from(part))
+    })
 }
 
 /// False when the file ends first.

@@ -60,6 +60,22 @@ fn files_that_are_not_fonts_do_not_open() {
     assert!(FontFile::open(&[0; 4096], 400).is_none());
 }
 
+/// Such a font would draw every page empty.
+#[test]
+fn a_font_with_no_units_to_the_em_does_not_open() {
+    for font in FONTS {
+        let head = (12..)
+            .step_by(16)
+            .find(|at| font[*at..].starts_with(b"head"));
+        let at = head.unwrap() + 8;
+        let head = u16_at(font, at) << 16 | u16_at(font, at + 2);
+        let mut damaged = font.to_vec();
+        damaged[head + 18..head + 20].fill(0);
+        assert!(FontFile::open(font, 400).is_some());
+        assert!(FontFile::open(&damaged, 400).is_none());
+    }
+}
+
 #[test]
 fn a_file_cut_short_does_not_panic() {
     for font in FONTS {

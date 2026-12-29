@@ -31,7 +31,7 @@ use skrifa::{
         DrawSettings, Engine, Hinting, HintingInstance, HintingOptions, OutlineGlyph,
         OutlineGlyphCollection, OutlinePen, SmoothMode, Target,
     },
-    raw::types::Tag,
+    raw::{types::Tag, TableProvider},
     FontRef, MetadataProvider,
 };
 
@@ -60,6 +60,10 @@ impl<'a> FontFile<'a> {
     pub fn open(data: &'a [u8], weight: u16) -> Option<Self> {
         let font = FontRef::new(data).ok()?;
         font.outline_glyphs().format()?;
+        // Its letters would have no size, and a page of them would be empty.
+        if font.head().ok()?.units_per_em() == 0 {
+            return None;
+        }
         let weight = (Tag::new(b"wght"), f32::from(weight));
         Some(Self {
             location: font.axes().location([weight]),
