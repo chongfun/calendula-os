@@ -373,6 +373,8 @@ async fn run_inner(
         };
         match event {
             Either4::First(event) => {
+                #[cfg(feature = "bench-selftest")]
+                crate::bench_selftest::note_app_busy(true);
                 #[cfg(feature = "touch-ui")]
                 let (event, input_order, input_activity) = event;
                 if matches!(event, InputEvent::Sample { button: None, .. }) {

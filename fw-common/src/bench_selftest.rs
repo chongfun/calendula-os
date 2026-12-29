@@ -435,7 +435,7 @@ pub fn note_app_busy(busy: bool) {
 }
 
 fn app_busy() -> bool {
-    APP_BUSY.load(Ordering::Relaxed)
+    APP_BUSY.load(Ordering::Relaxed) || !INPUT_EVENTS.is_empty()
 }
 
 fn view_code(view: AppView) -> u8 {
@@ -3000,5 +3000,74 @@ mod tests {
         ));
         assert!(!timed_out);
         assert_eq!(now.get(), 40);
+    }
+
+    #[test]
+    fn queued_repeat_prevents_earlier_settle_from_completing_hold() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_state(AppView::Reading);
+
+        // Failure case: an earlier render settles while the final repeat sits in
+        // INPUT_EVENTS; app_task dequeues it and marks busy while awaiting a full
+        // DISPLAY_COMMANDS queue, then the repeat's render fails.
+        let before = render_outcome_snapshot();
+        let _ = INPUT_EVENTS.try_send(InputEvent::button(Button::Next));
+        note_settled();
+        assert!(app_busy());
+
+        let now = Cell::new(0u64);
+        let polls = Cell::new(0u8);
+        let failed = embassy_futures::block_on(finish_hold_settle(
+            before,
+            100,
+            || now.get(),
+            |_| core::future::ready(true),
+            || {
+                let count = polls.get() + 1;
+                polls.set(count);
+                now.set(now.get() + 20);
+                if count == 1 {
+                    assert!(INPUT_EVENTS.try_receive().is_ok());
+                    note_app_busy(true);
+                } else if count == 2 {
+                    note_refresh_failed();
+                    note_app_busy(false);
+                }
+                core::future::ready(())
+            },
+        ));
+        assert!(!failed);
+        assert_eq!(polls.get(), 2);
+
+        // Success case: same ordering, except the repeat's render succeeds.
+        reset_state(AppView::Reading);
+        let before = render_outcome_snapshot();
+        let _ = INPUT_EVENTS.try_send(InputEvent::button(Button::Next));
+        note_settled();
+        assert!(app_busy());
+
+        now.set(0);
+        polls.set(0);
+        let succeeded = embassy_futures::block_on(finish_hold_settle(
+            before,
+            100,
+            || now.get(),
+            |_| core::future::ready(true),
+            || {
+                let count = polls.get() + 1;
+                polls.set(count);
+                now.set(now.get() + 20);
+                if count == 1 {
+                    assert!(INPUT_EVENTS.try_receive().is_ok());
+                    note_app_busy(true);
+                } else if count == 2 {
+                    note_settled();
+                    note_app_busy(false);
+                }
+                core::future::ready(())
+            },
+        ));
+        assert!(succeeded);
+        assert_eq!(polls.get(), 2);
     }
 }
