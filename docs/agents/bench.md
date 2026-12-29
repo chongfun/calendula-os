@@ -963,7 +963,21 @@ described above. `fb` took 1.8 s for Home and about 5 s for a page of text,
 and each PNG was read by eye, since no emulator has this board to compare
 with. The frame is 480 x 800 and 1-bit.
 
-No X3 or X4 Pro has run this scenario yet.
+Measured on an Xteink X4 Pro (ESP32-S3, 8 MB PSRAM, USB-Serial/JTAG) on
+2026-12-28. `start`, `state`, `ping`, `quiet`, taps (including a blank-margin
+miss returning `acted=0` in 0.18 s, opening a book, Reading Hub, Library, a
+900 ms long press opening the book sheet, and `CANCEL`), `key`, `hold`
+(600 ms turning two pages), `act`, and `stop` all behaved as described above.
+`fb` took 0.36 s for 1-bit Home, 0.33 s for 1-bit Library, and 0.69 s for a
+2-bit gray Reading page (`gcrc` present, 480 x 800, verified visually).
+`key power` / deep-sleep wake was not run in that check.
+
+Measured on an Xteink X3 (ESP32-C3, USB-Serial/JTAG) on 2026-12-28. `start`
+(`touch=0`), `state`, `ping`, `quiet`, `tap` refusal (`err=unsupported`),
+`act`, `key`, `hold next 600` in Chapters (`InputEvent::ButtonRepeat`), and
+`stop` all behaved as described above. `fb` took 0.40 s for 1-bit Home and
+Reading (528 x 792, verified visually). `key power` / deep-sleep wake was not
+run in that check. No X4 has run this scenario on hardware yet.
 
 ## Logs
 
