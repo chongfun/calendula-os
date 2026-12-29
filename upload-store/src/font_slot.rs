@@ -105,6 +105,9 @@ where
         if expected > MAX_FONT_PACK_BYTES {
             return Err(FontError::TooLarge);
         }
+        if expected < FONT_PACK_HEADER_BYTES as u32 {
+            return Err(FontError::NotAPack);
+        }
         crate::reclaim::settle(root).map_err(|_| FontError::Busy)?;
         settle(root)?;
         let reader = open_or_make_dir(root, CACHE_ROOT_DIR).map_err(|()| FontError::Card)?;
@@ -157,9 +160,16 @@ where
             let file = fonts
                 .open_file_in_dir(SCRATCH, Mode::ReadOnly)
                 .map_err(|_| FontError::Card)?;
-            check_font_pack(&mut OpenPack(&file), file.length(), hasher.finish())
+            let mut pack = OpenPack::new(&file);
+            check_font_pack(&mut pack, file.length(), hasher.finish())
                 .map(|_| ())
-                .map_err(|_| FontError::NotAPack)
+                .map_err(|_| {
+                    if pack.io_error {
+                        FontError::Card
+                    } else {
+                        FontError::NotAPack
+                    }
+                })
         })();
         if let Err(error) = checked {
             let _ = delete(&fonts, SCRATCH);
@@ -171,8 +181,7 @@ where
         drop(fonts);
         match settle(root) {
             Ok(()) => Ok(InstallStatus::Installed),
-            Err(FontError::Card) => Ok(InstallStatus::Pending),
-            Err(other) => Err(other),
+            Err(_) => Ok(InstallStatus::Pending),
         }
     }
 }
@@ -192,6 +201,7 @@ where
     let Some(ready) = chain(&fonts, READY)? else {
         return Ok(());
     };
+    crate::reclaim::settle(root).map_err(|_| FontError::Busy)?;
     if chain(&fonts, SCRATCH)? == Some(ready) {
         unlink(&fonts, SCRATCH)?;
     }
@@ -244,8 +254,13 @@ where
     };
     let mut line = String::<{ FONT_PACK_MAX_NAME_BYTES + 12 }>::new();
     write!(line, "{}|", file.length()).ok()?;
+    let mut pack = OpenPack::new(&file);
     let mut name = [0; FONT_PACK_MAX_NAME_BYTES];
-    if let Some(name) = read_name(&mut OpenPack(&file), &mut name) {
+    let decoded = read_name(&mut pack, &mut name);
+    if pack.io_error {
+        return None;
+    }
+    if let Some(name) = decoded {
         // A line break would read as a second font.
         for c in name.chars().filter(|c| !c.is_control()) {
             let _ = line.push(c);
@@ -276,7 +291,28 @@ struct OpenPack<
     const MD: usize,
     const MF: usize,
     const MV: usize,
->(&'f File<'a, D, T, MD, MF, MV>);
+> {
+    file: &'f File<'a, D, T, MD, MF, MV>,
+    io_error: bool,
+}
+
+impl<
+        'f,
+        'a,
+        D: embedded_sdmmc::BlockDevice,
+        T: TimeSource,
+        const MD: usize,
+        const MF: usize,
+        const MV: usize,
+    > OpenPack<'f, 'a, D, T, MD, MF, MV>
+{
+    fn new(file: &'f File<'a, D, T, MD, MF, MV>) -> Self {
+        Self {
+            file,
+            io_error: false,
+        }
+    }
+}
 
 impl<D, T, const MD: usize, const MF: usize, const MV: usize> FontPackSource
     for OpenPack<'_, '_, D, T, MD, MF, MV>
@@ -285,12 +321,22 @@ where
     T: TimeSource,
 {
     fn read_at(&mut self, offset: u32, out: &mut [u8]) -> Result<(), ()> {
-        self.0.seek_from_start(offset).map_err(|_| ())?;
+        if offset > self.file.length() {
+            return Err(());
+        }
+        if self.file.seek_from_start(offset).is_err() {
+            self.io_error = true;
+            return Err(());
+        }
         let mut done = 0;
         while done < out.len() {
-            match self.0.read(&mut out[done..]) {
-                Ok(0) | Err(_) => return Err(()),
+            match self.file.read(&mut out[done..]) {
+                Ok(0) => return Err(()),
                 Ok(read) => done += read,
+                Err(_) => {
+                    self.io_error = true;
+                    return Err(());
+                }
             }
         }
         Ok(())

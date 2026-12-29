@@ -30,6 +30,9 @@ struct RamDisk {
     fail_writes_from: RefCell<Option<u32>>,
     cut_mode: RefCell<CutMode>,
     writes_seen: RefCell<u32>,
+    /// Reads from this number onward report failure.
+    fail_reads_from: RefCell<Option<u32>>,
+    reads_seen: RefCell<u32>,
 }
 
 #[derive(Debug)]
@@ -68,6 +71,16 @@ impl SharedDisk {
     fn writes_seen(&self) -> u32 {
         *self.0.writes_seen.borrow()
     }
+
+    /// Fail reads from the `n`th read onward.
+    fn cut_reads_from(&self, n: Option<u32>) {
+        *self.0.reads_seen.borrow_mut() = 0;
+        *self.0.fail_reads_from.borrow_mut() = n;
+    }
+
+    fn reads_seen(&self) -> u32 {
+        *self.0.reads_seen.borrow()
+    }
 }
 
 impl BlockDevice for SharedDisk {
@@ -90,6 +103,15 @@ impl BlockDevice for RamDisk {
     type Error = DiskError;
 
     fn read(&self, blocks: &mut [Block], start: BlockIdx) -> Result<(), DiskError> {
+        {
+            let mut seen = self.reads_seen.borrow_mut();
+            *seen += 1;
+            if let Some(from) = *self.fail_reads_from.borrow() {
+                if *seen >= from {
+                    return Err(DiskError);
+                }
+            }
+        }
         let data = self.data.borrow();
         for (i, block) in blocks.iter_mut().enumerate() {
             let at = (start.0 as usize + i) * BLOCK_BYTES;
@@ -174,6 +196,8 @@ fn new_card() -> SharedDisk {
         fail_writes_from: RefCell::new(None),
         cut_mode: RefCell::new(CutMode::BeforeWrite),
         writes_seen: RefCell::new(0),
+        fail_reads_from: RefCell::new(None),
+        reads_seen: RefCell::new(0),
     }))
 }
 
@@ -521,4 +545,153 @@ fn interrupted_recovery_still_finishes_cleanly() {
         }
         assert!(saw_failure, "{mode:?}: expected at least one failed settle");
     }
+}
+
+#[test]
+fn sub_header_upload_is_refused_without_touching_card() {
+    let disk = new_card();
+    let mgr = open_mgr(disk.clone());
+    let (root, _books) = open_dirs(&mgr);
+    disk.cut_writes_from(None);
+    for len in [0, proto::font_pack::FONT_PACK_HEADER_BYTES as u32 - 1] {
+        assert_eq!(
+            FontUpload::begin(&root, len).err(),
+            Some(FontError::NotAPack)
+        );
+    }
+    assert_eq!(disk.writes_seen(), 0);
+}
+
+#[test]
+fn settle_refuses_while_reclaim_journal_is_unsettled() {
+    let old = pack("Gentium", LEN);
+    let new = pack("Vollkorn", LEN + 700);
+    let disk = new_card();
+    let mgr = open_mgr(disk.clone());
+    let (root, _books) = open_dirs(&mgr);
+    assert_eq!(install(&root, &old), Ok(InstallStatus::Installed));
+
+    // Write a two-slot unreadable RECLAIM.JNL under /READER so
+    // `reclaim::settle` refuses recovery rather than treating it as an
+    // interrupted bootstrap.
+    let reader = root.open_dir("READER").expect("READER");
+    let jnl = reader
+        .open_file_in_dir(upload_store::reclaim::JOURNAL_FILE, Mode::ReadWriteCreate)
+        .expect("create RECLAIM.JNL");
+    jnl.write(&[0xEE; upload_store::reclaim::JOURNAL_BYTES])
+        .expect("write RECLAIM.JNL");
+    jnl.close().expect("close RECLAIM.JNL");
+
+    // Fast path: with no CUSTOM.NEW present, settle does not touch RECLAIM.JNL.
+    assert_eq!(font_slot::settle(&root), Ok(()));
+
+    // Stage CUSTOM.NEW directly to simulate an interrupted swap.
+    let fonts = reader.open_dir("FONTS").expect("FONTS");
+    let ready = fonts
+        .open_file_in_dir("CUSTOM.NEW", Mode::ReadWriteCreate)
+        .expect("create CUSTOM.NEW");
+    ready.write(&new).expect("write CUSTOM.NEW");
+    ready.close().expect("close CUSTOM.NEW");
+
+    assert_eq!(font_slot::settle(&root), Err(FontError::Busy));
+    assert!(names(&root).iter().any(|name| name == "CUSTOM.NEW"));
+    assert_eq!(installed(&root).as_ref(), Some(&old));
+    let mut buf = [0; 128];
+    assert!(font_slot::read_listing(&root, &mut buf).is_none());
+}
+
+#[test]
+fn install_reports_card_error_on_verification_read_failure() {
+    let old = pack("Gentium", LEN);
+    let new = pack("Vollkorn", LEN + 700);
+    let start = {
+        let disk = new_card();
+        let mgr = open_mgr(disk.clone());
+        let (root, _books) = open_dirs(&mgr);
+        assert_eq!(install(&root, &old), Ok(InstallStatus::Installed));
+        disk.image()
+    };
+
+    let mut saw_card_error = false;
+    for cut in 1.. {
+        let disk = new_card();
+        disk.0.data.borrow_mut().copy_from_slice(&start);
+        let mgr = open_mgr(disk.clone());
+        let (root, _books) = open_dirs(&mgr);
+        let mut upload = FontUpload::begin(&root, new.len() as u32).expect("begin");
+        for chunk in new.chunks(4096) {
+            upload.write(chunk).expect("write");
+        }
+        disk.cut_reads_from(Some(cut));
+        let outcome = upload.install(&root);
+        let finished = disk.reads_seen() < cut;
+        disk.cut_reads_from(None);
+        match outcome {
+            Err(FontError::Card) => saw_card_error = true,
+            Err(other) => panic!("expected FontError::Card at read cut {cut}, got {other:?}"),
+            Ok(InstallStatus::Installed) => assert!(finished, "expected fault at cut {cut}"),
+            Ok(InstallStatus::Pending) => {
+                // Read fault hit during final settle after CUSTOM.NEW committed.
+                font_slot::settle(&root).expect("settle");
+            }
+        }
+        if finished {
+            break;
+        }
+    }
+    assert!(
+        saw_card_error,
+        "never observed FontError::Card on read fault"
+    );
+}
+
+#[test]
+fn listing_returns_none_on_card_read_error_but_lists_corrupt_file() {
+    let old = pack("Gentium", LEN);
+    let disk = new_card();
+    let mgr = open_mgr(disk.clone());
+    let (root, _books) = open_dirs(&mgr);
+    assert_eq!(install(&root, &old), Ok(InstallStatus::Installed));
+
+    let mut saw_none = false;
+    let mut out = [0; 128];
+    for cut in 1.. {
+        disk.cut_reads_from(Some(cut));
+        let result = font_slot::read_listing(&root, &mut out);
+        let finished = disk.reads_seen() < cut;
+        disk.cut_reads_from(None);
+        match result {
+            None => saw_none = true,
+            Some(piece) => {
+                let text = core::str::from_utf8(&out[..piece.len]).expect("utf8");
+                assert_eq!(
+                    text,
+                    format!("{LEN}|Gentium"),
+                    "read fault at {cut} must not mislabel valid font"
+                );
+            }
+        }
+        if finished {
+            break;
+        }
+    }
+    assert!(saw_none, "never observed None on read fault");
+
+    // A genuinely corrupt/unusable file is still listed with an empty name so
+    // the browser offers removal.
+    let corrupt = b"not a pack";
+    let fonts = root
+        .open_dir("READER")
+        .expect("READER")
+        .open_dir("FONTS")
+        .expect("FONTS");
+    fonts
+        .unlink_entry_in_dir("CUSTOM.FNT")
+        .expect("unlink CUSTOM.FNT");
+    let file = fonts
+        .open_file_in_dir("CUSTOM.FNT", Mode::ReadWriteCreate)
+        .expect("create corrupt CUSTOM.FNT");
+    file.write(corrupt).expect("write corrupt");
+    file.close().expect("close corrupt");
+    assert_eq!(listing(&root), format!("{}|", corrupt.len()));
 }
