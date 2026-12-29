@@ -379,11 +379,7 @@ impl SignInCheck {
     /// [`Self::record_note_delivered`] after writing and flushing succeed with
     /// an empty send queue.
     pub fn classify(&mut self, peer: [u8; 4], head: &[u8]) -> SignInResponse {
-        const APPLE_CHECK: &[u8] = b"CaptiveNetworkSupport";
-        if head
-            .windows(APPLE_CHECK.len())
-            .any(|window| window == APPLE_CHECK)
-        {
+        if is_apple_probe_check(head) {
             let client = self.slot_for(peer);
             return if client.note_shown {
                 SignInResponse::Online
@@ -462,20 +458,44 @@ impl SignInCheck {
     }
 }
 
-fn is_apple_captive_request(head: &[u8]) -> bool {
-    let is_probe_path = request_line_path(head).is_some_and(|path| {
-        path.starts_with(b"/hotspot-detect.html") || path.starts_with(b"/library/test/success.html")
-    });
-    is_probe_path || contains_ascii_ignore_case(head, b"captive.apple.com")
+fn is_apple_probe_check(head: &[u8]) -> bool {
+    const APPLE_CHECK: &[u8] = b"CaptiveNetworkSupport";
+    has_header_matching(head, b"user-agent", |value| {
+        value
+            .windows(APPLE_CHECK.len())
+            .any(|window| window == APPLE_CHECK)
+    })
 }
 
-fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|window| {
-        window
-            .iter()
-            .zip(needle.iter())
-            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+fn is_apple_captive_request(head: &[u8]) -> bool {
+    if !head.starts_with(b"GET ") {
+        return false;
+    }
+    let is_probe_path = request_line_path(head).is_some_and(|raw_path| {
+        let path = raw_path.split(|&b| b == b'?').next().unwrap_or(raw_path);
+        path == b"/hotspot-detect.html" || path == b"/library/test/success.html"
+    });
+    is_probe_path || has_host_header(head, b"captive.apple.com")
+}
+
+fn has_host_header(head: &[u8], expected: &[u8]) -> bool {
+    has_header_matching(head, b"host", |value| {
+        let host = value.strip_suffix(b":80").unwrap_or(value);
+        host.eq_ignore_ascii_case(expected)
     })
+}
+
+fn has_header_matching(head: &[u8], name: &[u8], matches: impl Fn(&[u8]) -> bool) -> bool {
+    head.split(|&b| b == b'\n')
+        .skip(1)
+        .map(|raw| raw.strip_suffix(b"\r").unwrap_or(raw))
+        .take_while(|line| !line.is_empty())
+        .any(|line| {
+            let Some(colon) = line.iter().position(|&b| b == b':') else {
+                return false;
+            };
+            line[..colon].eq_ignore_ascii_case(name) && matches(line[colon + 1..].trim_ascii())
+        })
 }
 
 pub struct HttpRequest<'a> {
@@ -874,11 +894,34 @@ mod tests {
             b"GET / HTTP/1.1\r\nHost: Captive.Apple.Com\r\nUser-Agent: Mozilla/5.0 (iPhone)\r\n\r\n";
 
         let mut sign_in = SignInCheck::new();
-        for req in [example.as_slice(), ocsp, android, early_sheet] {
+        let referer_spoof =
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nReferer: http://captive.apple.com/\r\n\r\n";
+        let suffix_host = b"GET / HTTP/1.1\r\nHost: notcaptive.apple.com\r\n\r\n";
+        let post_probe = b"POST /hotspot-detect.html HTTP/1.1\r\nHost: captive.apple.com\r\n\r\n";
+        let backup_path = b"GET /hotspot-detect.html.bak HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let non_ua_probe =
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Note: CaptiveNetworkSupport\r\n\r\n";
+        let query_sheet =
+            b"GET /hotspot-detect.html?foo=1 HTTP/1.1\r\nUser-Agent: Mozilla/5.0 (iPhone)\r\n\r\n";
+        let host_port_sheet = b"GET / HTTP/1.1\r\nHost: captive.apple.com:80\r\nUser-Agent: Mozilla/5.0 (iPhone)\r\n\r\n";
+        for req in [example.as_slice(), ocsp, android, non_ua_probe, early_sheet] {
             assert_eq!(sign_in.classify(phone, req), SignInResponse::Note);
         }
+        assert!(
+            sign_in.find(phone).is_none(),
+            "non-User-Agent header must not register a probed client slot"
+        );
         assert_eq!(sign_in.classify(phone, check), SignInResponse::Note);
-        for req in [example.as_slice(), ocsp, android] {
+        for req in [
+            example.as_slice(),
+            ocsp,
+            android,
+            referer_spoof,
+            suffix_host,
+            post_probe,
+            backup_path,
+            non_ua_probe,
+        ] {
             assert_eq!(sign_in.classify(phone, req), SignInResponse::Note);
             assert_eq!(sign_in.classify(phone, check), SignInResponse::Note);
         }
@@ -888,6 +931,14 @@ mod tests {
         sign_in.record_note_delivered(phone, legacy_gen);
         assert_eq!(sign_in.classify(phone, check), SignInResponse::Online);
 
+        let mut by_query = SignInCheck::new();
+        assert_eq!(by_query.classify(phone, check), SignInResponse::Note);
+        let SignInResponse::SheetNote(query_gen) = by_query.classify(phone, query_sheet) else {
+            panic!("expected SheetNote for probe path with query string");
+        };
+        by_query.record_note_delivered(phone, query_gen);
+        assert_eq!(by_query.classify(phone, check), SignInResponse::Online);
+
         let mut by_host = SignInCheck::new();
         assert_eq!(by_host.classify(phone, check), SignInResponse::Note);
         let SignInResponse::SheetNote(host_gen) = by_host.classify(phone, host_sheet) else {
@@ -895,6 +946,16 @@ mod tests {
         };
         by_host.record_note_delivered(phone, host_gen);
         assert_eq!(by_host.classify(phone, check), SignInResponse::Online);
+
+        let mut by_host_port = SignInCheck::new();
+        assert_eq!(by_host_port.classify(phone, check), SignInResponse::Note);
+        let SignInResponse::SheetNote(host_port_gen) =
+            by_host_port.classify(phone, host_port_sheet)
+        else {
+            panic!("expected SheetNote for captive.apple.com:80 host");
+        };
+        by_host_port.record_note_delivered(phone, host_port_gen);
+        assert_eq!(by_host_port.classify(phone, check), SignInResponse::Online);
     }
 
     #[test]
