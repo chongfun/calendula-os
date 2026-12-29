@@ -227,7 +227,9 @@ async fn run_inner(
                 offer_parked_storage(&pending_storage),
                 select(
                     wait_for_deadline(boot_render_deadline),
-                    wait_for_deadline(step_repaint_deadline),
+                    wait_for_step_repaint_deadline(
+                        step_repaint_deadline.filter(|_| !sleep_gate.is_deferred()),
+                    ),
                 ),
                 crate::wait_edge_slide_mailbox(),
             )
@@ -244,14 +246,17 @@ async fn run_inner(
                         state.input_model,
                         command,
                     );
-                    release_deferred_sleep(
+                    if release_deferred_sleep(
                         &mut sleep_gate,
                         opening_book,
                         &pending_storage,
                         suppress_input_until_open_settled,
                         edge_slide_session.is_active(),
                     )
-                    .await;
+                    .await
+                    {
+                        step_repaint_deadline = None;
+                    }
                     continue;
                 }
                 Either4::Third(Either::First(())) => {
@@ -273,7 +278,10 @@ async fn run_inner(
                 }
                 Either4::Third(Either::Second(())) => {
                     step_repaint_deadline = None;
-                    if crate::touch_contact_veto_active() && step_repaint_due(&state, rendering) {
+                    if crate::touch_contact_veto_active()
+                        && !edge_slide_session.track_active()
+                        && step_repaint_due(&state, rendering)
+                    {
                         // A finger is down, likely the next step. A refresh
                         // now would retire the frame under it.
                         step_repaint_deadline = Some(
@@ -303,21 +311,25 @@ async fn run_inner(
                         &mut frontlight_changed_since_boot,
                         &mut deferred_frontlight_restore,
                         &mut pending_storage,
+                        &mut step_repaint_deadline,
                         rendering,
-                        render_pending,
+                        &mut render_pending,
                         chapter_touch_fence.is_active(),
                         opening_book,
                         suppress_input_until_open_settled,
                         wake_input_hold_until.is_some(),
                     );
-                    release_deferred_sleep(
+                    if release_deferred_sleep(
                         &mut sleep_gate,
                         opening_book,
                         &pending_storage,
                         suppress_input_until_open_settled,
                         edge_slide_session.is_active(),
                     )
-                    .await;
+                    .await
+                    {
+                        step_repaint_deadline = None;
+                    }
                     continue;
                 }
             }
@@ -351,7 +363,7 @@ async fn run_inner(
                     // commands is waiting on the same drain. Released here, or
                     // it fires at some later frame, after whatever the reader
                     // pressed next.
-                    release_deferred_sleep(
+                    let _ = release_deferred_sleep(
                         &mut sleep_gate,
                         opening_book,
                         &pending_storage,
@@ -395,8 +407,9 @@ async fn run_inner(
                         &mut frontlight_changed_since_boot,
                         &mut deferred_frontlight_restore,
                         &mut pending_storage,
+                        &mut step_repaint_deadline,
                         rendering,
-                        render_pending,
+                        &mut render_pending,
                         chapter_touch_fence.is_active(),
                         opening_book,
                         suppress_input_until_open_settled,
@@ -439,14 +452,17 @@ async fn run_inner(
                         }
                     }
                     #[cfg(feature = "touch-ui")]
-                    release_deferred_sleep(
+                    if release_deferred_sleep(
                         &mut sleep_gate,
                         opening_book,
                         &pending_storage,
                         suppress_input_until_open_settled,
                         edge_slide_session.is_active(),
                     )
-                    .await;
+                    .await
+                    {
+                        step_repaint_deadline = None;
+                    }
                     continue;
                 }
                 if suppress_input_during_wake_restore(
@@ -463,8 +479,9 @@ async fn run_inner(
                         &mut frontlight_changed_since_boot,
                         &mut deferred_frontlight_restore,
                         &mut pending_storage,
+                        &mut step_repaint_deadline,
                         rendering,
-                        render_pending,
+                        &mut render_pending,
                         chapter_touch_fence.is_active(),
                         opening_book,
                         suppress_input_until_open_settled,
@@ -484,8 +501,9 @@ async fn run_inner(
                     &mut frontlight_changed_since_boot,
                     &mut deferred_frontlight_restore,
                     &mut pending_storage,
+                    &mut step_repaint_deadline,
                     rendering,
-                    render_pending,
+                    &mut render_pending,
                     chapter_touch_fence.is_active(),
                     opening_book,
                     suppress_input_until_open_settled,
@@ -552,6 +570,9 @@ async fn run_inner(
                         &mut frontlight_changed_since_boot,
                         &mut deferred_frontlight_restore,
                         &mut pending_storage,
+                        &mut step_repaint_deadline,
+                        rendering,
+                        &mut render_pending,
                     );
                 }
                 if matches!(event, InputEvent::ToggleFrontlight { .. }) {
@@ -577,7 +598,11 @@ async fn run_inner(
                             );
                         }
                         dispatch_frontlight_change(&mut pending_storage, &state);
-                        if state.view == AppView::Settings {
+                        #[cfg(feature = "touch-ui")]
+                        let repaints_light_surface = state.touch_step_repaint_surface();
+                        #[cfg(not(feature = "touch-ui"))]
+                        let repaints_light_surface = state.view == AppView::Settings;
+                        if repaints_light_surface {
                             if rendering {
                                 render_pending = true;
                             } else {
@@ -671,6 +696,10 @@ async fn run_inner(
                     #[cfg(not(feature = "touch-ui"))]
                     let request = sleep_gate.press(blockers).then(explicit_sleep_event);
                     if let Some(request) = request {
+                        #[cfg(feature = "touch-ui")]
+                        {
+                            step_repaint_deadline = None;
+                        }
                         crate::runtime_log!("app: sleep requested");
                         let _ = POWER_EVENTS.send(request).await;
                     } else {
@@ -899,6 +928,7 @@ async fn run_inner(
                         edge_slide_session.is_active(),
                     );
                     if let Some(request) = sleep_gate.request(blockers, input_activity) {
+                        step_repaint_deadline = None;
                         let _ = POWER_EVENTS.send(request).await;
                     }
                 }
@@ -967,7 +997,7 @@ async fn run_inner(
                     // resolves the open: the sleep screen is drawn from
                     // whatever last reached the panel, and releasing above
                     // would freeze the pre-open frame onto it.
-                    release_deferred_sleep(
+                    if release_deferred_sleep(
                         &mut sleep_gate,
                         opening_book,
                         &pending_storage,
@@ -975,7 +1005,13 @@ async fn run_inner(
                         #[cfg(feature = "touch-ui")]
                         edge_slide_session.is_active(),
                     )
-                    .await;
+                    .await
+                    {
+                        #[cfg(feature = "touch-ui")]
+                        {
+                            step_repaint_deadline = None;
+                        }
+                    }
                 }
                 DisplayEvent::Asleep => {
                     // Informational only. When the power task's handshake is
@@ -1079,7 +1115,7 @@ async fn run_inner(
                     // of the Sleep command in the display queue, so the sleep
                     // screen is drawn from the repaired frame rather than the
                     // torn one.
-                    release_deferred_sleep(
+                    if release_deferred_sleep(
                         &mut sleep_gate,
                         opening_book,
                         &pending_storage,
@@ -1087,7 +1123,13 @@ async fn run_inner(
                         #[cfg(feature = "touch-ui")]
                         edge_slide_session.is_active(),
                     )
-                    .await;
+                    .await
+                    {
+                        #[cfg(feature = "touch-ui")]
+                        {
+                            step_repaint_deadline = None;
+                        }
+                    }
                 }
             },
             Either4::Third(event) => {
@@ -1139,7 +1181,7 @@ async fn run_inner(
                 .await;
                 #[cfg(feature = "touch-ui")]
                 if edge_slide_session.is_active()
-                    && (rendered || !state.touch_edge_slide_eligible())
+                    && (rendered || !edge_slide_session.surface_holds(&state))
                 {
                     force_finalize_edge_slide(
                         ctx,
@@ -1148,6 +1190,9 @@ async fn run_inner(
                         &mut frontlight_changed_since_boot,
                         &mut deferred_frontlight_restore,
                         &mut pending_storage,
+                        &mut step_repaint_deadline,
+                        rendering,
+                        &mut render_pending,
                     );
                 }
                 chapter_touch_fence.on_library_event(state.view, state.book_id, &event, rendered);
@@ -1161,7 +1206,7 @@ async fn run_inner(
             Either4::Fourth(event) => {
                 state = state.apply_sync_event(event);
                 #[cfg(feature = "touch-ui")]
-                if edge_slide_session.is_active() && !state.touch_edge_slide_eligible() {
+                if edge_slide_session.is_active() && !edge_slide_session.surface_holds(&state) {
                     force_finalize_edge_slide(
                         ctx,
                         &mut state,
@@ -1169,6 +1214,9 @@ async fn run_inner(
                         &mut frontlight_changed_since_boot,
                         &mut deferred_frontlight_restore,
                         &mut pending_storage,
+                        &mut step_repaint_deadline,
+                        rendering,
+                        &mut render_pending,
                     );
                 }
                 if state.view != AppView::Wireless {
@@ -1277,6 +1325,22 @@ async fn wait_for_deadline(deadline: Option<Instant>) {
         Some(deadline) => Timer::at(deadline).await,
         None => core::future::pending().await,
     }
+}
+
+// Unit tests manually poll without a firmware timer driver, so immediate
+// step-repaint deadlines (such as track release or deferred restore) resolve
+// on the next poll while future quiet windows stay pending.
+#[cfg(all(test, feature = "touch-ui"))]
+async fn wait_for_step_repaint_deadline(deadline: Option<Instant>) {
+    if deadline.is_some_and(|d| d <= Instant::now()) {
+        return;
+    }
+    core::future::pending().await
+}
+
+#[cfg(all(not(test), feature = "touch-ui"))]
+async fn wait_for_step_repaint_deadline(deadline: Option<Instant>) {
+    wait_for_deadline(deadline).await
 }
 
 /// Whether a page-turn tap may be taken while a render is in flight or owed,
@@ -1679,7 +1743,7 @@ const fn step_defers_repaint(
 /// window ends. A render in flight was sent after the last step.
 #[cfg(feature = "touch-ui")]
 fn step_repaint_due(state: &ReaderState, rendering: bool) -> bool {
-    !rendering && state.view == AppView::Settings
+    !rendering && state.touch_step_repaint_surface()
 }
 
 /// Whether an input changed the light, regardless of whether it came from
@@ -2389,7 +2453,7 @@ fn library_event_affects_view(
         crate::LibraryEvent::FrontlightRestored { .. } => {
             #[cfg(feature = "touch-ui")]
             {
-                state.frontlight_available && state.view == AppView::Settings
+                state.frontlight_available && state.touch_step_repaint_surface()
             }
             #[cfg(not(feature = "touch-ui"))]
             {
@@ -2505,7 +2569,7 @@ async fn lift_settled_open_gate(
     // the book must not carry through into the page now on screen.
     *block_confirm_until = Some(Instant::now() + Duration::from_millis(POST_OPEN_CONFIRM_BLOCK_MS));
     // After the flag, as everywhere else, so the blockers it feeds are current.
-    release_deferred_sleep(
+    let _ = release_deferred_sleep(
         sleep_gate,
         opening_book,
         parked,
@@ -2586,6 +2650,10 @@ impl AppSleepGate {
             .release(blockers)
             .then(|| sleep_event_from_snapshot(snapshot))
     }
+
+    const fn is_deferred(&self) -> bool {
+        self.gate.is_deferred()
+    }
 }
 
 async fn release_deferred_sleep(
@@ -2594,7 +2662,7 @@ async fn release_deferred_sleep(
     parked: &ParkedStorage,
     awaiting_open_frame: bool,
     #[cfg(feature = "touch-ui")] edge_slide_active: bool,
-) {
+) -> bool {
     let blockers = sleep_blockers(
         opening_book,
         parked,
@@ -2609,6 +2677,9 @@ async fn release_deferred_sleep(
     if let Some(request) = request {
         crate::runtime_log!("app: deferred sleep released");
         let _ = POWER_EVENTS.send(request).await;
+        true
+    } else {
+        false
     }
 }
 
@@ -2639,18 +2710,30 @@ fn edge_slide_frame_eligible(
     suppress_input_until_open_settled: bool,
     wake_restore_held: bool,
     contact_epoch: u32,
+    side: app_core::touch::EdgeSide,
+    track_drag_in_progress: bool,
 ) -> bool {
+    // A track slide comes only from a frame that drew the track, and the
+    // epoch below ties the contact to that frame.
+    let surface_shown = if side.is_track() {
+        meta.modal == app_core::touch::TouchModal::ReadingSheet
+    } else {
+        meta.edge_slide_enabled
+    };
+    // A drag on a track repaints the hub as it goes. Those repaints carry
+    // the frame, so the epoch still vouches for the contact through them.
+    let through_repaint = side.is_track() && (track_drag_in_progress || meta.light_repaint);
+    let settled = through_repaint || (!rendering && !render_pending);
     meta.active
         && !meta.overflowed
-        && meta.edge_slide_enabled
+        && surface_shown
         && meta.epoch == contact_epoch
-        && !rendering
-        && !render_pending
+        && settled
         && !awaiting_chapter_list
         && opening_book.is_none()
         && !suppress_input_until_open_settled
         && !wake_restore_held
-        && state.touch_edge_slide_eligible()
+        && state.touch_light_slide_eligible(side)
 }
 
 #[cfg(feature = "touch-ui")]
@@ -2659,6 +2742,9 @@ fn apply_deferred_frontlight_restore(
     state: &mut ReaderState,
     frontlight_changed_since_boot: bool,
     deferred_frontlight_restore: &mut Option<(u8, u8)>,
+    step_repaint_deadline: &mut Option<Instant>,
+    rendering: bool,
+    render_pending: &mut bool,
 ) {
     let Some((brightness, warmth)) = deferred_frontlight_restore.take() else {
         return;
@@ -2666,34 +2752,64 @@ fn apply_deferred_frontlight_restore(
     if frontlight_changed_since_boot || !state.frontlight_available {
         return;
     }
+    let before = (state.frontlight_brightness, state.frontlight_warmth);
     *state = state.apply_library_event(
         ctx,
         crate::LibraryEvent::FrontlightRestored { brightness, warmth },
     );
     crate::publish_frontlight_pwm(state.frontlight_brightness, state.frontlight_warmth);
+    if state.touch_step_repaint_surface()
+        && (state.frontlight_brightness, state.frontlight_warmth) != before
+    {
+        if rendering {
+            *render_pending = true;
+        } else {
+            *step_repaint_deadline = Some(Instant::now());
+        }
+    }
 }
 
 #[cfg(feature = "touch-ui")]
+#[expect(clippy::too_many_arguments)] // Persists a finalized edge-slide or track value into state, storage, and repaint sinks.
 fn commit_edge_slide_finalization(
     state: &mut ReaderState,
     session_active: bool,
     frontlight_changed_since_boot: &mut bool,
     deferred_frontlight_restore: &mut Option<(u8, u8)>,
     pending_storage: &mut ParkedStorage,
+    step_repaint_deadline: &mut Option<Instant>,
+    rendering: bool,
+    render_pending: &mut bool,
     save: (u8, u8),
     side: Option<app_core::touch::EdgeSide>,
 ) {
+    let before = (state.frontlight_brightness, state.frontlight_warmth);
     let (mut save_b, mut save_w) = save;
     if let Some((restored_b, restored_w)) = deferred_frontlight_restore.take() {
-        match side {
-            Some(app_core::touch::EdgeSide::Left) => save_w = restored_w,
-            Some(app_core::touch::EdgeSide::Right) => save_b = restored_b,
+        match side.map(app_core::touch::EdgeSide::drives_warmth) {
+            Some(false) => save_w = restored_w,
+            Some(true) => save_b = restored_b,
             None => {}
         }
         if !session_active {
             *state = state.set_frontlight(save_b, save_w);
         }
         crate::publish_frontlight_pwm(save_b, save_w);
+    }
+    let state_changed = (state.frontlight_brightness, state.frontlight_warmth) != before;
+    // The hub drew the old value under the finger. The repaint that shows
+    // the new one is due now, and the loop holds it while a finger is down.
+    // When a render is already in flight, it already drew any motion applied
+    // before it started, so only a late deferred-restore merge still owes a
+    // follow-up frame.
+    if state.touch_step_repaint_surface() {
+        if rendering {
+            if state_changed {
+                *render_pending = true;
+            }
+        } else if side.is_some_and(app_core::touch::EdgeSide::is_track) || state_changed {
+            *step_repaint_deadline = Some(Instant::now());
+        }
     }
     *frontlight_changed_since_boot = true;
     dispatch_frontlight_values(pending_storage, state, save_b, save_w);
@@ -2711,8 +2827,9 @@ fn drain_edge_slide_mailbox(
     frontlight_changed_since_boot: &mut bool,
     deferred_frontlight_restore: &mut Option<(u8, u8)>,
     pending_storage: &mut ParkedStorage,
+    step_repaint_deadline: &mut Option<Instant>,
     rendering: bool,
-    render_pending: bool,
+    render_pending: &mut bool,
     awaiting_chapter_list: bool,
     opening_book: Option<u32>,
     suppress_input_until_open_settled: bool,
@@ -2724,18 +2841,30 @@ fn drain_edge_slide_mailbox(
             state,
             meta,
             rendering,
-            render_pending,
+            *render_pending,
             awaiting_chapter_list,
             opening_book,
             suppress_input_until_open_settled,
             wake_restore_held,
             batch.contact.frame_epoch,
+            batch.side,
+            batch.side.is_track() && session.active_contact() == Some(batch.contact),
         );
+        let on_track = batch.side.is_track();
         let effect = session.apply_batch(state, batch, frame_eligible);
         if let Some((brightness, warmth)) = effect.pwm_changed {
             crate::publish_frontlight_pwm(brightness, warmth);
             let seq = crate::note_power_activity(state.view);
             let _ = POWER_EVENTS.try_send(PowerEvent::Activity(state.view, seq));
+            // The knob follows the finger, the lift included. The hub
+            // repaints now, or as soon as the repaint in flight is done.
+            if on_track && state.touch_step_repaint_surface() {
+                if rendering {
+                    *render_pending = true;
+                } else {
+                    *step_repaint_deadline = Some(Instant::now());
+                }
+            }
         }
         if let Some(save) = effect.finalized_save {
             commit_edge_slide_finalization(
@@ -2744,6 +2873,9 @@ fn drain_edge_slide_mailbox(
                 frontlight_changed_since_boot,
                 deferred_frontlight_restore,
                 pending_storage,
+                step_repaint_deadline,
+                rendering,
+                render_pending,
                 save,
                 effect.finalized_side,
             );
@@ -2754,6 +2886,9 @@ fn drain_edge_slide_mailbox(
                 state,
                 *frontlight_changed_since_boot,
                 deferred_frontlight_restore,
+                step_repaint_deadline,
+                rendering,
+                render_pending,
             );
         }
     }
@@ -2761,6 +2896,7 @@ fn drain_edge_slide_mailbox(
 }
 
 #[cfg(feature = "touch-ui")]
+#[expect(clippy::too_many_arguments)] // Finalizes an active edge-slide or track gesture into state, storage, and repaint sinks.
 fn force_finalize_edge_slide(
     ctx: ReducerContext,
     state: &mut ReaderState,
@@ -2768,6 +2904,9 @@ fn force_finalize_edge_slide(
     frontlight_changed_since_boot: &mut bool,
     deferred_frontlight_restore: &mut Option<(u8, u8)>,
     pending_storage: &mut ParkedStorage,
+    step_repaint_deadline: &mut Option<Instant>,
+    rendering: bool,
+    render_pending: &mut bool,
 ) {
     let effect = session.force_finalize(state);
     if let Some(save) = effect.finalized_save {
@@ -2777,6 +2916,9 @@ fn force_finalize_edge_slide(
             frontlight_changed_since_boot,
             deferred_frontlight_restore,
             pending_storage,
+            step_repaint_deadline,
+            rendering,
+            render_pending,
             save,
             effect.finalized_side,
         );
@@ -2787,6 +2929,9 @@ fn force_finalize_edge_slide(
             state,
             *frontlight_changed_since_boot,
             deferred_frontlight_restore,
+            step_repaint_deadline,
+            rendering,
+            render_pending,
         );
     }
     crate::touch_input::set_app_edge_slide_pending(session.is_active());
@@ -4365,6 +4510,100 @@ mod frontlight_progress_tests {
         let mut left = stepped;
         left.view = AppView::Home;
         assert!(!step_repaint_due(&left, false));
+    }
+
+    /// The hub's light rows hold a step's repaint as Settings does, and a
+    /// light slide is taken only from the surface that offers it.
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn the_hub_holds_a_light_step_and_takes_only_its_own_slides() {
+        use super::{edge_slide_frame_eligible, step_defers_repaint, step_repaint_due};
+        use app_core::touch::{EdgeSide, TouchModal, UiAction};
+        use app_core::{ReadingOverlay, UiInputModel};
+
+        let ctx = ReducerContext::new(1, 3);
+        let raise = InputEvent::Touch {
+            action: UiAction::StepFrontlight {
+                warmth: false,
+                up: true,
+            },
+            frame_epoch: 7,
+        };
+        let mut hub = ReaderState::boot()
+            .with_frontlight_available(true)
+            .set_frontlight(50, 50);
+        hub.input_model = UiInputModel::TouchFirst;
+        hub.view = AppView::Reading;
+        hub.reading_overlay = ReadingOverlay::TouchHub;
+
+        let stepped = hub.apply_input(ctx, raise);
+        assert_eq!(
+            stepped.frontlight_brightness,
+            50 + app_core::LIGHT_BUTTON_STEP
+        );
+        assert!(step_defers_repaint(raise, &hub, &stepped, false));
+        assert!(!step_defers_repaint(raise, &hub, &stepped, true));
+        assert!(step_repaint_due(&stepped, false));
+        assert!(!step_repaint_due(&stepped, true));
+        // The hub closed before the window ended, and its close drew the page.
+        let mut closed = stepped;
+        closed.reading_overlay = ReadingOverlay::None;
+        assert!(!step_repaint_due(&closed, false));
+
+        let hub_frame = crate::PublishedFrameMeta {
+            epoch: 7,
+            action_epoch: 7,
+            active: true,
+            modal: TouchModal::ReadingSheet,
+            ..crate::PublishedFrameMeta::INACTIVE
+        };
+        let page_frame = crate::PublishedFrameMeta {
+            modal: TouchModal::None,
+            edge_slide_enabled: true,
+            reading_page: true,
+            ..hub_frame
+        };
+        let eligible = |state: &ReaderState, meta, rendering, epoch, side| {
+            edge_slide_frame_eligible(
+                state, meta, rendering, false, false, None, false, false, epoch, side, false,
+            )
+        };
+        for track in [EdgeSide::BrightnessTrack, EdgeSide::WarmthTrack] {
+            assert!(eligible(&hub, hub_frame, false, 7, track));
+            // A drag already in progress keeps going through its own
+            // repaints, and still ends when the frame under it is retired.
+            let dragging = |meta, rendering, pending, epoch| {
+                edge_slide_frame_eligible(
+                    &hub, meta, rendering, pending, false, None, false, false, epoch, track, true,
+                )
+            };
+            assert!(dragging(hub_frame, true, false, 7));
+            assert!(dragging(hub_frame, true, true, 7));
+            assert!(!dragging(hub_frame, true, false, 6));
+            assert!(!dragging(page_frame, true, false, 7));
+            // A new drag may begin while the display repaints the rows.
+            let repainting = crate::PublishedFrameMeta {
+                light_repaint: true,
+                ..hub_frame
+            };
+            assert!(eligible(&hub, repainting, true, 7, track));
+            assert!(!eligible(&hub, repainting, true, 6, track));
+            // A refresh in flight, an older frame, a frame with no hub, a
+            // frame that overflowed and a closed hub each refuse the slide.
+            assert!(!eligible(&hub, hub_frame, true, 7, track));
+            assert!(!eligible(&hub, hub_frame, false, 6, track));
+            assert!(!eligible(&hub, page_frame, false, 7, track));
+            let overflowed = crate::PublishedFrameMeta {
+                overflowed: true,
+                ..hub_frame
+            };
+            assert!(!eligible(&hub, overflowed, false, 7, track));
+            assert!(!eligible(&closed, hub_frame, false, 7, track));
+        }
+        // The page edges stay with the bare page.
+        assert!(eligible(&closed, page_frame, false, 7, EdgeSide::Left));
+        assert!(!eligible(&hub, hub_frame, false, 7, EdgeSide::Left));
+        assert!(!eligible(&hub, page_frame, false, 7, EdgeSide::Right));
     }
 
     #[test]

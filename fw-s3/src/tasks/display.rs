@@ -367,7 +367,18 @@ pub async fn run(
                 let page_turn = refresh_planner
                     .last_request()
                     .is_some_and(|shown| app_core::render_is_touch_page_turn(&shown, &request));
-                let touch_frame_carried = fw_common::fence_touch_frame_for_render(page_turn);
+                // The hub over itself with only the light changed keeps its
+                // frame too, so a drag on a light track outlasts the repaint.
+                let light_repaint = refresh_planner
+                    .last_request()
+                    .is_some_and(|shown| app_core::render_is_hub_light_repaint(&shown, &request));
+                let touch_frame_carried = fw_common::fence_touch_frame_for_render(if page_turn {
+                    fw_common::FrameCarry::PageTurn
+                } else if light_repaint {
+                    fw_common::FrameCarry::HubLight
+                } else {
+                    fw_common::FrameCarry::None
+                });
                 crate::input::set_physical_button_context(&request);
                 let (b, w) = frontlight_tracker.reconcile_for_render(
                     request.frontlight_brightness,
@@ -556,7 +567,9 @@ pub async fn run(
                 // Wake now takes FastClean or Full, neither of which needs
                 // the old frame prestaged in controller RAM.
                 let gray = fb.gray_plane().is_some();
-                let mode = if shows_cover {
+                let mode = if light_repaint {
+                    refresh_planner.mode_for_light_repaint(request)
+                } else if shows_cover {
                     let mode = refresh_planner.mode_for_cover_frame(request);
                     if gray {
                         refresh_planner.mode_for_gray(mode)
@@ -580,6 +593,24 @@ pub async fn run(
                 let flush_start = Instant::now();
                 let flushed = if skipped {
                     Ok(mode)
+                } else if light_repaint {
+                    // The finger keeps moving while the rows repaint, so the
+                    // light follows it through the panel update.
+                    let mut flush = core::pin::pin!(media.flush(fb, prev_fb, mode, false, false));
+                    loop {
+                        let light = fw_common::wait_frontlight_pwm_change(
+                            frontlight_tracker.applied_generation(),
+                            frontlight_tracker.is_asleep(),
+                        );
+                        match select(flush.as_mut(), light).await {
+                            Either::First(flushed) => break flushed,
+                            Either::Second(target) => {
+                                if let Some((b, w)) = frontlight_tracker.sync_from_live(target) {
+                                    frontlight.set(b, w);
+                                }
+                            }
+                        }
+                    }
                 } else {
                     media.flush(fb, prev_fb, mode, false, false).await
                 };
@@ -608,6 +639,8 @@ pub async fn run(
                         let counted = counted_mode(mode, effective_mode);
                         if shows_plate {
                             refresh_planner.record_loading_plate(request, counted);
+                        } else if light_repaint {
+                            refresh_planner.record_light_repaint(request, counted);
                         } else {
                             refresh_planner.record_render_showing(request, counted, shows_pictures);
                         }

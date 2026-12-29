@@ -99,7 +99,10 @@ struct WebEmulator {
     /// `places` as the page saves it (`x4_places_ptr`): u32::MAX for none.
     place_words: [u32; SHELF.len()],
     ops: Vec<(f64, Op)>,
+    /// The touch epoch: a carried hub light repaint keeps it.
     frame_seq: u32,
+    /// Counts every frame the page has to present, a carried one included.
+    present_seq: u32,
     last_refresh: u32,
     refresh_count: u64,
     snapshot: [u32; 11],
@@ -116,6 +119,10 @@ struct WebEmulator {
     /// The latest page time any call gave.
     latest_now: f64,
     displayed_hit_map: HitMap,
+    /// The map on the glass when the render in progress began, and whether
+    /// that render repaints the hub with only the light changed.
+    shown_hit_map: HitMap,
+    light_repaint: bool,
     down_hit_map: Option<HitMap>,
     last_gesture: Option<GestureEvent>,
 }
@@ -148,6 +155,7 @@ impl WebEmulator {
             place_words: [u32::MAX; SHELF.len()],
             ops: Vec::new(),
             frame_seq: 0,
+            present_seq: 0,
             last_refresh: 0,
             refresh_count: 0,
             snapshot: [0; 11],
@@ -161,6 +169,8 @@ impl WebEmulator {
             wall_clock_set_at: 0.0,
             latest_now: 0.0,
             displayed_hit_map: HitMap::EMPTY,
+            shown_hit_map: HitMap::EMPTY,
+            light_repaint: false,
             down_hit_map: None,
             last_gesture: None,
         };
@@ -268,7 +278,7 @@ impl WebEmulator {
         }
     }
 
-    fn record_edge_slide_effect(&mut self, eff: EdgeSlideEffect) {
+    fn record_edge_slide_effect(&mut self, eff: EdgeSlideEffect, now: f64) {
         if let Some((brightness, warmth)) = eff.pwm_changed {
             self.frontlight_pwm_count += 1;
             self.last_frontlight_pwm = Some((brightness, warmth));
@@ -276,6 +286,27 @@ impl WebEmulator {
         if let Some((brightness, warmth)) = eff.finalized_save {
             self.frontlight_save_count += 1;
             self.last_frontlight_save = Some((brightness, warmth));
+        }
+        // The knob follows the finger, so a drag repaints the hub as it goes.
+        if eff.pwm_changed.is_some()
+            && self.edge_slide.track_active()
+            && self.state.touch_step_repaint_surface()
+        {
+            self.render(RenderKind::Page);
+        }
+        // A lift can change the value once more, back to where the drag
+        // began included. Its repaint is due unless the hub shows that value.
+        let drawn = self
+            .planner
+            .last_request()
+            .map(|shown| (shown.frontlight_brightness, shown.frontlight_warmth));
+        let current = (
+            self.state.frontlight_brightness,
+            self.state.frontlight_warmth,
+        );
+        if eff.ended && self.state.touch_step_repaint_surface() && drawn != Some(current) {
+            self.ops.retain(|(_, op)| !matches!(op, Op::StepRepaint));
+            self.ops.push((now, Op::StepRepaint));
         }
     }
 
@@ -288,7 +319,7 @@ impl WebEmulator {
         }
         if self.edge_slide.is_active() {
             let eff = self.edge_slide.force_finalize(&self.state);
-            self.record_edge_slide_effect(eff);
+            self.record_edge_slide_effect(eff, now);
         }
     }
 
@@ -316,7 +347,7 @@ impl WebEmulator {
             self.last_frontlight_pwm = Some(pair);
             self.frontlight_save_count += 1;
             self.last_frontlight_save = Some(pair);
-            if self.state.view == AppView::Settings
+            if self.state.touch_step_repaint_surface()
                 && self.touch_jump_pending.is_none()
                 && self.type_relayout_pending.is_none()
             {
@@ -536,6 +567,7 @@ impl WebEmulator {
                         if cached {
                             awaiting_relayout_result = true;
                             self.frame_seq = self.frame_seq.wrapping_add(1);
+                            self.present_seq = self.present_seq.wrapping_add(1);
                             self.displayed_hit_map = HitMap::EMPTY;
                             REOPEN_BOOK_MS
                         } else {
@@ -816,13 +848,13 @@ impl WebEmulator {
                     }
                 }
                 Op::StepRepaint => {
-                    if self.touch.is_active() {
+                    if !self.touch.is_idle() {
                         // A refresh now would drop the tap in progress.
                         self.ops.push((
                             now + f64::from(app_core::TOUCH_STEP_REPAINT_CONTACT_RETRY_MS),
                             op,
                         ));
-                    } else if self.state.view == AppView::Settings {
+                    } else if self.state.touch_step_repaint_surface() {
                         self.render(RenderKind::Page);
                     }
                 }
@@ -973,6 +1005,12 @@ impl WebEmulator {
             self.cached_layouts.insert(relayout.layout_key);
         }
         self.render(RenderKind::Page);
+        // The firmware ends a light drag on a library redraw, the one that
+        // keeps the hub's frame included.
+        if self.edge_slide.is_active() {
+            let eff = self.edge_slide.force_finalize(&self.state);
+            self.record_edge_slide_effect(eff, 0.0);
+        }
     }
 
     /// Build the paginated store for `book_index` if its body has arrived
@@ -1335,6 +1373,14 @@ impl WebEmulator {
         // The firmware stamps the clock's reading where it sends a render.
         self.state = self.state.with_clock(self.wall_clock_now());
         let request = self.state.render_request(kind);
+        // The firmware keeps the frame through a hub repaint that changes
+        // only the light, so a finger on a light track keeps its drag.
+        self.light_repaint = self
+            .planner
+            .last_request()
+            .is_some_and(|shown| app_core::render_is_hub_light_repaint(&shown, &request))
+            && self.displayed_hit_map.is_hub_with_light_tracks();
+        self.shown_hit_map = self.displayed_hit_map;
         let sd_reading =
             request.view == AppView::Reading && ReaderSource::from_book_id(request.book_id).is_sd();
         if sd_reading {
@@ -1393,16 +1439,32 @@ impl WebEmulator {
         self.last_refresh = RefreshMode::Full as u32 + 1;
         self.refresh_count += 1;
         self.frame_seq = self.frame_seq.wrapping_add(1);
+        self.present_seq = self.present_seq.wrapping_add(1);
     }
 
     fn finish_frame(&mut self, request: app_core::RenderRequest) {
-        self.cancel_active_touch_for_conflict(0.0);
-        let mode = self.planner.mode_for(request);
-        self.planner.record_render(request, mode);
+        let carried = core::mem::take(&mut self.light_repaint)
+            && self.shown_hit_map.lays_out_like(&self.displayed_hit_map);
+        if !carried {
+            self.cancel_active_touch_for_conflict(0.0);
+        }
+        let mode = if carried {
+            self.planner.mode_for_light_repaint(request)
+        } else {
+            self.planner.mode_for(request)
+        };
+        if carried {
+            self.planner.record_light_repaint(request, mode);
+        } else {
+            self.planner.record_render(request, mode);
+        }
         self.last_refresh = mode as u32 + 1;
         self.blit();
         self.refresh_count += 1;
-        self.frame_seq = self.frame_seq.wrapping_add(1);
+        self.present_seq = self.present_seq.wrapping_add(1);
+        if !carried {
+            self.frame_seq = self.frame_seq.wrapping_add(1);
+        }
     }
 
     fn touch_open_pending(&self) -> bool {
@@ -1432,6 +1494,7 @@ impl WebEmulator {
         let hold_bounds = down_map.hold_target_at(pt);
         self.touch
             .set_edge_slide_enabled(down_map.edge_slide_enabled);
+        self.touch.set_light_tracks(down_map.light_tracks());
         let ev = self
             .touch
             .down(pt, now_ms_u32(now), self.frame_seq, fw as u16, hold_bounds);
@@ -1497,11 +1560,17 @@ impl WebEmulator {
             let frame_eligible = !self.sleeping
                 && !self.touch_open_pending()
                 && edge_ev.contact.frame_epoch == self.frame_seq
-                && down_map.is_some_and(|map| !map.overflowed() && map.edge_slide_enabled);
+                && down_map.is_some_and(|map| {
+                    if edge_ev.side.is_track() {
+                        map.has_light_track(edge_ev.side)
+                    } else {
+                        !map.overflowed() && map.edge_slide_enabled
+                    }
+                });
             let eff = self
                 .edge_slide
                 .apply_event(&mut self.state, edge_ev, frame_eligible);
-            self.record_edge_slide_effect(eff);
+            self.record_edge_slide_effect(eff, now);
             return;
         }
         if self.sleeping
@@ -2059,7 +2128,15 @@ pub extern "C" fn x4_frame_ptr() -> *const u8 {
     with_emulator(|emu| emu.rgba.as_ptr())
 }
 
-// Exported wasm C ABI symbol.
+/// Changes whenever there is a frame for the page to present.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn x4_present_seq() -> u32 {
+    with_emulator(|emu| emu.present_seq)
+}
+
+/// The touch epoch of the frame to present. A frame that keeps it has the
+/// layout of the one before, so a finger on the glass stays live through it.
 #[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_frame_seq() -> u32 {
@@ -3676,7 +3753,7 @@ mod tests {
             UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
         );
         assert!(emu.state.reading_overlay.is_touch_hub());
-        assert_eq!(emu.displayed_hit_map.len(), 10);
+        assert_eq!(emu.displayed_hit_map.len(), 15);
         tap_target(&mut emu, &mut now, UiAction::OpenView(AppView::Chapters));
         assert_eq!(emu.state.view, AppView::Chapters);
         assert!(emu.displayed_hit_map.targets().iter().any(|t| matches!(
@@ -3759,7 +3836,7 @@ mod tests {
             UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
         );
         assert!(emu.state.reading_overlay.is_touch_hub());
-        assert_eq!(emu.displayed_hit_map.len(), 10);
+        assert_eq!(emu.displayed_hit_map.len(), 15);
         emu.input(Button::PageNext, now);
         now += 80.0;
         assert!(emu.state.reading_overlay.is_none());
@@ -3812,13 +3889,13 @@ mod tests {
         assert_eq!(emu.state.page, restored_page);
 
         // Reopen TouchHub -> Aa is active on usable SD page -> header swallow keeps hub open ->
-        // hint band stays inert to slides/swipes -> Close dismisses cleanly.
+        // a pull up from a light track is no slide and no swipe -> Close dismisses cleanly.
         tap_target(
             &mut emu,
             &mut now,
             UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
         );
-        assert_eq!(emu.displayed_hit_map.len(), 10);
+        assert_eq!(emu.displayed_hit_map.len(), 15);
         assert!(emu.displayed_hit_map.targets().iter().any(|t| {
             t.tap
                 == Some(UiAction::OpenReadingOverlay(
@@ -3840,9 +3917,9 @@ mod tests {
         now += 60.0;
         assert!(emu.state.reading_overlay.is_touch_hub());
         assert_eq!(emu.refresh_count, r_swallow);
-        let hint_bounds = emu.displayed_hit_map.targets()[9].bounds;
-        let hx = u32::from(hint_bounds.x + 12);
-        let hy = u32::from(hint_bounds.y + hint_bounds.h / 2);
+        let track = emu.displayed_hit_map.light_tracks().brightness;
+        let hx = u32::from(track.x + track.w / 2);
+        let hy = u32::from(track.y + track.h / 2);
         let b_before = emu.state.frontlight_brightness;
         let p_hint = emu.state.page;
         emu.touch_down(hx, hy, now);
@@ -3856,7 +3933,7 @@ mod tests {
         emu.set_frontlight_available(false);
         assert_eq!(emu.displayed_hit_map.len(), 9);
         emu.set_frontlight_available(true);
-        assert_eq!(emu.displayed_hit_map.len(), 10);
+        assert_eq!(emu.displayed_hit_map.len(), 15);
         tap_target(&mut emu, &mut now, UiAction::DismissReadingOverlay);
         assert!(emu.state.reading_overlay.is_none());
 
@@ -3914,6 +3991,156 @@ mod tests {
         });
         x4_home_tap(5_000.0);
         with_emulator(|emu| assert_eq!(emu.state.view, AppView::Home));
+    }
+
+    /// The hub's light rows on the web: a drag moves the light with no
+    /// refresh until the lift, a tap sets the value, and plus steps it.
+    #[test]
+    fn web_touch_hub_light_tracks_drag_tap_and_step() {
+        use app_core::touch::{light_track_level, light_track_permille};
+
+        let _turn = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        for orientation in [
+            DisplayOrientation::PortraitButtonsLeft,
+            DisplayOrientation::LandscapeButtonsBottom,
+            DisplayOrientation::PortraitButtonsRight,
+            DisplayOrientation::LandscapeButtonsTop,
+        ] {
+            let mut emu = WebEmulator::boot_with_options(app_core::UiInputModel::TouchFirst, true);
+            let mut now = 1_000.0;
+            emu.state.orientation = orientation;
+            emu.render(RenderKind::Page);
+            tap_target(&mut emu, &mut now, UiAction::OpenView(AppView::Reading));
+            now = settle(&mut emu, now);
+            tap_target(
+                &mut emu,
+                &mut now,
+                UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
+            );
+            now = settle(&mut emu, now);
+            assert!(emu.state.reading_overlay.is_touch_hub());
+            assert_eq!(emu.displayed_hit_map.len(), 15);
+            let tracks = emu.displayed_hit_map.light_tracks();
+            let level_at = |track: app_core::touch::Rect, x: u32| {
+                light_track_level(light_track_permille(track, x as u16))
+            };
+            let page = emu.state.page;
+            let warmth = emu.state.frontlight_warmth;
+
+            // A drag: the light follows and the hub redraws its knob under
+            // the finger, on the same frame. The lift owes one save and no
+            // further refresh, the value being drawn already.
+            let track = tracks.brightness;
+            let cy = u32::from(track.y + track.h / 2);
+            let x0 = u32::from(track.x + track.w / 4);
+            let x1 = u32::from(track.x + (track.w * 3) / 4);
+            let (r0, pwm0, save0) = (
+                emu.refresh_count,
+                emu.frontlight_pwm_count,
+                emu.frontlight_save_count,
+            );
+            let (frame, presented) = (emu.frame_seq, emu.present_seq);
+            emu.touch_down(x0, cy, now);
+            emu.touch_move(x1, cy, now + 20.0);
+            let level = level_at(track, x1);
+            assert_eq!(emu.state.frontlight_brightness, level);
+            assert_eq!(emu.frontlight_pwm_count, pwm0 + 1);
+            assert_eq!(emu.refresh_count, r0 + 1);
+            assert_eq!(emu.last_refresh, RefreshMode::Fast as u32 + 1);
+            assert_eq!(emu.frame_seq, frame, "the drag keeps its frame");
+            assert_ne!(emu.present_seq, presented, "the page draws the knob");
+            assert!(emu.touch.is_active() && emu.edge_slide.track_active());
+            pump(&mut emu, now + 40.0);
+            assert_eq!(emu.refresh_count, r0 + 1);
+            assert_eq!(emu.frontlight_save_count, save0);
+            emu.touch_up(x1, cy, now + 60.0);
+            now = settle(&mut emu, now + 60.0);
+            assert_eq!(emu.refresh_count, r0 + 1);
+            assert_eq!(emu.frontlight_save_count, save0 + 1);
+            assert_eq!(emu.last_frontlight_save, Some((level, warmth)));
+            assert!(emu.state.reading_overlay.is_touch_hub());
+            assert_eq!(emu.state.page, page);
+            assert_eq!(emu.displayed_hit_map.light_tracks(), tracks);
+
+            // A tap on the warmth track sets the value under it.
+            let track = tracks.warmth;
+            let (x, y) = (
+                u32::from(track.x + track.w / 5),
+                u32::from(track.y + track.h / 2),
+            );
+            emu.touch_down(x, y, now);
+            emu.touch_up(x, y, now + 40.0);
+            now = settle(&mut emu, now + 40.0);
+            assert_eq!(emu.state.frontlight_warmth, level_at(track, x));
+            assert_eq!(emu.refresh_count, r0 + 2);
+            assert_eq!(emu.frontlight_save_count, save0 + 2);
+
+            // Plus moves to the next step up from wherever the drag left the
+            // light, and its value is drawn after the quiet window.
+            tap_target(
+                &mut emu,
+                &mut now,
+                UiAction::StepFrontlight {
+                    warmth: false,
+                    up: true,
+                },
+            );
+            assert_eq!(
+                emu.state.frontlight_brightness,
+                (level / app_core::LIGHT_BUTTON_STEP + 1) * app_core::LIGHT_BUTTON_STEP
+            );
+            pump(&mut emu, now);
+            assert_eq!(emu.refresh_count, r0 + 2);
+            now = settle(&mut emu, now);
+            assert_eq!(emu.refresh_count, r0 + 3);
+            assert!(emu.state.reading_overlay.is_touch_hub());
+
+            // Home double-tap toggles brightness to off and back, repainting
+            // the hub so minus and plus stay matched to the light.
+            let brightness = emu.state.frontlight_brightness;
+            let has_step = |emu: &WebEmulator, warmth, up| {
+                emu.displayed_hit_map
+                    .targets()
+                    .iter()
+                    .any(|t| t.tap == Some(UiAction::StepFrontlight { warmth, up }))
+            };
+            emu.toggle_frontlight();
+            assert_eq!(emu.state.frontlight_brightness, 0);
+            assert_eq!(emu.refresh_count, r0 + 4);
+            assert!(!has_step(&emu, false, false));
+            assert!(has_step(&emu, false, true));
+            emu.toggle_frontlight();
+            assert_eq!(emu.state.frontlight_brightness, brightness);
+            assert_eq!(emu.refresh_count, r0 + 5);
+            assert!(has_step(&emu, false, false));
+
+            // A book load that redraws the hub ends a drag on the value it
+            // reached, though the hub keeps its frame.
+            let track = tracks.warmth;
+            let cy = u32::from(track.y + track.h / 2);
+            let (x0, x1) = (
+                u32::from(track.x + track.w / 2),
+                u32::from(track.x + (track.w * 3) / 4),
+            );
+            let save1 = emu.frontlight_save_count;
+            emu.touch_down(x0, cy, now);
+            emu.touch_move(x1, cy, now + 20.0);
+            assert!(emu.edge_slide.track_active());
+            let frame = emu.frame_seq;
+            let book = ReaderSource::from_book_id(emu.state.book_id)
+                .sd_index()
+                .expect("a shelf book");
+            emu.finish_open(book, true, None);
+            assert!(emu.state.reading_overlay.is_touch_hub());
+            assert_eq!(emu.frame_seq, frame, "the hub kept its frame");
+            assert!(!emu.edge_slide.is_active());
+            assert_eq!(emu.frontlight_save_count, save1 + 1);
+            assert_eq!(emu.state.frontlight_warmth, level_at(track, x1));
+            emu.touch_move(x0, cy, now + 40.0);
+            assert_eq!(emu.state.frontlight_warmth, level_at(track, x1));
+            emu.touch_up(x0, cy, now + 60.0);
+            assert_eq!(emu.frontlight_save_count, save1 + 1);
+        }
     }
 
     #[test]

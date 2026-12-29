@@ -52,8 +52,35 @@ x = 240
 y = 400
 advance_ms = 40
 
+# Tap the brightness track (y=690 is that row on both X4 and X3).
+[[steps]]
+touch = "down"
+x = 240
+y = 690
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 240
+y = 690
+advance_ms = 40
+
+# Tap the warmth track (y=740 is that row on both X4 and X3).
+[[steps]]
+touch = "down"
+x = 320
+y = 740
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 320
+y = 740
+advance_ms = 40
+
 [expect]
 view = "Reading"
 orientation = "portrait-left"
 reading_overlay = "touch-hub"
 book_id = 2
+last_gesture = "track-slide-end-warmth"

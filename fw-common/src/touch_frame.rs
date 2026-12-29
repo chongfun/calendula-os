@@ -19,6 +19,9 @@ pub struct PublishedFrameMeta {
     /// The frame is a reading page with nothing over it. Its page-turn zones
     /// stay live through a page-turn refresh, which keeps this frame's epoch.
     pub reading_page: bool,
+    /// The display is repainting the hub's light rows under this frame,
+    /// which it kept. A drag on a track may begin during that repaint.
+    pub light_repaint: bool,
 }
 
 impl PublishedFrameMeta {
@@ -31,7 +34,20 @@ impl PublishedFrameMeta {
         modal: TouchModal::None,
         rescan_request_id: None,
         reading_page: false,
+        light_repaint: false,
     };
+}
+
+/// What a render about to start draws over the frame on the glass, for
+/// [`TouchFrameStore::fence_for_render`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameCarry {
+    /// Anything that moves targets. The frame is retired.
+    None,
+    /// One reading page over another.
+    PageTurn,
+    /// The reader hub over itself with only the light changed.
+    HubLight,
 }
 
 /// Single critical-section store pairing frame generation, active visibility, and hit metadata.
@@ -40,6 +56,7 @@ pub struct TouchFrameStore {
     action_epoch: u32,
     rescan_request_id: Option<u32>,
     active: bool,
+    light_repaint: bool,
     map: HitMap,
 }
 
@@ -50,12 +67,14 @@ impl TouchFrameStore {
             action_epoch: 0,
             rescan_request_id: None,
             active: false,
+            light_repaint: false,
             map: HitMap::EMPTY,
         }
     }
 
     pub fn invalidate(&mut self) {
         self.active = false;
+        self.light_repaint = false;
         self.epoch = self.epoch.wrapping_add(1);
         self.action_epoch = self.epoch;
         self.rescan_request_id = None;
@@ -66,11 +85,13 @@ impl TouchFrameStore {
     /// preserving the completed-action identity of the active rescan plate.
     pub fn invalidate_preserving_rescan_action(&mut self) {
         self.active = false;
+        self.light_repaint = false;
         self.epoch = self.epoch.wrapping_add(1);
         self.map = HitMap::EMPTY;
     }
 
     pub fn publish(&mut self, map: &HitMap) {
+        self.light_repaint = false;
         self.epoch = self.epoch.wrapping_add(1);
         self.action_epoch = self.epoch;
         self.rescan_request_id = None;
@@ -79,15 +100,21 @@ impl TouchFrameStore {
     }
 
     /// Fence the frame for a render about to start. Returns true when the
-    /// frame was carried instead: a page turn draws the same zones, so the
-    /// frame keeps its epoch, a finger already down keeps its contact, and
-    /// a tap during the panel update is a page turn the app can queue.
-    pub fn fence_for_render(&mut self, page_turn: bool) -> bool {
-        if page_turn && self.active && self.map.is_bare_reading_page() {
-            return true;
+    /// frame was carried instead, with its epoch and any contact kept. A page
+    /// turn draws the same zones, as does a hub repaint that changes only the
+    /// light. A tap during a page turn's update is a turn the app can queue.
+    pub fn fence_for_render(&mut self, carry: FrameCarry) -> bool {
+        let carried = self.active
+            && match carry {
+                FrameCarry::None => false,
+                FrameCarry::PageTurn => self.map.is_bare_reading_page(),
+                FrameCarry::HubLight => self.map.is_hub_with_light_tracks(),
+            };
+        if !carried {
+            self.invalidate();
         }
-        self.invalidate();
-        false
+        self.light_repaint = carried && carry == FrameCarry::HubLight;
+        carried
     }
 
     /// Publish the map of a render that [`Self::fence_for_render`] carried.
@@ -95,8 +122,11 @@ impl TouchFrameStore {
     /// one does, and published as a new frame otherwise, which is also what
     /// happens if anything retired the frame while the page was drawn.
     pub fn publish_carried(&mut self, map: &HitMap) {
-        if self.active && self.map.is_bare_reading_page() && self.map.routes_like(map) {
+        let same_page = self.map.is_bare_reading_page() && self.map.routes_like(map);
+        let same_hub = self.map.is_hub_with_light_tracks() && self.map.lays_out_like(map);
+        if self.active && (same_page || same_hub) {
             self.map = *map;
+            self.light_repaint = false;
         } else {
             self.publish(map);
         }
@@ -107,6 +137,7 @@ impl TouchFrameStore {
     /// plate so already-queued `Back` actions survive percentage redraws while
     /// `epoch` still advances across every panel flush.
     pub fn publish_rescan_plate(&mut self, map: &HitMap, request_id: u32, progress_only: bool) {
+        self.light_repaint = false;
         self.epoch = self.epoch.wrapping_add(1);
         if !progress_only || self.rescan_request_id != Some(request_id) {
             self.action_epoch = self.epoch;
@@ -127,6 +158,7 @@ impl TouchFrameStore {
             modal: self.map.modal,
             rescan_request_id: self.rescan_request_id,
             reading_page: self.active && self.map.is_bare_reading_page(),
+            light_repaint: self.active && self.light_repaint,
         }
     }
 
@@ -158,8 +190,8 @@ pub fn invalidate_touch_frame() {
 }
 
 /// See [`TouchFrameStore::fence_for_render`].
-pub fn fence_touch_frame_for_render(page_turn: bool) -> bool {
-    PUBLISHED_TOUCH_FRAME.lock(|cell| cell.borrow_mut().fence_for_render(page_turn))
+pub fn fence_touch_frame_for_render(carry: FrameCarry) -> bool {
+    PUBLISHED_TOUCH_FRAME.lock(|cell| cell.borrow_mut().fence_for_render(carry))
 }
 
 /// See [`TouchFrameStore::publish_carried`].
@@ -306,6 +338,67 @@ mod tests {
         map
     }
 
+    fn hub_map(brightness: u8) -> HitMap {
+        use app_core::{touch::UiAction, AppView};
+        let mut map = HitMap::EMPTY;
+        map.reset(
+            DisplayOrientation::PortraitButtonsLeft,
+            AppView::Reading,
+            TouchModal::ReadingSheet,
+        );
+        let step = UiAction::StepFrontlight {
+            warmth: false,
+            up: false,
+        };
+        // Minus is inert at zero, and keeps its place.
+        map.push(if brightness > 0 {
+            HitTarget::tap_only(Rect::new(40, 600, 56, 56), step)
+        } else {
+            HitTarget::swallow(Rect::new(40, 600, 56, 56))
+        });
+        map.push_light_track(false, Rect::new(96, 600, 288, 56));
+        map.set_outside_tap(Some(UiAction::DismissReadingOverlay));
+        map
+    }
+
+    /// A hub repaint that changes only the light keeps the frame and says a
+    /// repaint is under it. Any other render over the hub retires the frame.
+    #[test]
+    fn hub_light_repaint_carries_the_hub_frame_and_nothing_else_does() {
+        let mut store = TouchFrameStore::new();
+        store.publish(&hub_map(50));
+        let shown = store.meta();
+        assert!(shown.active && !shown.light_repaint);
+
+        assert!(store.fence_for_render(FrameCarry::HubLight));
+        let during = store.meta();
+        assert_eq!((during.epoch, during.active), (shown.epoch, true));
+        assert!(during.light_repaint);
+        // The repainted hub has an inert minus, in the same place.
+        store.publish_carried(&hub_map(0));
+        assert_eq!(store.meta(), shown);
+
+        // A hub that moved its rows is a new frame.
+        assert!(store.fence_for_render(FrameCarry::HubLight));
+        let mut moved = hub_map(50);
+        moved.push_inert(Rect::new(0, 0, 10, 10));
+        store.publish_carried(&moved);
+        let republished = store.meta();
+        assert_ne!(republished.epoch, shown.epoch);
+        assert!(republished.active && !republished.light_repaint);
+
+        // A page turn does not carry the hub, and a hub repaint does not
+        // carry a page.
+        assert!(!store.fence_for_render(FrameCarry::PageTurn));
+        assert!(!store.meta().active);
+        store.publish(&reading_page_map(
+            DisplayOrientation::PortraitButtonsLeft,
+            true,
+        ));
+        assert!(!store.fence_for_render(FrameCarry::HubLight));
+        assert!(!store.meta().active && !store.meta().light_repaint);
+    }
+
     /// A page turn keeps the frame, epoch included, from the start of its
     /// render through its publish. Every other render retires it.
     #[test]
@@ -322,7 +415,7 @@ mod tests {
         // Page after page: one frame, and the next page's own slide rule.
         for edge_slides in [false, true, true] {
             let before = store.meta();
-            assert!(store.fence_for_render(true));
+            assert!(store.fence_for_render(FrameCarry::PageTurn));
             assert_eq!(store.meta(), before, "live while the panel updates");
             assert!(store.snapshot(&mut out).is_some());
             store.publish_carried(&reading_page_map(portrait, edge_slides));
@@ -333,21 +426,21 @@ mod tests {
         }
 
         // A render that is not a page turn retires the frame.
-        assert!(!store.fence_for_render(false));
+        assert!(!store.fence_for_render(FrameCarry::None));
         let fenced = store.meta();
         assert!(!fenced.active && !fenced.reading_page);
         assert_ne!(fenced.epoch, shown.epoch);
         assert_eq!(store.snapshot(&mut out), None);
 
         // Nothing to carry: a page turn over a retired frame publishes anew.
-        assert!(!store.fence_for_render(true));
+        assert!(!store.fence_for_render(FrameCarry::PageTurn));
         store.publish_carried(&page);
         let republished = store.meta();
         assert!(republished.active && republished.reading_page);
         assert_ne!(republished.epoch, shown.epoch);
 
         // A frame retired while the page was drawn is not revived in place.
-        assert!(store.fence_for_render(true));
+        assert!(store.fence_for_render(FrameCarry::PageTurn));
         store.invalidate();
         let retired = store.meta().epoch;
         store.publish_carried(&page);
@@ -356,7 +449,7 @@ mod tests {
 
         // A carried render that draws something else publishes a new frame.
         let before = store.meta().epoch;
-        assert!(store.fence_for_render(true));
+        assert!(store.fence_for_render(FrameCarry::PageTurn));
         let mut plate = HitMap::EMPTY;
         plate.reset(portrait, AppView::Reading, TouchModal::None);
         store.publish_carried(&plate);
@@ -364,20 +457,20 @@ mod tests {
         assert_ne!(plated.epoch, before);
         assert!(plated.active && !plated.reading_page);
         // A page turn carries only a bare reading page frame.
-        assert!(!store.fence_for_render(true));
+        assert!(!store.fence_for_render(FrameCarry::PageTurn));
 
         // Only a bare reading page is carried: not the hub over it.
         let mut hub = reading_page_map(portrait, false);
         hub.set_swipe(SwipePolicy::READING_HUB);
         store.publish(&hub);
         assert!(!store.meta().reading_page);
-        assert!(!store.fence_for_render(true));
+        assert!(!store.fence_for_render(FrameCarry::PageTurn));
         assert!(!store.meta().active);
 
         // Turned the other way up, the zones are not the ones on the glass.
         store.publish(&page);
         let upright = store.meta().epoch;
-        assert!(store.fence_for_render(true));
+        assert!(store.fence_for_render(FrameCarry::PageTurn));
         store.publish_carried(&reading_page_map(
             DisplayOrientation::LandscapeButtonsBottom,
             true,
@@ -430,6 +523,7 @@ mod tests {
                 modal: TouchModal::None,
                 rescan_request_id: None,
                 reading_page: false,
+                light_repaint: false,
             }
         );
         assert_eq!(store.snapshot(&mut out), None);
@@ -461,6 +555,7 @@ mod tests {
                 modal: TouchModal::None,
                 rescan_request_id: None,
                 reading_page: false,
+                light_repaint: false,
             }
         );
         assert_eq!(store.snapshot(&mut out), None);

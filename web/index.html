@@ -1055,12 +1055,14 @@
   }
 
   // mode: 1 full (~3.5 s real; abridged here), 2 fast (board-specific BUSY time), 3 fast-clean.
-  async function refresh(mode) {
+  // keepsTouch: the frame has the layout the finger went down on, so the
+  // touch stays live through the refresh (see presentDrawnFrame).
+  async function refresh(mode, keepsTouch = false) {
     // Copy the frame out of wasm memory before the first await: a book
     // delivered mid-refresh calls x4_book_alloc, which can grow (and so
     // detach) the memory buffer, zeroing any live view into it.
     const pixels = new Uint8ClampedArray(frame());
-    if (touchEnabled) cancelActiveTouch(performance.now());
+    if (touchEnabled && !keepsTouch) cancelActiveTouch(performance.now());
     busy = true;
     led.classList.add("on");
     try {
@@ -1109,15 +1111,24 @@
     }
   }
 
-  let seq = wasm.x4_frame_seq();
-  function presentPendingFrame() {
-    if (busy) return false;
-    const now = wasm.x4_frame_seq();
+  let seq = wasm.x4_present_seq();
+  let touchFrame = wasm.x4_frame_seq();
+  // Presents the frame the emulator drew, if it drew one. A frame that keeps
+  // its touch epoch is a repaint of the same layout, like the hub's light
+  // knob following a drag, so the finger on the glass carries through it.
+  function presentDrawnFrame() {
+    const now = wasm.x4_present_seq();
     if (now === seq) return false;
     seq = now;
-    refresh(wasm.x4_last_refresh());
+    const frameNow = wasm.x4_frame_seq();
+    const keepsTouch = frameNow === touchFrame;
+    touchFrame = frameNow;
+    refresh(wasm.x4_last_refresh(), keepsTouch);
     saveQuietly();
     return true;
+  }
+  function presentPendingFrame() {
+    return !busy && presentDrawnFrame();
   }
 
   function pump() {
@@ -1144,12 +1155,7 @@
     if (busy) { queued = button; return; }
     if (touchEnabled) cancelActiveTouch(performance.now());
     wasm.x4_key(button, performance.now());
-    const now = wasm.x4_frame_seq();
-    if (now !== seq) {
-      seq = now;
-      refresh(wasm.x4_last_refresh());
-      saveQuietly();
-    }
+    presentDrawnFrame();
   }
 
   if (touchEnabled) {
@@ -1182,8 +1188,12 @@
       syncTouchFrame();
     });
 
+    // A pointer still active while the panel is busy went down on the layout
+    // being repainted. Every other refresh cancels the touch as it starts,
+    // and no touch starts during one. Its moves and its lift reach the
+    // emulator, and the frame they draw waits for the panel.
     canvas.addEventListener("pointermove", (event) => {
-      if (busy || event.pointerId !== activePointerId) return;
+      if (event.pointerId !== activePointerId) return;
       if (event.pointerType === "mouse" && (event.buttons & 1) === 0) {
         cancelActiveTouch(performance.now());
         return;
@@ -1206,7 +1216,7 @@
       const geometry = canvasGeometry();
       if (cancelTouchIfGeometryChanged(now, geometry)) return;
       clearActivePointer();
-      if (busy || (event.pointerType === "mouse" && event.button !== 0)) {
+      if (event.pointerType === "mouse" && event.button !== 0) {
         wasm.x4_touch_cancel(now);
         return;
       }

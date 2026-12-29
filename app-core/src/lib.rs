@@ -30,6 +30,9 @@ pub const DEFAULT_FRONTLIGHT_TOGGLE_BRIGHTNESS: u8 = 25;
 /// Discrete frontlight warmth percentages cycled on row 11 of Settings
 /// when the board provides a frontlight (`0` = cool, `100` = warm).
 pub const FRONTLIGHT_WARMTHS: [u8; 5] = [0, 25, 50, 75, 100];
+/// The reader hub's minus and plus buttons move brightness and warmth to the
+/// next multiple of this many percent. A track sets any whole percent.
+pub const LIGHT_BUTTON_STEP: u8 = 10;
 
 pub const fn settings_item_count(frontlight_available: bool) -> u8 {
     if frontlight_available {
@@ -735,6 +738,15 @@ impl RefreshPlanner {
         }
     }
 
+    /// Returns the mode for a hub repaint that changes only the light rows. Nothing else on
+    /// the glass moves, so it skips the periodic clean and the rules for pictures. A drag
+    /// repaints the rows about twice a second, and a clean in the middle would flash the page.
+    pub fn mode_for_light_repaint(&self, request: RenderRequest) -> RefreshMode {
+        let mut rested = *self;
+        rested.fast_refreshes = 0;
+        rested.mode_for(request)
+    }
+
     /// The mode for a frame with gray text, given [`Self::mode_for_frame`]'s
     /// answer. Gray turns leave a residue that builds up, so every
     /// `full_refresh_interval` turns one cleans, whatever the refresh policy.
@@ -957,6 +969,16 @@ impl RefreshPlanner {
             self.wake_full_pending = false;
             self.last_is_boot_plate = false;
             self.shown_app_frame = true;
+        }
+    }
+
+    /// Records a hub repaint that changed only the light rows. A fast one leaves the count
+    /// toward the next clean where it was, since the page under the hub did not turn.
+    pub fn record_light_repaint(&mut self, request: RenderRequest, mode: RefreshMode) {
+        if mode == RefreshMode::Fast {
+            self.record_skipped_render(request);
+        } else {
+            self.record_render(request, mode);
         }
     }
 
@@ -7261,6 +7283,33 @@ impl ReaderState {
                     && self.sd_page_count > 0))
     }
 
+    /// Whether the reader hub is up with its brightness and warmth rows.
+    #[cfg(feature = "touch-ui")]
+    pub fn touch_hub_light_eligible(&self) -> bool {
+        self.input_model == UiInputModel::TouchFirst
+            && self.frontlight_available
+            && self.view == AppView::Reading
+            && self.reading_overlay == ReadingOverlay::TouchHub
+    }
+
+    /// Whether `self` still shows the control a light slide on `side` uses:
+    /// the hub's rows for a track, and a bare page for an edge strip.
+    #[cfg(feature = "touch-ui")]
+    pub fn touch_light_slide_eligible(&self, side: touch::EdgeSide) -> bool {
+        if side.is_track() {
+            self.touch_hub_light_eligible()
+        } else {
+            self.touch_edge_slide_eligible()
+        }
+    }
+
+    /// Whether the view has step controls whose repaint can wait for the
+    /// taps to stop: the Settings list, or the hub's light rows.
+    #[cfg(feature = "touch-ui")]
+    pub fn touch_step_repaint_surface(&self) -> bool {
+        self.view == AppView::Settings || self.touch_hub_light_eligible()
+    }
+
     /// Direct previous/next chapter step in document order (including
     /// subsections, without wrapping) from `ReadingOverlay::TouchHub`.
     #[cfg(feature = "touch-ui")]
@@ -8406,7 +8455,8 @@ impl ReaderState {
                 } else {
                     SettingKey::FrontlightBrightness
                 };
-                if !self.frontlight_available || !self.can_adjust_touch_setting(key) {
+                let on_hub = self.touch_hub_light_eligible();
+                if !self.frontlight_available || !(on_hub || self.can_adjust_touch_setting(key)) {
                     return self;
                 }
                 let (current, steps): (u8, &[u8]) = if warmth {
@@ -8414,7 +8464,10 @@ impl ReaderState {
                 } else {
                     (self.frontlight_brightness, &FRONTLIGHT_LEVELS)
                 };
-                let target = if up {
+                // The hub steps along its track, finer than the Settings rows.
+                let target = if on_hub {
+                    light_track_neighbor(current, up)
+                } else if up {
                     steps.iter().copied().find(|&step| step > current)
                 } else {
                     steps.iter().copied().rfind(|&step| step < current)
@@ -8677,6 +8730,24 @@ pub fn touch_first_input_owes_render(
     prev_req != next_req
 }
 
+/// The next multiple of [`LIGHT_BUTTON_STEP`] above or below `current`, or
+/// `None` at the end of the track.
+#[cfg(feature = "touch-ui")]
+pub const fn light_track_neighbor(current: u8, up: bool) -> Option<u8> {
+    let current = if current > 100 { 100 } else { current };
+    if up {
+        if current >= 100 {
+            return None;
+        }
+        let next = (current / LIGHT_BUTTON_STEP + 1) * LIGHT_BUTTON_STEP;
+        Some(if next > 100 { 100 } else { next })
+    } else if current == 0 {
+        None
+    } else {
+        Some(((current - 1) / LIGHT_BUTTON_STEP) * LIGHT_BUTTON_STEP)
+    }
+}
+
 /// How long a Settings step control stays quiet after a tap before its
 /// value repaints. Long enough that unhurried taps fall inside one window,
 /// since a tap that lands during the refresh is dropped.
@@ -8688,10 +8759,10 @@ pub const TOUCH_STEP_REPAINT_QUIET_MS: u32 = 750;
 #[cfg(feature = "touch-ui")]
 pub const TOUCH_STEP_REPAINT_CONTACT_RETRY_MS: u32 = 200;
 
-/// Whether an input was a Settings step whose repaint can wait for the taps
-/// to stop: a light row or a digit on the Set clock screen. The steps are
-/// relative, so each tap counts before the frame shows the last one. If the
-/// step changed anything else on screen, the repaint does not wait.
+/// Whether an input was a step whose repaint can wait for the taps to stop:
+/// a light row in Settings or the reader hub, or a digit on the Set clock
+/// screen. The steps are relative, so each tap counts before the frame shows
+/// the last one. If the step changed anything else, the repaint does not wait.
 #[cfg(feature = "touch-ui")]
 pub fn touch_step_defers_repaint(
     event: InputEvent,
@@ -8701,7 +8772,7 @@ pub fn touch_step_defers_repaint(
     let InputEvent::Touch { action, .. } = event else {
         return false;
     };
-    if next.input_model != UiInputModel::TouchFirst || next.view != AppView::Settings {
+    if next.input_model != UiInputModel::TouchFirst || !next.touch_step_repaint_surface() {
         return false;
     }
     let stepped = match action {
@@ -8763,6 +8834,29 @@ pub fn render_is_touch_page_turn(shown: &RenderRequest, next: &RenderRequest) ->
         && bare_page(next)
         && shown.book_id == next.book_id
         && shown.orientation == next.orientation
+}
+
+/// Whether drawing `next` over `shown` repaints the reader hub with nothing
+/// changed but the light. The hub's targets stay where they are, so the
+/// display keeps them live and a finger on a light track keeps its drag.
+#[cfg(feature = "touch-ui")]
+pub fn render_is_hub_light_repaint(shown: &RenderRequest, next: &RenderRequest) -> bool {
+    // The time, the battery, the send stamp and the build progress the
+    // display fills in move no target either.
+    let mut relit = *shown;
+    relit.footer_percent = next.footer_percent;
+    relit.kind = next.kind;
+    relit.last_button = next.last_button;
+    relit.frontlight_brightness = next.frontlight_brightness;
+    relit.frontlight_warmth = next.frontlight_warmth;
+    relit.clock = next.clock;
+    relit.battery_percent = next.battery_percent;
+    relit.requested_at_ms = next.requested_at_ms;
+    next.input_model == UiInputModel::TouchFirst
+        && next.view == AppView::Reading
+        && next.reading_overlay.is_touch_hub()
+        && next.frontlight_available
+        && relit == *next
 }
 
 #[cfg(feature = "touch-ui")]
@@ -16174,6 +16268,81 @@ mod tests {
         assert_eq!(planner.mode_for(request), RefreshMode::Fast);
     }
 
+    /// The hub repainted for its light alone is told apart from any other
+    /// frame, turns fast, and leaves the count toward the next clean alone.
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn a_hub_light_repaint_is_told_apart_and_never_cleans_on_the_count() {
+        let mut hub = ReaderState::boot()
+            .with_frontlight_available(true)
+            .set_frontlight(50, 50);
+        hub.input_model = UiInputModel::TouchFirst;
+        hub.view = AppView::Reading;
+        hub.reading_overlay = ReadingOverlay::TouchHub;
+        let shown = hub.render_request(RenderKind::Page);
+        let mut relit = hub.set_frontlight(60, 40).render_request(RenderKind::Page);
+        relit.requested_at_ms = 9;
+        relit.battery_percent = shown.battery_percent.saturating_sub(1);
+        assert!(render_is_hub_light_repaint(&shown, &relit));
+        assert!(render_is_hub_light_repaint(&shown, &shown));
+        // The display stamps build progress on the frame it draws and the
+        // app sends none, so the shown frame may carry any and the next none.
+        let mut building = shown;
+        building.footer_percent = Some(40);
+        assert!(render_is_hub_light_repaint(&building, &relit));
+        assert!(render_is_hub_light_repaint(&building, &shown));
+        let mut further = relit;
+        further.footer_percent = Some(41);
+        assert!(render_is_hub_light_repaint(&building, &further));
+
+        // A page turned under the hub, another sheet, a bare page and a
+        // board with no light are each some other frame.
+        let mut turned = relit;
+        turned.page += 1;
+        assert!(!render_is_hub_light_repaint(&shown, &turned));
+        let mut sheet = relit;
+        sheet.reading_overlay = ReadingOverlay::TouchTypeSheet;
+        assert!(!render_is_hub_light_repaint(&shown, &sheet));
+        assert!(!render_is_hub_light_repaint(&sheet, &sheet));
+        let mut bare = relit;
+        bare.reading_overlay = ReadingOverlay::None;
+        assert!(!render_is_hub_light_repaint(&bare, &bare));
+        let mut dark = relit;
+        dark.frontlight_available = false;
+        assert!(!render_is_hub_light_repaint(&dark, &dark));
+
+        // Past the interval a gray page cleans. The hub's light rows do not,
+        // however many times a drag repaints them, and the page's count
+        // stands when the hub closes.
+        let mut planner = RefreshPlanner::new();
+        planner.record_render_showing(shown, RefreshMode::Full, false);
+        for _ in 0..DEFAULT_FULL_REFRESH_INTERVAL {
+            planner.record_render_showing(shown, RefreshMode::Fast, false);
+        }
+        assert_eq!(
+            planner.mode_for_gray_frame(relit, false),
+            RefreshMode::FastClean
+        );
+        for _ in 0..3 * DEFAULT_FULL_REFRESH_INTERVAL {
+            assert_eq!(planner.mode_for_light_repaint(relit), RefreshMode::Fast);
+            planner.record_light_repaint(relit, RefreshMode::Fast);
+        }
+        assert_eq!(planner.last_request(), Some(relit));
+        assert_eq!(
+            planner.mode_for_gray_frame(relit, false),
+            RefreshMode::FastClean
+        );
+        // A clean that did run starts the count over.
+        planner.record_light_repaint(relit, RefreshMode::FastClean);
+        assert_eq!(planner.mode_for_gray_frame(relit, false), RefreshMode::Fast);
+        // A hub over a picture page repaints its rows fast too.
+        planner.record_render_showing(shown, RefreshMode::Full, true);
+        assert_eq!(planner.mode_for_frame(relit, true), RefreshMode::Full);
+        assert_eq!(planner.mode_for_light_repaint(relit), RefreshMode::Fast);
+        planner.record_light_repaint(relit, RefreshMode::Fast);
+        assert!(planner.last_showed_picture());
+    }
+
     #[test]
     fn a_gray_page_after_a_picture_page_takes_a_normal_turn() {
         let mut planner = RefreshPlanner::new();
@@ -18629,6 +18798,111 @@ mod tests {
         let mut home = state;
         home.view = AppView::Home;
         assert_eq!(step(home, false, true), home);
+    }
+
+    /// The hub's minus and plus move one track step, finer than the Settings
+    /// rows, and hold their repaint as a Settings step does.
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn hub_light_steps_move_one_track_step_and_hold_their_repaint() {
+        use touch::UiAction;
+        let event = |action| InputEvent::Touch {
+            action,
+            frame_epoch: 0,
+        };
+        let step = |warmth, up| UiAction::StepFrontlight { warmth, up };
+        let mut hub = ReaderState::boot()
+            .with_frontlight_available(true)
+            .set_frontlight(50, 50);
+        hub.input_model = UiInputModel::TouchFirst;
+        hub.view = AppView::Reading;
+        hub.reading_overlay = ReadingOverlay::TouchHub;
+        assert!(hub.touch_hub_light_eligible());
+        assert!(hub.touch_step_repaint_surface());
+
+        let brighter = touch_action(hub, step(false, true));
+        assert_eq!(brighter.frontlight_brightness, 60);
+        assert_eq!(brighter.frontlight_warmth, 50);
+        assert!(touch_step_defers_repaint(
+            event(step(false, true)),
+            &hub,
+            &brighter
+        ));
+        let cooler = touch_action(hub, step(true, false));
+        assert_eq!(
+            (cooler.frontlight_brightness, cooler.frontlight_warmth),
+            (50, 40)
+        );
+        assert!(touch_step_defers_repaint(
+            event(step(true, false)),
+            &hub,
+            &cooler
+        ));
+
+        // A saved value can sit between steps. Minus and plus move it to
+        // the nearest track step.
+        let odd = hub.set_frontlight(37, 98);
+        assert_eq!(
+            touch_action(odd, step(false, true)).frontlight_brightness,
+            40
+        );
+        assert_eq!(
+            touch_action(odd, step(false, false)).frontlight_brightness,
+            30
+        );
+        assert_eq!(touch_action(odd, step(true, true)).frontlight_warmth, 100);
+        assert_eq!(touch_action(odd, step(true, false)).frontlight_warmth, 90);
+
+        // Each end refuses the step past it, and a refused step owes nothing.
+        let ends = hub.set_frontlight(100, 0);
+        assert_eq!(touch_action(ends, step(false, true)), ends);
+        assert_eq!(touch_action(ends, step(true, false)), ends);
+        assert!(!touch_step_defers_repaint(
+            event(step(false, true)),
+            &ends,
+            &ends
+        ));
+
+        // Minus takes brightness to off, and plus brings it back.
+        let low = hub.set_frontlight(LIGHT_BUTTON_STEP, 50);
+        let off = touch_action(low, step(false, false));
+        assert_eq!(off.frontlight_brightness, 0);
+        assert_eq!(off.frontlight_saved_brightness, LIGHT_BUTTON_STEP);
+        assert_eq!(touch_action(off, step(false, false)), off);
+        assert_eq!(
+            touch_action(off, step(false, true)).frontlight_brightness,
+            LIGHT_BUTTON_STEP
+        );
+
+        // Without a light, or with the Type sheet up, nothing steps.
+        let dark = hub.with_frontlight_available(false);
+        assert!(!dark.touch_hub_light_eligible());
+        assert_eq!(touch_action(dark, step(false, true)), dark);
+        let mut sheet = hub;
+        sheet.reading_overlay = ReadingOverlay::TouchTypeSheet;
+        assert!(!sheet.touch_hub_light_eligible());
+        assert_eq!(touch_action(sheet, step(false, true)), sheet);
+        let mut bare = hub;
+        bare.reading_overlay = ReadingOverlay::None;
+        assert!(!bare.touch_step_repaint_surface());
+
+        for (current, up, expected) in [
+            (0, true, Some(10)),
+            (0, false, None),
+            (9, false, Some(0)),
+            (10, false, Some(0)),
+            (11, false, Some(10)),
+            (96, true, Some(100)),
+            (100, true, None),
+            (100, false, Some(90)),
+            (250, true, None),
+        ] {
+            assert_eq!(
+                light_track_neighbor(current, up),
+                expected,
+                "{current} {up}"
+            );
+        }
     }
 
     #[cfg(feature = "touch-ui")]
