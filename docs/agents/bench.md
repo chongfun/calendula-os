@@ -818,7 +818,8 @@ tools/bench/remote.py start --port /dev/cu.usbmodemXXXX --uart-bridge
 Do not run `tools/build-release.sh` to package this image, as it rebuilds
 without `bench-selftest`. For the X4 Pro, build with `--features
 x4-pro,bench-selftest`, package with `--flash-size 16mb --partition-table
-partitions-x4-pro.csv`, flash to `0x10000`, and omit `--uart-bridge`.
+partitions-x4-pro.csv`, flash with `--flash-size 16MB 0x10000`, and omit
+`--uart-bridge`.
 
 `start` opens the port and keeps it open in a background session, because
 each shell call is its own process and the port would otherwise be opened

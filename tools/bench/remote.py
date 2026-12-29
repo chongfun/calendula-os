@@ -69,6 +69,10 @@ class RemoteError(Exception):
     """The device did not give a usable answer."""
 
 
+class FatalRemoteError(RemoteError):
+    """An error retrying on the same port cannot recover from."""
+
+
 def parse_reply(line: str) -> dict[str, Any] | None:
     """Parse one `remote:` line into its fields, or None for any other line."""
     text = line.strip()
@@ -300,9 +304,9 @@ class Link:
             try:
                 chunk = os.read(self.fd, 65536)
             except OSError as err:
-                raise RemoteError(f"the port closed ({err})") from err
+                raise FatalRemoteError(f"the port closed ({err})") from err
             if not chunk:
-                raise RemoteError("the port closed (device asleep, reset or unplugged?)")
+                raise FatalRemoteError("the port closed (device asleep, reset or unplugged?)")
             self._buffer += chunk
 
     def drain(self, seconds: float = 0.0) -> None:
@@ -315,7 +319,7 @@ class Link:
         if reply is not None and reply.get("event") == "ready":
             self.restarted = True
             if reply.get("proto") != PROTOCOL_VERSION:
-                raise RemoteError(
+                raise FatalRemoteError(
                     f"the firmware speaks remote protocol {reply.get('proto')}, "
                     f"this tool speaks {PROTOCOL_VERSION}"
                 )
@@ -333,9 +337,13 @@ class Link:
 
     def send(self, request: dict[str, Any]) -> dict[str, Any]:
         """Send one command and return its reply, with a frame when it asked for one."""
-        self.seq = self.seq % 65_535 + 1
-        seq = self.seq
-        line = command_line(seq, request)
+        next_seq = self.seq % 65_535 + 1
+        line = command_line(next_seq, request)
+        # Process already-buffered or readable lines (such as a `remote: ready`
+        # read alongside the previous reply) before sending the next command.
+        self.drain()
+        self.seq = next_seq
+        seq = next_seq
         frame = FrameCollector(seq) if request["op"] == "fb" else None
         # A restart since the last command is news, not a failure: the
         # device is back at its boot screen and this command still runs.
@@ -343,7 +351,7 @@ class Link:
         try:
             os.write(self.fd, line.encode())
         except OSError as err:
-            raise RemoteError(f"the port closed ({err})") from err
+            raise FatalRemoteError(f"the port closed ({err})") from err
         for text in self.lines(time.monotonic() + reply_budget(request)):
             if frame is not None and frame.feed(text):
                 continue
@@ -415,13 +423,18 @@ def wait_until_ready(link: Link, timeout: float) -> dict[str, Any]:
     while True:
         try:
             return link.send({"op": "state"})
+        except FatalRemoteError:
+            raise
         except RemoteError as err:
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise RemoteError(
                     f"the device did not answer within {timeout:.0f} s. Is it a bench build "
                     f"with BENCH_SCENARIO=remote, and awake? A reTerminal Sticky needs "
                     f"--uart-bridge. ({err})"
                 ) from err
+            if not link.restarted:
+                time.sleep(min(0.1, remaining))
 
 
 def handle(link: Link, request: dict[str, Any]) -> dict[str, Any]:
@@ -451,6 +464,8 @@ def serve(link: Link, listener: socket.socket, keepalive: float | None) -> None:
     """The session loop: one client request at a time, the log drained between them."""
     last_command = time.monotonic()
     while True:
+        if b"\n" in link._buffer:
+            link.drain()
         ready, _, _ = select.select([listener, link.fd], [], [], 1.0)
         if link.fd in ready:
             link.drain()
@@ -483,8 +498,14 @@ def serve(link: Link, listener: socket.socket, keepalive: float | None) -> None:
         elif keepalive is not None and time.monotonic() - last_command >= keepalive:
             # Push the firmware's idle sleep out while an agent thinks. A
             # device that has gone anyway shows up on the next real command.
+            # Preserve `restarted` so the caller still learns about a reboot.
+            restarted_before = link.restarted
             with contextlib.suppress(RemoteError):
-                link.send({"op": "ping"})
+                reply = link.send({"op": "ping"})
+                if reply.get("restarted"):
+                    link.restarted = True
+            if restarted_before:
+                link.restarted = True
             last_command = time.monotonic()
 
 

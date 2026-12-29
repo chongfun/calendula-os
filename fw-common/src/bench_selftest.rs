@@ -2027,22 +2027,55 @@ fn plan_hold(kind: HeldKey, key: Button, ms: u16, confirm_power_hold_ms: u64) ->
     }
 }
 
+async fn finish_hold_settle<
+    W: core::future::Future<Output = bool>,
+    P: core::future::Future<Output = ()>,
+>(
+    had_prior_settle: bool,
+    timeout_ms: u64,
+    mut now_ms: impl FnMut() -> u64,
+    mut wait_one_settle: impl FnMut(u64) -> W,
+    mut sleep_poll: impl FnMut() -> P,
+) -> bool {
+    let deadline = now_ms().saturating_add(timeout_ms);
+    let mut settled = had_prior_settle;
+    let remaining = deadline.saturating_sub(now_ms());
+    if wait_one_settle(remaining).await {
+        settled = true;
+        while app_busy() {
+            if now_ms() >= deadline {
+                return false;
+            }
+            if SETTLED.signaled() {
+                SETTLED.reset();
+                continue;
+            }
+            sleep_poll().await;
+        }
+    }
+    settled && !app_busy()
+}
+
 async fn remote_hold_armed<
     D: core::future::Future<Output = ()>,
     S: core::future::Future<Output = bool>,
-    R: core::future::Future<Output = ()>,
+    R: core::future::Future<Output = bool>,
+    H: core::future::Future<Output = bool>,
 >(
-    kind: HeldKey,
-    key: Button,
-    ms: u16,
-    confirm_power_hold_ms: u64,
+    plan: HoldPlan,
     wait_ms: impl FnOnce(u64) -> D,
     wait_settled: impl FnOnce() -> S,
     repeat_loop: impl FnOnce() -> R,
+    finish_hold: impl FnOnce(bool) -> H,
 ) -> RemoteOutcome {
-    match plan_hold(kind, key, ms, confirm_power_hold_ms) {
+    match plan {
         HoldPlan::PowerNow => {
-            inject_input(key, key, InputEvent::button(key)).await;
+            inject_input(
+                Button::Power,
+                Button::Power,
+                InputEvent::button(Button::Power),
+            )
+            .await;
             RemoteOutcome::Settled(false)
         }
         HoldPlan::ConfirmAsPower { after_ms } => {
@@ -2057,12 +2090,17 @@ async fn remote_hold_armed<
         }
         HoldPlan::ConfirmOnRelease { after_ms } => {
             wait_ms(after_ms).await;
-            inject_input(key, key, InputEvent::button(key)).await;
+            inject_input(
+                Button::Confirm,
+                Button::Confirm,
+                InputEvent::button(Button::Confirm),
+            )
+            .await;
             RemoteOutcome::Settled(wait_settled().await)
         }
         HoldPlan::PressAndRepeat => {
-            repeat_loop().await;
-            RemoteOutcome::Settled(wait_settled().await)
+            let had_prior_settle = repeat_loop().await;
+            RemoteOutcome::Settled(finish_hold(had_prior_settle).await)
         }
     }
 }
@@ -2073,13 +2111,11 @@ async fn remote_hold(key: Button, ms: u16) -> Result<RemoteOutcome, crate::bench
     }
     let kind = held_key();
     let outcome = remote_hold_armed(
-        kind,
-        key,
-        ms,
-        CONFIRM_POWER_HOLD_MS,
+        plan_hold(kind, key, ms, CONFIRM_POWER_HOLD_MS),
         |delay_ms| Timer::after(Duration::from_millis(delay_ms)),
         remote_settled,
         || async {
+            let mut had_prior_settle = false;
             inject_input(key, key, InputEvent::button(key)).await;
             let release = Instant::now() + Duration::from_millis(u64::from(ms));
             loop {
@@ -2091,6 +2127,10 @@ async fn remote_hold(key: Button, ms: u16) -> Result<RemoteOutcome, crate::bench
                 Timer::at(repeat).await;
                 match kind {
                     HeldKey::Presses | HeldKey::PressesWithConfirmPower => {
+                        if SETTLED.signaled() {
+                            had_prior_settle = true;
+                            SETTLED.reset();
+                        }
                         inject_input(key, key, InputEvent::button(key)).await
                     }
                     HeldKey::RepeatEvents => {
@@ -2098,6 +2138,10 @@ async fn remote_hold(key: Button, ms: u16) -> Result<RemoteOutcome, crate::bench
                             matches!(current_view(), Some(AppView::Library | AppView::Chapters));
                         if matches!(key, Button::Back | Button::Confirm) && !in_list {
                             continue;
+                        }
+                        if SETTLED.signaled() {
+                            had_prior_settle = true;
+                            SETTLED.reset();
                         }
                         let event = InputEvent::ButtonRepeat {
                             button: key,
@@ -2107,6 +2151,22 @@ async fn remote_hold(key: Button, ms: u16) -> Result<RemoteOutcome, crate::bench
                     }
                 }
             }
+            had_prior_settle
+        },
+        |had_prior_settle| {
+            finish_hold_settle(
+                had_prior_settle,
+                REMOTE_SETTLE_MS,
+                || Instant::now().as_millis(),
+                |timeout_ms| async move {
+                    SETTLED
+                        .wait()
+                        .with_timeout(Duration::from_millis(timeout_ms))
+                        .await
+                        .is_ok()
+                },
+                || Timer::after(Duration::from_millis(REMOTE_IDLE_POLL_MS)),
+            )
         },
     )
     .await;
@@ -2727,16 +2787,21 @@ mod tests {
         assert!(INPUT_EVENTS.try_receive().is_err());
 
         let hold_outcome = embassy_futures::block_on(remote_hold_armed(
-            HeldKey::Presses,
-            Button::Power,
-            1_000,
-            CONFIRM_POWER_HOLD_MS,
+            plan_hold(
+                HeldKey::Presses,
+                Button::Power,
+                1_000,
+                CONFIRM_POWER_HOLD_MS,
+            ),
             |_| core::future::ready(()),
             || async {
                 panic!("hold power must not wait for settle");
             },
             || async {
                 panic!("hold power must not repeat");
+            },
+            |_| async {
+                panic!("hold power must not wait for repeat settle");
             },
         ));
         assert!(matches!(hold_outcome, RemoteOutcome::Settled(false)));
@@ -2752,10 +2817,12 @@ mod tests {
 
         let waited = Cell::new(0u64);
         let short = embassy_futures::block_on(remote_hold_armed(
-            HeldKey::PressesWithConfirmPower,
-            Button::Confirm,
-            100,
-            CONFIRM_POWER_HOLD_MS,
+            plan_hold(
+                HeldKey::PressesWithConfirmPower,
+                Button::Confirm,
+                100,
+                CONFIRM_POWER_HOLD_MS,
+            ),
             |ms| {
                 waited.set(ms);
                 core::future::ready(())
@@ -2763,6 +2830,9 @@ mod tests {
             || core::future::ready(true),
             || async {
                 panic!("sticky confirm must not use repeat loop");
+            },
+            |_| async {
+                panic!("sticky confirm must not use finish_hold");
             },
         ));
         assert!(matches!(short, RemoteOutcome::Settled(true)));
@@ -2774,10 +2844,12 @@ mod tests {
         assert!(INPUT_EVENTS.try_receive().is_err());
 
         let long = embassy_futures::block_on(remote_hold_armed(
-            HeldKey::PressesWithConfirmPower,
-            Button::Confirm,
-            900,
-            CONFIRM_POWER_HOLD_MS,
+            plan_hold(
+                HeldKey::PressesWithConfirmPower,
+                Button::Confirm,
+                900,
+                CONFIRM_POWER_HOLD_MS,
+            ),
             |ms| {
                 waited.set(ms);
                 core::future::ready(())
@@ -2788,6 +2860,9 @@ mod tests {
             || async {
                 panic!("sticky confirm must not use repeat loop");
             },
+            |_| async {
+                panic!("power hold must not use finish_hold");
+            },
         ));
         assert!(matches!(long, RemoteOutcome::Settled(false)));
         assert_eq!(waited.get(), CONFIRM_POWER_HOLD_MS);
@@ -2796,5 +2871,48 @@ mod tests {
             InputEvent::button(Button::Power)
         );
         assert!(INPUT_EVENTS.try_receive().is_err());
+    }
+
+    #[test]
+    fn hold_completion_waits_for_final_repeat_and_times_out_while_busy() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_state(AppView::Reading);
+
+        let now = Cell::new(0u64);
+        let polls = Cell::new(0u8);
+        note_app_busy(true);
+        let settled = embassy_futures::block_on(finish_hold_settle(
+            false,
+            100,
+            || now.get(),
+            |_| core::future::ready(true),
+            || {
+                let count = polls.get() + 1;
+                polls.set(count);
+                now.set(now.get() + 20);
+                if count == 2 {
+                    note_app_busy(false);
+                }
+                core::future::ready(())
+            },
+        ));
+        assert!(settled);
+        assert_eq!(polls.get(), 2);
+
+        // Even with a prior settle, staying busy past the deadline returns false.
+        now.set(0);
+        note_app_busy(true);
+        let timed_out = embassy_futures::block_on(finish_hold_settle(
+            true,
+            40,
+            || now.get(),
+            |_| core::future::ready(true),
+            || {
+                now.set(now.get() + 20);
+                core::future::ready(())
+            },
+        ));
+        assert!(!timed_out);
+        assert_eq!(now.get(), 40);
     }
 }

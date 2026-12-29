@@ -322,6 +322,28 @@ class LinkExchange(unittest.TestCase):
         with self.assertRaisesRegex(remote.RemoteError, "restarted"):
             device.link().send({"op": "key", "name": "next"})
 
+    def test_a_buffered_restart_is_handled_before_sending_the_next_command(self) -> None:
+        device = self.device(
+            lambda line: [f"remote: seq={seq_of(line)} ok=1 verb=key settled=1 {STATE}"]
+        )
+        link = device.link()
+        # Simulate a `remote: ready` read alongside the previous reply and left in _buffer.
+        link._buffer = b"remote: ready proto=1 view=home\n"
+        reply = link.send({"op": "key", "name": "next"})
+        self.assertEqual((reply["ok"], reply.get("restarted")), (1, 1))
+        self.assertEqual(device.received, ["@1 key next"])
+
+    def test_wait_until_ready_fails_fast_on_closed_port_and_proto_mismatch(self) -> None:
+        closed = self.device(lambda _line: [])
+        closed_link = closed.link()
+        closed.device.shutdown(socket.SHUT_RDWR)
+        with self.assertRaisesRegex(remote.FatalRemoteError, "port closed"):
+            remote.wait_until_ready(closed_link, 5.0)
+
+        mismatch = self.device(lambda _line: ["remote: ready proto=2 view=home"])
+        with self.assertRaisesRegex(remote.FatalRemoteError, "protocol 2"):
+            remote.wait_until_ready(mismatch.link(), 5.0)
+
     def test_a_restart_between_commands_is_reported_once(self) -> None:
         device = self.device(lambda line: [f"remote: seq={seq_of(line)} ok=1 verb=state {STATE}"])
         link = device.link()
@@ -569,6 +591,35 @@ class Session(unittest.TestCase):
             server.join(timeout=5)
             listener.close()
         self.assertEqual(after["ok"], 1)
+        self.assertEqual(stopped, {"ok": 1, "stopped": True})
+        self.assertFalse(server.is_alive())
+
+    def test_keepalive_preserves_restart_flag_for_next_command(self) -> None:
+        pinged = threading.Event()
+
+        def script(line: str) -> list[str]:
+            seq = seq_of(line)
+            if " ping" in line:
+                pinged.set()
+            return [f"remote: seq={seq} ok=1 verb=state {STATE}"]
+
+        device = FakeDevice(script)
+        self.addCleanup(device.close)
+        link = device.link()
+        link.restarted = True
+        with tempfile.TemporaryDirectory() as tmp:
+            session = Path(tmp)
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener.bind(str(session / "ctl.sock"))
+            listener.listen(4)
+            server = threading.Thread(target=remote.serve, args=(link, listener, 0.0), daemon=True)
+            server.start()
+            self.assertTrue(pinged.wait(timeout=3))
+            reply = remote._request(session, {"op": "state"})
+            stopped = remote._request(session, {"op": "stop"})
+            server.join(timeout=5)
+            listener.close()
+        self.assertEqual((reply["ok"], reply.get("restarted")), (1, 1))
         self.assertEqual(stopped, {"ok": 1, "stopped": True})
         self.assertFalse(server.is_alive())
 

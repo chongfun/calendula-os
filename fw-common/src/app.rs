@@ -189,7 +189,10 @@ async fn run_inner(
             chapter_touch_fence.is_active(),
         );
         #[cfg(feature = "bench-selftest")]
-        crate::bench_selftest::note_app_busy(!nothing_in_flight);
+        crate::bench_selftest::note_app_busy(bench_app_busy(
+            nothing_in_flight,
+            !state.library_browse.is_idle(),
+        ));
 
         // Every event has been handled: if the reader is on a settled page
         // with nothing in flight, let the display task draw the next one.
@@ -1314,6 +1317,11 @@ fn app_nothing_in_flight(
         && !chapter_fence_active
 }
 
+#[cfg(any(test, feature = "bench-selftest"))]
+const fn bench_app_busy(nothing_in_flight: bool, library_browse_pending: bool) -> bool {
+    !nothing_in_flight || library_browse_pending
+}
+
 impl ChapterTouchFence {
     const fn is_active(&self) -> bool {
         self.pending_request.is_some()
@@ -1455,6 +1463,33 @@ fn pending_chapter_list_keeps_app_busy_until_loaded() {
         false,
         fence.is_active(),
     ));
+}
+
+#[cfg(test)]
+#[test]
+fn pending_library_pick_keeps_bench_busy_until_idle() {
+    use app_core::LibraryBrowse;
+
+    let rescanning = LibraryBrowse::Choosing {
+        index: 2,
+        request_id: 7,
+        browse_epoch: 1,
+        rescanning: true,
+    };
+    let choosing = LibraryBrowse::Choosing {
+        index: 2,
+        request_id: 8,
+        browse_epoch: 1,
+        rescanning: false,
+    };
+    let leaving = LibraryBrowse::Leaving {
+        request_id: 9,
+        browse_epoch: 1,
+    };
+    assert!(bench_app_busy(true, !rescanning.is_idle()));
+    assert!(bench_app_busy(true, !choosing.is_idle()));
+    assert!(bench_app_busy(true, !leaving.is_idle()));
+    assert!(!bench_app_busy(true, !LibraryBrowse::Idle.is_idle()));
 }
 
 #[cfg(test)]
