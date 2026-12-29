@@ -136,11 +136,23 @@ pub enum Listing {
     Font,
 }
 
-/// How a change ended. A refusal carries what the browser shows for it.
-pub type Outcome = Result<(), &'static str>;
+/// How a change ended. `Pending` means the checked pack is saved on the card
+/// and the final rename will finish at the next start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Done,
+    Pending(&'static str),
+    Failed(&'static str),
+}
+
+impl Outcome {
+    pub const fn is_done(self) -> bool {
+        matches!(self, Self::Done)
+    }
+}
 
 /// The refusal with nothing more useful to say.
-pub const FAILED: Outcome = Err("failed");
+pub const FAILED: Outcome = Outcome::Failed("failed");
 
 /// The answer to [`UploadCommand::List`]: `None` when there is no list to
 /// read, or the card did not answer.

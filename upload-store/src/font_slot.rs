@@ -48,6 +48,21 @@ pub enum FontError {
     NotAPack,
 }
 
+/// Where a checked font pack landed after [`FontUpload::install`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallStatus {
+    /// The pack is now `CUSTOM.FNT`.
+    Installed,
+    /// The checked pack is saved as `CUSTOM.NEW`; the final rename did not
+    /// finish on the card and will complete at the next start.
+    Pending,
+}
+
+impl InstallStatus {
+    /// What the browser shows beside the file when the swap waits for restart.
+    pub const PENDING_NOTE: &'static str = "saved, will finish on restart";
+}
+
 impl FontError {
     /// What the browser shows beside the file.
     pub fn reason(self) -> &'static str {
@@ -123,8 +138,10 @@ where
 
     /// Check the pack and make it the reader's custom font from the next
     /// start. On any refusal the scratch file goes and the installed font
-    /// stays.
-    pub fn install(self, root: &Dir<'_, D, T, MD, MF, MV>) -> Result<(), FontError> {
+    /// stays. Once the checked pack is moved to `CUSTOM.NEW`, a failed final
+    /// rename returns [`InstallStatus::Pending`] because recovery will finish
+    /// it on the next start.
+    pub fn install(self, root: &Dir<'_, D, T, MD, MF, MV>) -> Result<InstallStatus, FontError> {
         let Self {
             fonts,
             file,
@@ -152,7 +169,11 @@ where
             .move_file_in_dir(SCRATCH, &fonts, READY)
             .map_err(|_| FontError::Card)?;
         drop(fonts);
-        settle(root)
+        match settle(root) {
+            Ok(()) => Ok(InstallStatus::Installed),
+            Err(FontError::Card) => Ok(InstallStatus::Pending),
+            Err(other) => Err(other),
+        }
     }
 }
 

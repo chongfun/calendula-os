@@ -269,7 +269,10 @@ the old font in place. A font change does not touch the catalog. The reader
 picks it up when it restarts. Packs under other names are not listed on the
 page or changed by it. `storage::book_build::scan_font_packs` finishes a swap
 before it lists the packs. While the card refuses that, the list counts as not
-read whole, so a chosen typeface is held and not dropped.
+read whole, so a chosen typeface is held and not dropped. If the final rename
+fails after `CUSTOM.NEW` is written, `POST /font` answers `202` rather than
+failing, and `POST /font-delete` carries a retry token in the same delete
+cache as `/delete`.
 
 The list is a text file, `/READER/SHELF.TXT`
 (`upload_store::shelf_list`). The display task writes it from the catalog

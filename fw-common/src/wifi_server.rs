@@ -368,22 +368,23 @@ pub const UPLOAD_PAGE: &str = concat!(
     r##"const r=await fetch(base+path);if(r.ok)text=await r.text();}"##,
     r##"catch(e){}if(text===null)await pause()}return text}"##,
     // The one custom font, as `size|name`. A file the reader cannot use has
-    // no name, and is shown so that it can be removed.
-    r##"let installed='';"##,
+    // no name, and is shown so that it can be removed. Returns `null` when
+    // the card did not answer, `''` when the slot is empty, or the label.
     r##"async function loadFont(){const text=await read('/fonts');"##,
-    r##"font.textContent='';installed='';"##,
-    r##"if(text===null){font.appendChild(row('the card did not answer'));return}"##,
-    r##"if(!text){font.appendChild(row('none added'));return}"##,
-    r##"installed=text.slice(text.indexOf('|')+1)||'a file the reader cannot use';"##,
-    r##"const li=row(installed);const b=document.createElement('button');"##,
+    r##"font.textContent='';"##,
+    r##"if(text===null){font.appendChild(row('the card did not answer'));return null}"##,
+    r##"if(!text){font.appendChild(row('none added'));return ''}"##,
+    r##"const name=text.slice(text.indexOf('|')+1)||'a file the reader cannot use';"##,
+    r##"const li=row(name);const b=document.createElement('button');"##,
     r##"b.type='button';b.className='del';b.textContent='remove';b.onclick=()=>{"##,
-    r##"if(!confirm('Remove '+installed+' from the card?'))return;"##,
-    r##"b.disabled=true;later(async()=>{let ok=false;"##,
-    r##"for(let i=0;i<10;i++){try{"##,
-    r##"ok=(await fetch(base+'/font-delete',{method:'POST'})).ok;break}"##,
-    r##"catch(e){await pause()}}"##,
+    r##"if(!confirm('Remove '+name+' from the card?'))return;"##,
+    r##"b.disabled=true;const token=Math.floor(Math.random()*1e9)+1;"##,
+    r##"later(async()=>{let ok=false;const end=Date.now()+25000;"##,
+    r##"for(let i=0;i<10&&Date.now()<end;i++){try{"##,
+    r##"ok=(await fetch(base+'/font-delete?token='+token,{method:'POST'})).ok;break}"##,
+    r##"catch(e){if(i<9&&Date.now()<end)await pause()}}"##,
     r##"if(ok)later(loadFont);else{b.disabled=false;note(li,dash+'not removed')}})};"##,
-    r##"li.appendChild(b);font.appendChild(li)}"##,
+    r##"li.appendChild(b);font.appendChild(li);return name}"##,
     r##"async function load(){const text=await read('/list');"##,
     r##"if(text===null){shelf.textContent='';"##,
     r##"shelf.appendChild(row('— the card did not answer —'));return}"##,
@@ -422,7 +423,6 @@ pub const UPLOAD_PAGE: &str = concat!(
     r##"let sending=0;"##,
     r##"function send(files){for(const f of [...files]){"##,
     r##"const pack=/\.fnt$/i.test(f.name);"##,
-    r##"if(pack&&installed&&!confirm('Replace '+installed+' with '+f.name+'?'))continue;"##,
     r##"sending++;const li=row(f.name);const bar=document.createElement('progress');"##,
     r##"bar.max=1;bar.value=0;li.appendChild(bar);queue.appendChild(li);"##,
     // The reader listens again only after it has closed the last connection,
@@ -430,14 +430,20 @@ pub const UPLOAD_PAGE: &str = concat!(
     // answer and no byte sent is that refusal, and is tried again; anything
     // else is not, though a resend would be safe: a cut-off book is
     // discarded, and one stored but unanswered is replaced by its own bytes.
-    r##"later(()=>new Promise(done=>{let tries=0;function go(){"##,
+    r##"later(async()=>{try{"##,
+    r##"if(pack){const cur=await loadFont();"##,
+    r##"if(cur===null){bar.remove();note(li,dash+'the card did not answer');return}"##,
+    r##"if(cur&&!confirm('Replace '+cur+' with '+f.name+'?')){li.remove();return}"##,
+    r##"await pause()}"##,
+    r##"await new Promise(done=>{let tries=0;function go(){"##,
     r##"const xhr=new XMLHttpRequest();let sent=false;"##,
     r##"xhr.open('POST',base+(pack?'/font':'/upload')+'?name='+encodeURIComponent(f.name));"##,
     r##"xhr.upload.onprogress=e=>{if(e.loaded>0)sent=true;"##,
     r##"if(e.lengthComputable)bar.value=e.loaded/e.total};"##,
     r##"xhr.onloadend=()=>{if(xhr.status===0&&!sent&&++tries<10){setTimeout(go,800);return}"##,
     r##"bar.remove();note(li,xhr.status===200?' ✓':dash+(xhr.responseText||'failed'));"##,
-    r##"done();if(!--sending){later(load);later(loadFont)}};xhr.send(f)}go()}))}}"##,
+    r##"done()};xhr.send(f)}go()})}"##,
+    r##"finally{if(!--sending){later(load);later(loadFont)}}})}}"##,
     r##"drop.onclick=()=>input.click();"##,
     // Cleared once read, so picking the same file again (a retry after a
     // failure) is a change the browser reports.
@@ -755,13 +761,8 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
                 b"/fonts" => Some(Listing::Font),
                 _ => None,
             };
-            let file_change = match route {
-                b"/font" if is_post => Some(FileChange::InstallFont {
-                    len: u32::try_from(content_length).unwrap_or(u32::MAX),
-                }),
-                b"/font-delete" if is_post => Some(FileChange::RemoveFont),
-                _ => None,
-            };
+            let is_font_install = is_post && route == b"/font";
+            let is_font_delete = is_post && route == b"/font-delete";
             let is_delete = is_post && route == b"/delete";
 
             if let Some(what) = listing {
@@ -769,28 +770,62 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
                     let _ = write_http_response(&mut socket, "503 Service Unavailable", "no list")
                         .await;
                 }
-            } else if let Some(change) = file_change {
+            } else if is_font_install {
                 ensure_upload_session(&mut browser_activity).await;
-                let command = UploadCommand::File(change);
-                let outcome = if change.has_body() {
-                    stream_body(
-                        &mut socket,
-                        request_buf,
-                        body_start..filled,
-                        content_length,
-                        command,
-                        &mut pool,
-                        &mut browser_activity,
-                        hooks,
-                    )
-                    .await
-                } else {
-                    UPLOAD_BEGINS.send(command).await;
-                    change_outcome(&mut pool).await
-                };
+                let command = UploadCommand::File(FileChange::InstallFont {
+                    len: u32::try_from(content_length).unwrap_or(u32::MAX),
+                });
+                let outcome = stream_body(
+                    &mut socket,
+                    request_buf,
+                    body_start..filled,
+                    content_length,
+                    command,
+                    &mut pool,
+                    &mut browser_activity,
+                    hooks,
+                )
+                .await;
                 let (status, body) = match outcome {
-                    Ok(()) => ("200 OK", "done"),
-                    Err(reason) => ("422 Unprocessable Content", reason),
+                    upload::Outcome::Done => ("200 OK", "done"),
+                    upload::Outcome::Pending(note) => ("202 Accepted", note),
+                    upload::Outcome::Failed(reason) => ("422 Unprocessable Content", reason),
+                };
+                let _ = write_http_response(&mut socket, status, body).await;
+            } else if is_font_delete {
+                let token = proto::upload::parse_u32_param(path, b"token");
+                let font_key = font_delete_key();
+                let arrival_ms = Instant::now().as_millis();
+                let (status, body) = if token
+                    .is_some_and(|t| delete_cache.is_duplicate(&font_key, false, t, arrival_ms))
+                {
+                    // This font removal already completed. Do not repeat it against the
+                    // card, which could remove a replacement installed since.
+                    ("200 OK", "done")
+                } else if token.is_some() && delete_cache.is_full(arrival_ms) {
+                    ("503 Service Unavailable", "capacity exhausted")
+                } else {
+                    ensure_upload_session(&mut browser_activity).await;
+                    UPLOAD_BEGINS
+                        .send(UploadCommand::File(FileChange::RemoveFont))
+                        .await;
+                    match change_outcome(&mut pool).await {
+                        upload::Outcome::Done => {
+                            if let Some(token) = token {
+                                let completed_ms = Instant::now().as_millis();
+                                let _ = delete_cache.record_success(
+                                    font_key,
+                                    false,
+                                    token,
+                                    completed_ms,
+                                    proto::upload::DELETE_TOKEN_RETENTION_MS,
+                                );
+                            }
+                            ("200 OK", "done")
+                        }
+                        upload::Outcome::Pending(note) => ("202 Accepted", note),
+                        upload::Outcome::Failed(reason) => ("422 Unprocessable Content", reason),
+                    }
                 };
                 let _ = write_http_response(&mut socket, status, body).await;
             } else if is_delete {
@@ -831,7 +866,7 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
                                     legacy: None,
                                 }))
                                 .await;
-                            if change_outcome(&mut pool).await.is_ok() {
+                            if change_outcome(&mut pool).await.is_done() {
                                 if let Some(token) = token {
                                     let completed_ms = Instant::now().as_millis();
                                     let _ = delete_cache.record_success(
@@ -890,7 +925,7 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
                     hooks,
                 )
                 .await
-                .is_ok();
+                .is_done();
                 let _ = write_http_response(
                     &mut socket,
                     if ok {
@@ -1435,6 +1470,14 @@ async fn write_portal_page(
     write_all(socket, PORTAL_PAGE_SUFFIX.as_bytes()).await
 }
 
+/// Cache key for `/font-delete` tokens in `DeleteTokenCache`. `CUSTOM.FNT`
+/// cannot collide with book deletions because `valid_short_name` only admits
+/// `.EPU` aliases.
+fn font_delete_key() -> upload::UploadName {
+    upload::UploadName::try_from(proto::font_pack::FONT_PACK_FILE)
+        .expect("CUSTOM.FNT fits in UploadName")
+}
+
 /// Accepts an existing 8.3 catalog open-name verbatim, and only a book's:
 /// see `proto::upload::is_book_alias`. Deletion must not invent or mangle
 /// names, nor reach a directory or any name of a kind the shelf does not
@@ -1677,7 +1720,7 @@ mod tests {
             "read('/list')",
             "read('/fonts')",
             "base+'/delete?name='",
-            "base+'/font-delete'",
+            "base+'/font-delete?token='",
             "'POST',base+(pack?'/font':'/upload')+'?name='",
         ] {
             assert!(UPLOAD_PAGE.contains(made), "{made}");
@@ -1770,5 +1813,28 @@ mod tests {
         let mut activity = None;
         assert!(!admit_request(save_request, token, &mut activity));
         assert!(activity.is_none());
+    }
+
+    #[test]
+    fn font_delete_token_key_is_disjoint_from_books_and_deduplicates_retries() {
+        let key = font_delete_key();
+        assert_eq!(valid_short_name(key.as_bytes()), None);
+
+        let mut cache = proto::upload::DeleteTokenCache::new();
+        let token = 42u32;
+        assert!(!cache.is_duplicate(&key, false, token, 100));
+        cache
+            .record_success(
+                key.clone(),
+                false,
+                token,
+                100,
+                proto::upload::DELETE_TOKEN_RETENTION_MS,
+            )
+            .expect("record font delete");
+        assert!(cache.is_duplicate(&key, false, token, 100 + 1_000));
+        assert!(!cache.is_duplicate(&key, false, token + 1, 100 + 1_000));
+        let book = valid_short_name(b"BOOK01.EPU").expect("book alias");
+        assert!(!cache.is_duplicate(&book, false, token, 100 + 1_000));
     }
 }

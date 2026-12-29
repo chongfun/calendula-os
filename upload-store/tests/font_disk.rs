@@ -9,17 +9,26 @@ use embedded_sdmmc::{
     VolumeManager,
 };
 use proto::font_pack::{FontPackHasher, FONT_PACK_CODEPOINT_COUNT, FONT_PACK_MAGIC};
-use upload_store::font_slot::{self, FontError, FontUpload, MAX_FONT_PACK_BYTES};
+use upload_store::font_slot::{self, FontError, FontUpload, InstallStatus, MAX_FONT_PACK_BYTES};
 
 const BLOCK_BYTES: usize = 512;
 const DISK_BLOCKS: u32 = 32 * 1024;
 const PART_START_BLOCK: u32 = 64;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CutMode {
+    /// Refuse the write without modifying the disk.
+    BeforeWrite,
+    /// Land the cut write on the disk and then report failure (ambiguous write).
+    AfterWrite,
+}
+
 struct RamDisk {
     data: RefCell<Vec<u8>>,
-    /// Writes from this number onward do nothing and report failure, which
+    /// Writes from this number onward fail according to `cut_mode`, which
     /// stands in for a power cut.
     fail_writes_from: RefCell<Option<u32>>,
+    cut_mode: RefCell<CutMode>,
     writes_seen: RefCell<u32>,
 }
 
@@ -46,8 +55,14 @@ impl SharedDisk {
 
     /// Cut the power before the `n`th write from now on.
     fn cut_writes_from(&self, n: Option<u32>) {
+        self.cut_writes_from_mode(n, CutMode::BeforeWrite);
+    }
+
+    /// Cut the power at the `n`th write from now on using `mode`.
+    fn cut_writes_from_mode(&self, n: Option<u32>, mode: CutMode) {
         *self.0.writes_seen.borrow_mut() = 0;
         *self.0.fail_writes_from.borrow_mut() = n;
+        *self.0.cut_mode.borrow_mut() = mode;
     }
 
     fn writes_seen(&self) -> u32 {
@@ -84,21 +99,31 @@ impl BlockDevice for RamDisk {
     }
 
     fn write(&self, blocks: &[Block], start: BlockIdx) -> Result<(), DiskError> {
+        let mut fail = false;
+        let mut skip_copy = false;
         {
             let mut seen = self.writes_seen.borrow_mut();
             *seen += 1;
             if let Some(from) = *self.fail_writes_from.borrow() {
                 if *seen >= from {
-                    return Err(DiskError);
+                    fail = true;
+                    skip_copy = *self.cut_mode.borrow() == CutMode::BeforeWrite || *seen > from;
                 }
             }
+        }
+        if skip_copy {
+            return Err(DiskError);
         }
         let mut data = self.data.borrow_mut();
         for (i, block) in blocks.iter().enumerate() {
             let at = (start.0 as usize + i) * BLOCK_BYTES;
             data[at..at + BLOCK_BYTES].copy_from_slice(&block[..]);
         }
-        Ok(())
+        if fail {
+            Err(DiskError)
+        } else {
+            Ok(())
+        }
     }
 
     fn num_blocks(&self) -> Result<BlockCount, DiskError> {
@@ -147,6 +172,7 @@ fn new_card() -> SharedDisk {
     SharedDisk(Rc::new(RamDisk {
         data: RefCell::new(format_disk()),
         fail_writes_from: RefCell::new(None),
+        cut_mode: RefCell::new(CutMode::BeforeWrite),
         writes_seen: RefCell::new(0),
     }))
 }
@@ -201,7 +227,7 @@ fn pack(name: &str, len: usize) -> Vec<u8> {
     out
 }
 
-fn upload(root: &Dir<'_>, bytes: &[u8], promised: u32) -> Result<(), FontError> {
+fn upload(root: &Dir<'_>, bytes: &[u8], promised: u32) -> Result<InstallStatus, FontError> {
     let mut upload = FontUpload::begin(root, promised)?;
     for chunk in bytes.chunks(4096) {
         if let Err(error) = upload.write(chunk) {
@@ -212,7 +238,7 @@ fn upload(root: &Dir<'_>, bytes: &[u8], promised: u32) -> Result<(), FontError> 
     upload.install(root)
 }
 
-fn install(root: &Dir<'_>, bytes: &[u8]) -> Result<(), FontError> {
+fn install(root: &Dir<'_>, bytes: &[u8]) -> Result<InstallStatus, FontError> {
     upload(root, bytes, bytes.len() as u32)
 }
 
@@ -259,12 +285,12 @@ fn a_pack_is_installed_listed_replaced_and_removed() {
     font_slot::remove(&root).expect("nothing to remove");
 
     let first = pack("Gentium", LEN);
-    install(&root, &first).expect("install");
+    assert_eq!(install(&root, &first), Ok(InstallStatus::Installed));
     assert_eq!(installed(&root), Some(first));
     assert_eq!(listing(&root), format!("{LEN}|Gentium"));
 
     let second = pack("Vollkorn", LEN + 700);
-    install(&root, &second).expect("replace");
+    assert_eq!(install(&root, &second), Ok(InstallStatus::Installed));
     assert_eq!(installed(&root), Some(second));
     assert_eq!(names(&root), ["CUSTOM.FNT"]);
 
@@ -311,7 +337,8 @@ fn a_bad_pack_is_refused_and_the_installed_one_stays() {
     assert_eq!(names(&root), ["CUSTOM.FNT"]);
 }
 
-/// Whatever write the power goes at, the next start finds one whole font: the
+/// Whatever write the power goes at (before the write lands, or after it
+/// lands while reporting failure), the next start finds one whole font: the
 /// old one, or the new one.
 #[test]
 fn a_replacement_survives_a_cut_at_every_write() {
@@ -321,45 +348,177 @@ fn a_replacement_survives_a_cut_at_every_write() {
         let disk = new_card();
         let mgr = open_mgr(disk.clone());
         let (root, _books) = open_dirs(&mgr);
-        install(&root, &old).expect("install");
+        assert_eq!(install(&root, &old), Ok(InstallStatus::Installed));
         disk.image()
     };
 
-    let mut olds = 0;
-    let mut news = 0;
+    for mode in [CutMode::BeforeWrite, CutMode::AfterWrite] {
+        let mut olds = 0;
+        let mut news = 0;
+        let mut pending = 0;
+        for cut in 1.. {
+            let disk = new_card();
+            disk.0.data.borrow_mut().copy_from_slice(&start);
+            disk.cut_writes_from_mode(Some(cut), mode);
+            let outcome = {
+                let mgr = open_mgr(disk.clone());
+                let (root, _books) = open_dirs(&mgr);
+                install(&root, &new)
+            };
+            if outcome == Ok(InstallStatus::Pending) {
+                pending += 1;
+            }
+            let finished = disk.writes_seen() < cut;
+            disk.cut_writes_from(None);
+
+            let mgr = open_mgr(disk.clone());
+            let (root, _books) = open_dirs(&mgr);
+            font_slot::settle(&root).expect("settle");
+            let found =
+                installed(&root).unwrap_or_else(|| panic!("no font after a {mode:?} cut at {cut}"));
+            if found == old {
+                olds += 1;
+            } else {
+                assert!(found == new, "a mixed font after a {mode:?} cut at {cut}");
+                news += 1;
+            }
+            // The slot is still usable, and what was left behind is not in it.
+            assert_eq!(
+                install(&root, &old),
+                Ok(InstallStatus::Installed),
+                "after a {mode:?} cut at {cut}"
+            );
+            assert_eq!(
+                installed(&root).as_ref(),
+                Some(&old),
+                "after a {mode:?} cut at {cut}"
+            );
+            assert_eq!(
+                names(&root),
+                ["CUSTOM.FNT"],
+                "after a {mode:?} cut at {cut}"
+            );
+            if finished {
+                break;
+            }
+        }
+        assert!(olds > 0 && news > 1, "{mode:?}: {olds} old, {news} new");
+        assert!(
+            pending > 0,
+            "{mode:?}: expected at least one pending install"
+        );
+    }
+}
+
+/// Once `CUSTOM.TMP -> CUSTOM.NEW` has committed, a failure in the final
+/// `settle` reports `Pending` rather than `Card` and finishes on next settle.
+#[test]
+fn install_reports_pending_when_settle_fails_after_ready() {
+    let old = pack("Gentium", LEN);
+    let new = pack("Vollkorn", LEN + 700);
+    let start = {
+        let disk = new_card();
+        let mgr = open_mgr(disk.clone());
+        let (root, _books) = open_dirs(&mgr);
+        assert_eq!(install(&root, &old), Ok(InstallStatus::Installed));
+        disk.image()
+    };
+
+    let mut saw_pending = false;
     for cut in 1.. {
         let disk = new_card();
         disk.0.data.borrow_mut().copy_from_slice(&start);
         disk.cut_writes_from(Some(cut));
-        {
+        let outcome = {
             let mgr = open_mgr(disk.clone());
             let (root, _books) = open_dirs(&mgr);
-            let _ = install(&root, &new);
-        }
+            install(&root, &new)
+        };
         let finished = disk.writes_seen() < cut;
         disk.cut_writes_from(None);
-
-        let mgr = open_mgr(disk.clone());
-        let (root, _books) = open_dirs(&mgr);
-        font_slot::settle(&root).expect("settle");
-        let found = installed(&root).unwrap_or_else(|| panic!("no font after a cut at {cut}"));
-        if found == old {
-            olds += 1;
-        } else {
-            assert!(found == new, "a mixed font after a cut at {cut}");
-            news += 1;
+        if outcome == Ok(InstallStatus::Pending) {
+            saw_pending = true;
+            let mgr = open_mgr(disk.clone());
+            let (root, _books) = open_dirs(&mgr);
+            assert!(
+                names(&root).iter().any(|name| name == "CUSTOM.NEW"),
+                "pending install must leave CUSTOM.NEW on disk"
+            );
+            font_slot::settle(&root).expect("settle");
+            assert_eq!(installed(&root).as_ref(), Some(&new));
+            assert_eq!(names(&root), ["CUSTOM.FNT"]);
+            break;
         }
-        // The slot is still usable, and what was left behind is not in it.
-        install(&root, &old).unwrap_or_else(|why| panic!("{why:?} after a cut at {cut}"));
-        assert_eq!(
-            installed(&root).as_ref(),
-            Some(&old),
-            "after a cut at {cut}"
-        );
-        assert_eq!(names(&root), ["CUSTOM.FNT"], "after a cut at {cut}");
         if finished {
             break;
         }
     }
-    assert!(olds > 0 && news > 1, "{olds} old, {news} new");
+    assert!(saw_pending, "never observed InstallStatus::Pending");
+}
+
+/// A second power cut during recovery (`font_slot::settle`) still converges to
+/// the new whole font and a usable slot.
+#[test]
+fn interrupted_recovery_still_finishes_cleanly() {
+    let old = pack("Gentium", LEN);
+    let new = pack("Vollkorn", LEN + 700);
+    let pending_image = {
+        let disk = new_card();
+        let mgr = open_mgr(disk.clone());
+        let (root, _books) = open_dirs(&mgr);
+        assert_eq!(install(&root, &old), Ok(InstallStatus::Installed));
+        let fonts = root
+            .open_dir("READER")
+            .expect("READER")
+            .open_dir("FONTS")
+            .expect("FONTS");
+        let file = fonts
+            .open_file_in_dir("CUSTOM.NEW", Mode::ReadWriteCreate)
+            .expect("create CUSTOM.NEW");
+        file.write(&new).expect("write CUSTOM.NEW");
+        file.close().expect("close CUSTOM.NEW");
+        disk.image()
+    };
+
+    for mode in [CutMode::BeforeWrite, CutMode::AfterWrite] {
+        let mut saw_failure = false;
+        for cut in 1.. {
+            let disk = new_card();
+            disk.0.data.borrow_mut().copy_from_slice(&pending_image);
+            disk.cut_writes_from_mode(Some(cut), mode);
+            let outcome = {
+                let mgr = open_mgr(disk.clone());
+                let (root, _books) = open_dirs(&mgr);
+                font_slot::settle(&root)
+            };
+            let finished = disk.writes_seen() < cut;
+            disk.cut_writes_from(None);
+            if outcome.is_err() {
+                saw_failure = true;
+            }
+
+            let mgr = open_mgr(disk.clone());
+            let (root, _books) = open_dirs(&mgr);
+            font_slot::settle(&root).expect("recovery settle");
+            assert_eq!(
+                installed(&root).as_ref(),
+                Some(&new),
+                "{mode:?} recovery cut at {cut}"
+            );
+            assert_eq!(
+                names(&root),
+                ["CUSTOM.FNT"],
+                "{mode:?} recovery cut at {cut}"
+            );
+            assert_eq!(
+                install(&root, &old),
+                Ok(InstallStatus::Installed),
+                "{mode:?} recovery cut at {cut}"
+            );
+            if finished {
+                break;
+            }
+        }
+        assert!(saw_failure, "{mode:?}: expected at least one failed settle");
+    }
 }

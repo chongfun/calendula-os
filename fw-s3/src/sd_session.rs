@@ -354,7 +354,9 @@ async fn serve_uploads<
                 UploadWrite::Interrupted(exit) => return exit,
             }
         };
-        UPLOAD_RESULTS.send(if ok { Ok(()) } else { FAILED }).await;
+        UPLOAD_RESULTS
+            .send(if ok { Outcome::Done } else { FAILED })
+            .await;
     }
 }
 
@@ -592,16 +594,21 @@ async fn change_file<
     frontlight: &mut F,
     frontlight_tracker: &mut fw_common::FrontlightHardwareTracker,
 ) -> Result<Outcome, UploadSessionExit> {
-    use upload_store::font_slot::{self, FontUpload};
+    use upload_store::font_slot::{self, FontUpload, InstallStatus};
     let len = match change {
-        FileChange::RemoveFont => return Ok(font_slot::remove(root).map_err(|e| e.reason())),
+        FileChange::RemoveFont => {
+            return Ok(match font_slot::remove(root) {
+                Ok(()) => Outcome::Done,
+                Err(error) => Outcome::Failed(error.reason()),
+            });
+        }
         FileChange::InstallFont { len } => len,
     };
     let mut upload = match FontUpload::begin(root, len) {
         Ok(upload) => upload,
         Err(error) => {
             drain_until_end(frontlight, frontlight_tracker).await?;
-            return Ok(Err(error.reason()));
+            return Ok(Outcome::Failed(error.reason()));
         }
     };
     loop {
@@ -627,10 +634,14 @@ async fn change_file<
             if !last {
                 drain_until_end(frontlight, frontlight_tracker).await?;
             }
-            return Ok(Err(error.reason()));
+            return Ok(Outcome::Failed(error.reason()));
         }
         if last {
-            return Ok(upload.install(root).map_err(|e| e.reason()));
+            return Ok(match upload.install(root) {
+                Ok(InstallStatus::Installed) => Outcome::Done,
+                Ok(InstallStatus::Pending) => Outcome::Pending(InstallStatus::PENDING_NOTE),
+                Err(error) => Outcome::Failed(error.reason()),
+            });
         }
     }
 }

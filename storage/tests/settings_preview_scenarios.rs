@@ -1545,7 +1545,10 @@ fn upload_font(card: &Card, pack: &[u8]) {
         for chunk in pack.chunks(4096) {
             upload.write(chunk).expect("write");
         }
-        upload.install(root).expect("install");
+        assert_eq!(
+            upload.install(root).expect("install"),
+            upload_store::font_slot::InstallStatus::Installed
+        );
     });
 }
 

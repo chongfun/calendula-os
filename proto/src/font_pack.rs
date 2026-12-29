@@ -274,6 +274,28 @@ pub fn check_font_pack(
         {
             return Err(FontPackError::BadLength);
         }
+        // Check every glyph's bitmap slice fits inside this face's own bitmap
+        // region so drawing never reads past EOF or into another section.
+        const METRIC_BATCH_RECORDS: usize = 32;
+        let mut metrics = [0u8; METRIC_BATCH_RECORDS * FONT_PACK_METRIC_BYTES];
+        let mut remaining = face.metric_count;
+        let mut metric_at = face.metrics_offset;
+        while remaining > 0 {
+            let take = remaining.min(METRIC_BATCH_RECORDS as u32) as usize;
+            let byte_len = take * FONT_PACK_METRIC_BYTES;
+            source
+                .read_at(metric_at, &mut metrics[..byte_len])
+                .map_err(short)?;
+            for record in metrics[..byte_len].as_chunks::<FONT_PACK_METRIC_BYTES>().0 {
+                let offset = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
+                let glyph_len = u16::from_le_bytes([record[4], record[5]]);
+                if !ends_by(offset, u32::from(glyph_len), 1, face.bitmap_len) {
+                    return Err(FontPackError::BadLength);
+                }
+            }
+            remaining -= take as u32;
+            metric_at += byte_len as u32;
+        }
     }
     let mut name = [0; FONT_PACK_MAX_NAME_BYTES];
     let name = &mut name[..usize::from(header.name_len)];
@@ -507,6 +529,11 @@ mod tests {
             out[at..at + 4].copy_from_slice(&value.to_le_bytes());
         }
         out[140..148].copy_from_slice(b"FontName");
+        out[148..172].fill(0);
+        out[148..152].copy_from_slice(&0u32.to_le_bytes());
+        out[152..154].copy_from_slice(&16u16.to_le_bytes());
+        out[160..164].copy_from_slice(&16u32.to_le_bytes());
+        out[164..166].copy_from_slice(&318u16.to_le_bytes());
         seal(&mut out);
         out
     }
@@ -559,5 +586,57 @@ mod tests {
             seal(&mut bytes);
             assert_eq!(check(&bytes), Err(FontPackError::BadLength), "field {at}");
         }
+    }
+
+    #[test]
+    fn a_glyph_that_reaches_past_its_face_bitmap_is_refused() {
+        // Face bounds are valid and offset + len still sits inside PACK_BYTES,
+        // but past face.bitmap_len (334).
+        for (offset, glyph_len) in [(330u32, 5u16), (334, 1), (u32::MAX, 1)] {
+            let mut bytes = pack();
+            bytes[148..152].copy_from_slice(&offset.to_le_bytes());
+            bytes[152..154].copy_from_slice(&glyph_len.to_le_bytes());
+            seal(&mut bytes);
+            assert_eq!(
+                check(&bytes),
+                Err(FontPackError::BadLength),
+                "offset={offset} len={glyph_len}"
+            );
+        }
+
+        // More than one batch of metrics (35 > 32): valid pack passes, and an
+        // out-of-range record in the second batch is refused.
+        const METRIC_COUNT: usize = 35;
+        const METRICS_AT: usize = 148;
+        const BITMAP_AT: usize = METRICS_AT + METRIC_COUNT * FONT_PACK_METRIC_BYTES;
+        const BITMAP_LEN: usize = 64;
+        const TOTAL: usize = BITMAP_AT + BITMAP_LEN;
+        let mut big = [0u8; TOTAL];
+        let mut header = header_bytes();
+        header[8..12].copy_from_slice(&(TOTAL as u32).to_le_bytes());
+        header[20..22].copy_from_slice(&1u16.to_le_bytes());
+        for (at, value) in [(28, 64u32), (32, 128), (36, 140), (40, 148)] {
+            header[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        big[..64].copy_from_slice(&header);
+        for (at, value) in [
+            (72, METRICS_AT as u32),
+            (76, METRIC_COUNT as u32),
+            (80, BITMAP_AT as u32),
+            (84, BITMAP_LEN as u32),
+            (88, TOTAL as u32),
+            (92, 0),
+        ] {
+            big[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        big[140..148].copy_from_slice(b"FontName");
+        seal(&mut big);
+        assert_eq!(check(&big).unwrap().face_count, 1);
+
+        let last = METRICS_AT + (METRIC_COUNT - 1) * FONT_PACK_METRIC_BYTES;
+        big[last..last + 4].copy_from_slice(&(BITMAP_LEN as u32).to_le_bytes());
+        big[last + 4..last + 6].copy_from_slice(&1u16.to_le_bytes());
+        seal(&mut big);
+        assert_eq!(check(&big), Err(FontPackError::BadLength));
     }
 }
