@@ -393,6 +393,23 @@ class LinkExchange(unittest.TestCase):
             log.getvalue().splitlines(),
             ["calendula-os: boot", "remote: ready proto=1 view=home"],
         )
+
+    def test_drain_logs_malformed_replies_and_keeps_proto_mismatch_fatal(self) -> None:
+        host, device = socket.socketpair()
+        self.addCleanup(host.close)
+        self.addCleanup(device.close)
+        log = io.StringIO()
+        link = remote.Link(host.fileno(), log)
+        device.sendall(b"remote: seq=1 ok=1 crc=zzzzzzzz\nremote: ready proto=1 view=home\n")
+        link.drain()
+        self.assertTrue(link.restarted)
+        self.assertEqual(
+            log.getvalue().splitlines(),
+            ["remote: seq=1 ok=1 crc=zzzzzzzz", "remote: ready proto=1 view=home"],
+        )
+        device.sendall(b"remote: ready proto=2 view=home\n")
+        with self.assertRaisesRegex(remote.FatalRemoteError, "protocol 2"):
+            link.drain()
         # Calling again with nothing queued returns without blocking.
         link.drain()
 

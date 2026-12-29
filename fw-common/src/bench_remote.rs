@@ -360,6 +360,9 @@ pub enum SyntheticTouch {
     Down(app_core::touch::TouchPoint),
     /// The finger left. Reported once.
     Lift,
+    /// A timed-out scripted contact was cancelled after reporting `Down`;
+    /// clear the controller without emitting a gesture.
+    Cancel,
 }
 
 /// One scripted finger: down at a point, held, then lifted. The input task
@@ -445,7 +448,7 @@ impl ContactScript {
             }
             ContactPhase::PendingLift => {
                 self.phase = ContactPhase::Idle;
-                SyntheticTouch::Lift
+                SyntheticTouch::Cancel
             }
         }
     }
@@ -1282,7 +1285,7 @@ mod tests {
         }
 
         #[test]
-        fn cancelling_a_down_contact_emits_lift_before_accepting_another() {
+        fn cancelling_a_down_contact_emits_cancel_before_accepting_another() {
             let point = TouchPoint::new(10, 20);
             let next = TouchPoint::new(30, 40);
             let mut script = ContactScript::new();
@@ -1290,9 +1293,80 @@ mod tests {
             assert_eq!(script.poll(1_000), SyntheticTouch::Down(point));
             script.cancel();
             assert!(!script.begin(next, 30));
-            assert_eq!(script.poll(1_015), SyntheticTouch::Lift);
+            assert_eq!(script.poll(1_015), SyntheticTouch::Cancel);
             assert_eq!(script.poll(1_030), SyntheticTouch::None);
             assert!(script.begin(next, 30));
+        }
+
+        #[test]
+        fn cancelled_contact_clears_controller_without_emitting_action() {
+            use crate::touch_frame::TouchFrameStore;
+            use crate::touch_input::TouchPollController;
+            use app_core::touch::{HitMap, HitTarget, Rect, TouchModal, UiAction};
+            use app_core::{AppView, DisplayOrientation};
+
+            let mut map = HitMap::EMPTY;
+            map.reset(
+                DisplayOrientation::PortraitButtonsLeft,
+                AppView::Home,
+                TouchModal::None,
+            );
+            map.push(HitTarget::tap_only(
+                Rect::new(0, 0, 100, 100),
+                UiAction::LegacyButton(Button::Confirm),
+            ));
+            let mut store = TouchFrameStore::new();
+            store.publish(&map);
+            let meta = store.meta();
+            let point = TouchPoint::new(50, 50);
+
+            // Normal Down -> Lift still routes the tap action.
+            let mut normal = TouchPollController::new();
+            let _ = normal.on_sample(
+                Some(point),
+                1_000,
+                meta,
+                meta,
+                |dst| store.snapshot(dst),
+                |_ori, raw| raw,
+            );
+            let lift = normal.on_sample(
+                None,
+                1_060,
+                meta,
+                meta,
+                |dst| store.snapshot(dst),
+                |_ori, raw| raw,
+            );
+            assert_eq!(
+                lift.action,
+                Some((UiAction::LegacyButton(Button::Confirm), meta.action_epoch))
+            );
+            assert!(!normal.contact_veto());
+
+            // Cancelled Down -> Cancel clears the controller and emits no action.
+            let mut cancelled = TouchPollController::new();
+            let _ = cancelled.on_sample(
+                Some(point),
+                1_000,
+                meta,
+                meta,
+                |dst| store.snapshot(dst),
+                |_ori, raw| raw,
+            );
+            assert!(cancelled.contact_veto());
+            let _ = cancelled.cancel_for_physical_input(false, 3_500);
+            let cleared = cancelled.on_sample(
+                None,
+                3_500,
+                meta,
+                meta,
+                |dst| store.snapshot(dst),
+                |_ori, raw| raw,
+            );
+            assert_eq!(cleared.action, None);
+            assert_eq!(cleared.gesture, None);
+            assert!(!cancelled.contact_veto());
         }
     }
 }

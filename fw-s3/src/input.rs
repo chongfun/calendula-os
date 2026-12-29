@@ -353,6 +353,18 @@ pub async fn run(hw: InputHardware) {
                     }),
                     true,
                 ),
+                SyntheticTouch::Cancel => {
+                    publish_edge_slide(touch_ctrl.cancel_for_physical_input(false, now_ms));
+                    fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
+                    (
+                        TouchPollResult::Sample(TouchSample {
+                            count: 0,
+                            raw_point: None,
+                            home_key: false,
+                        }),
+                        true,
+                    )
+                }
             }
         };
         let post_meta = fw_common::published_touch_frame_meta();

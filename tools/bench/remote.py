@@ -326,7 +326,10 @@ class Link:
     def drain(self, seconds: float = 0.0) -> None:
         """Read and log whatever the device has sent, without a command in flight."""
         for line in self.lines(time.monotonic() + seconds):
-            self._note_restart(line)
+            try:
+                self._note_restart(line)
+            except ValueError:
+                continue
 
     def _note_restart(self, line: str) -> dict[str, Any] | None:
         reply = parse_reply(line)

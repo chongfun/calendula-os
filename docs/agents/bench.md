@@ -848,15 +848,21 @@ A reply looks like this:
 {"seq": 5, "ok": 1, "verb": "tap", "acted": 1, "settled": 1, "view": "reading", "page": 1, "sel": 0, "depth": 0, "busy": 0, "touch": 1, "t_ms": 11459}
 ```
 
-- **`settled`** is 1 when a render settled within 8 s after the input. An
-  input first waits up to 8 s for work already in flight and is refused with
-  `ok=0, err=busy` (without being injected) if the app is still busy at that
-  deadline. `settled=0` means no settle arrived within 8 s; a render may
-  settle later, so it does not prove the input changed nothing. Check `busy`
-  or send `quiet` before assuming the screen is up to date.
-- **`busy`** is 1 while the app still has a render, a book open or storage
-  work in flight. The reader ignores input while a book opens, so after
-  opening one send `quiet` before the next input.
+- **`settled`** is 1 when a render settled within 8 s after the input (for
+  `hold`, the 8 s wait starts after the hold ends). An input first waits up
+  to 8 s for work already in flight and is refused with `ok=0, err=busy`
+  (without being injected) if the app is still busy at that deadline.
+  `settled=0` means either no settle arrived within 8 s or, for `hold`, an
+  intermediate render settled before the final refresh failed; do not treat
+  `settled=0` as proof that nothing settled. A render may still settle later,
+  so check `busy` or send `quiet` — and for confirmation, capture `fb`.
+- **`busy`** is 1 while the app still has a render, a book open, a deferred
+  repaint, or storage work in flight. The reader ignores input while a book
+  opens, so after opening one send `quiet` before the next input. Note that
+  `busy=0` and `quiet=1` only mean no work is currently in flight: if a
+  refresh and its retry fail, the app can go idle while the panel still shows
+  an older frame, so idle status alone does not prove the screen is current.
+  Rely on `settled=1` or inspect the frame with `fb`.
 - **`acted`** (taps) is 0 when the contact resolved to no action. Nothing
   will paint, and the reply does not wait.
 - **`restarted`** appears once when the device rebooted since the last

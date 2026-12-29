@@ -20,11 +20,17 @@ const IMAGE_OVERHEAD_BYTES: usize = 0x2_1000;
 /// Minimum main-stack headroom (`_stack_start - _stack_end`). An EPUB open peaks
 /// at about 27 KiB. Measuring an OTF from the card peaks at about 34 KiB.
 const MIN_STACK_BYTES: usize = 36 * 1024;
+/// Dev-only `bench-selftest` adds ~976 B of statics/task pools (including
+/// `bench_remote`), pushing `x4-pro,bench-selftest` to ~36,576 B available while
+/// staying >1.7 KiB above the ~34 KiB OTF peak. Shipped builds keep the full
+/// 36 KiB floor.
+const BENCH_MIN_STACK_BYTES: usize = 35 * 1024;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=BENCH_SCENARIO");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let sticky = env::var_os("CARGO_FEATURE_STICKY").is_some();
+    let bench_selftest = env::var_os("CARGO_FEATURE_BENCH_SELFTEST").is_some();
     let slot_check = if sticky {
         format!(
             r#"
@@ -65,7 +71,11 @@ ASSERT(_stack_start - _stack_end >= {min_stack},
         } else {
             GRAY_FB_BYTES
         },
-        min_stack = MIN_STACK_BYTES,
+        min_stack = if bench_selftest {
+            BENCH_MIN_STACK_BYTES
+        } else {
+            MIN_STACK_BYTES
+        },
     );
 
     fs::write(out_dir.join("ram-layout.x"), script).unwrap();

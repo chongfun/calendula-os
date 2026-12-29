@@ -197,6 +197,7 @@ async fn run_inner(
             crate::bench_selftest::note_app_busy(bench_app_busy(
                 nothing_in_flight,
                 !state.library_browse.is_idle(),
+                matches!(state.library_menu, app_core::LibraryMenu::Busy { .. }),
                 step_repaint_pending,
             ));
         }
@@ -1332,9 +1333,10 @@ fn app_nothing_in_flight(
 const fn bench_app_busy(
     nothing_in_flight: bool,
     library_browse_pending: bool,
+    library_action_pending: bool,
     step_repaint_pending: bool,
 ) -> bool {
-    !nothing_in_flight || library_browse_pending || step_repaint_pending
+    !nothing_in_flight || library_browse_pending || library_action_pending || step_repaint_pending
 }
 
 impl ChapterTouchFence {
@@ -1501,12 +1503,42 @@ fn pending_library_pick_keeps_bench_busy_until_idle() {
         request_id: 9,
         browse_epoch: 1,
     };
-    assert!(bench_app_busy(true, !rescanning.is_idle(), false));
-    assert!(bench_app_busy(true, !choosing.is_idle(), false));
-    assert!(bench_app_busy(true, !leaving.is_idle(), false));
-    assert!(!bench_app_busy(true, !LibraryBrowse::Idle.is_idle(), false));
-    assert!(bench_app_busy(true, false, true));
-    assert!(!bench_app_busy(true, false, false));
+    assert!(bench_app_busy(true, !rescanning.is_idle(), false, false));
+    assert!(bench_app_busy(true, !choosing.is_idle(), false, false));
+    assert!(bench_app_busy(true, !leaving.is_idle(), false, false));
+    assert!(!bench_app_busy(
+        true,
+        !LibraryBrowse::Idle.is_idle(),
+        false,
+        false,
+    ));
+    assert!(bench_app_busy(true, false, true, false));
+    assert!(bench_app_busy(true, false, false, true));
+    assert!(!bench_app_busy(true, false, false, false));
+}
+
+#[cfg(test)]
+#[test]
+fn library_menu_busy_keeps_bench_busy_until_cleared() {
+    use app_core::{LibraryAction, LibraryBrowse, LibraryMenu};
+
+    let busy = LibraryMenu::Busy {
+        index: 1,
+        request_id: 42,
+        action: LibraryAction::ClearCache,
+    };
+    assert!(bench_app_busy(
+        true,
+        !LibraryBrowse::Idle.is_idle(),
+        matches!(busy, LibraryMenu::Busy { .. }),
+        false,
+    ));
+    assert!(!bench_app_busy(
+        true,
+        !LibraryBrowse::Idle.is_idle(),
+        matches!(LibraryMenu::None, LibraryMenu::Busy { .. }),
+        false,
+    ));
 }
 
 #[cfg(test)]
