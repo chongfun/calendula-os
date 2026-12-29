@@ -894,8 +894,8 @@ impl WebEmulator {
         self.cancel_active_touch_for_conflict(now);
         self.staging = true;
         if !self.sleeping {
-            // As before a sleep: a type choice still on the sheet is kept,
-            // and a Wi-Fi session ends.
+            // Keep a type choice still on the sheet and end a Wi-Fi session,
+            // the same steps a sleep takes.
             self.settle_type_choice(now);
             self.ops.retain(|(_, op)| !matches!(op, Op::Sync(_)));
         }
