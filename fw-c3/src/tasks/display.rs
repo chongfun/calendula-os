@@ -289,13 +289,13 @@ pub async fn run(
                         ),
                     ),
                     // For a bench frame dump: the frame the panel was last given.
-                    // The orientation lives on `fb`; a flush copies pixels only.
                     !sync_session.active(),
-                    fb.frame_width(),
-                    fb.frame_height(),
+                    prev_fb.frame_width(),
+                    prev_fb.frame_height(),
                     |x, y| {
                         use fw_common::bench_remote::Shade;
-                        fb.frame()
+                        prev_fb
+                            .frame()
                             .map_to_native(x, y)
                             .map_or(Shade::White, |(nx, ny)| {
                                 let gray = prev_fb.gray_plane();

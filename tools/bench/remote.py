@@ -55,6 +55,9 @@ BUTTONS = ("power", "back", "confirm", "previous", "next", "page-previous", "pag
 CLOCK_SLACK = 3.0
 REPLY_MARGIN_S = 4.0
 SETTLE_BUDGET_S = 16.0 * CLOCK_SLACK + REPLY_MARGIN_S
+TAP_DEFAULT_MS = 60
+# Firmware REMOTE_LIFT_GRACE_MS (2000 ms) + REMOTE_TAP_RESOLVE_MS (40 ms).
+TAP_LIFT_OVERHEAD_S = 2.04
 QUIET_BUDGET_S = 60.0 * CLOCK_SLACK + REPLY_MARGIN_S
 FRAME_BUDGET_S = 90.0 * CLOCK_SLACK + REPLY_MARGIN_S
 KEEPALIVE_S = 60.0
@@ -134,8 +137,15 @@ class FrameCollector:
     def finish(self, reply: dict[str, Any]) -> tuple[int, int, bytes, bytes | None]:
         """Check the rows against the reply's size and checksums. Gray is None without `gcrc`."""
         width, height = reply.get("w"), reply.get("h")
-        if not isinstance(width, int) or not isinstance(height, int):
-            raise RemoteError(f"the frame reply carries no size: {reply}")
+        if (
+            isinstance(width, bool)
+            or isinstance(height, bool)
+            or not isinstance(width, int)
+            or not isinstance(height, int)
+            or width <= 0
+            or height <= 0
+        ):
+            raise RemoteError(f"the frame reply carries no valid size: {reply}")
         packed = self._plane("fb:", "crc", width, height, reply)
         if "gcrc" not in reply:
             if self.planes["fg:"]:
@@ -248,7 +258,7 @@ def _button(request: dict[str, Any]) -> str:
 
 def _number(request: dict[str, Any], key: str, low: int, high: int) -> int:
     value = request.get(key)
-    if not isinstance(value, int) or not low <= value <= high:
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
         raise ValueError(f"{key} must be a whole number from {low} to {high}")
     return value
 
@@ -262,7 +272,11 @@ def reply_budget(request: dict[str, Any]) -> float:
         return FRAME_BUDGET_S
     if op == "quiet":
         return (request.get("ms") or 1_500) / 1000 * CLOCK_SLACK + QUIET_BUDGET_S
-    held = (request.get("ms") or 0) / 1000 if op in ("hold", "tap") else 0.0
+    if op == "tap":
+        ms = request.get("ms")
+        held = (ms if ms is not None else TAP_DEFAULT_MS) / 1000
+        return (held + TAP_LIFT_OVERHEAD_S) * CLOCK_SLACK + SETTLE_BUDGET_S
+    held = (request.get("ms") or 0) / 1000 if op == "hold" else 0.0
     return held * CLOCK_SLACK + SETTLE_BUDGET_S
 
 
@@ -383,37 +397,52 @@ def open_port(path: str, uart_bridge: bool = False) -> int:
     reTerminal Sticky. Both lines then stay down.
     """
     real = os.path.realpath(path)
-    if stat.S_ISSOCK(os.stat(real).st_mode):
+    try:
+        is_sock = stat.S_ISSOCK(os.stat(real).st_mode)
+    except OSError as err:
+        raise RemoteError(f"cannot open {path}: {err}") from err
+    if is_sock:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.connect(real)
+        try:
+            sock.connect(real)
+        except OSError as err:
+            sock.close()
+            raise RemoteError(f"cannot open {path}: {err}") from err
         return sock.detach()
     if fcntl is None:
         raise RemoteError("opening a serial port requires POSIX fcntl support")
-    fd = os.open(real, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
-    # On a bridge, DTR without RTS pulls GPIO0 low and RTS without DTR pulls
-    # EN low. Opening the port raises both, which does neither.
-    if uart_bridge:
-        _set_modem_lines(fd, 0)
-    # Raw 8N1 with no HUPCL, so closing the port leaves the lines alone.
-    attrs = termios.tcgetattr(fd)
-    attrs[0] = 0
-    attrs[1] = 0
-    attrs[2] = termios.CREAD | termios.CLOCAL | termios.CS8
-    attrs[3] = 0
-    attrs[4] = attrs[5] = BAUD
-    termios.tcsetattr(fd, termios.TCSANOW, attrs)
-    if uart_bridge:
-        _set_modem_lines(fd, 0)
-        os.set_blocking(fd, True)
-        return fd
-    # A USB console sends only while DTR is up, and RTS takes part in its
-    # reset sequence. tools/bench/bench.py holds the same lines.
     try:
-        fcntl.ioctl(fd, termios.TIOCMBIS, struct.pack("i", termios.TIOCM_DTR))
-        fcntl.ioctl(fd, termios.TIOCMBIC, struct.pack("i", termios.TIOCM_RTS))
-    except OSError:
-        pass  # A pty has no modem lines.
-    os.set_blocking(fd, True)
+        fd = os.open(real, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    except OSError as err:
+        raise RemoteError(f"cannot open {path}: {err}") from err
+    try:
+        # On a bridge, DTR without RTS pulls GPIO0 low and RTS without DTR pulls
+        # EN low. Opening the port raises both, which does neither.
+        if uart_bridge:
+            _set_modem_lines(fd, 0)
+        # Raw 8N1 with no HUPCL, so closing the port leaves the lines alone.
+        attrs = termios.tcgetattr(fd)
+        attrs[0] = 0
+        attrs[1] = 0
+        attrs[2] = termios.CREAD | termios.CLOCAL | termios.CS8
+        attrs[3] = 0
+        attrs[4] = attrs[5] = BAUD
+        termios.tcsetattr(fd, termios.TCSANOW, attrs)
+        if uart_bridge:
+            _set_modem_lines(fd, 0)
+            os.set_blocking(fd, True)
+            return fd
+        # A USB console sends only while DTR is up, and RTS takes part in its
+        # reset sequence. tools/bench/bench.py holds the same lines.
+        try:
+            fcntl.ioctl(fd, termios.TIOCMBIS, struct.pack("i", termios.TIOCM_DTR))
+            fcntl.ioctl(fd, termios.TIOCMBIC, struct.pack("i", termios.TIOCM_RTS))
+        except OSError:
+            pass  # A pty has no modem lines.
+        os.set_blocking(fd, True)
+    except (OSError, termios.error) as err:
+        os.close(fd)
+        raise RemoteError(f"cannot open {path}: {err}") from err
     return fd
 
 
@@ -518,14 +547,21 @@ def start(args: argparse.Namespace) -> int:
     if args.reset and not args.uart_bridge:
         print("--reset needs --uart-bridge", file=sys.stderr)
         return 2
-    fd = open_port(args.port, args.uart_bridge)
-    log = (session / "serial.log").open("a", encoding="utf-8")
-    link = Link(fd, log, args.uart_bridge)
+    fd: int | None = None
+    log = None
     try:
+        fd = open_port(args.port, args.uart_bridge)
+        log = (session / "serial.log").open("a", encoding="utf-8")
+        link = Link(fd, log, args.uart_bridge)
         if args.reset:
             link.reset()
         ready = wait_until_ready(link, args.ready_timeout)
-    except RemoteError as err:
+    except (RemoteError, OSError) as err:
+        if log is not None:
+            log.close()
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
         print(err, file=sys.stderr)
         return 1
     # A relative bind keeps the path under the 104-byte limit for a unix

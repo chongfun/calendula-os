@@ -293,7 +293,10 @@ impl LineBuffer {
     pub fn push(&mut self, byte: u8) -> Option<Parsed> {
         match byte {
             b'\n' => {
-                let is_command = self.bytes[..self.len].first() == Some(&b'@');
+                let is_command = self.bytes[..self.len]
+                    .iter()
+                    .find(|b| !b.is_ascii_whitespace())
+                    == Some(&b'@');
                 let parsed = if self.overflowed {
                     is_command.then_some(Err(Rejection {
                         seq: None,
@@ -382,6 +385,10 @@ enum ContactPhase {
         hold_ms: u16,
         since_ms: u32,
     },
+    /// A contact that already emitted `Down` was cancelled before its hold
+    /// elapsed; the next poll must emit `Lift` so `TouchPollController` clears
+    /// the active contact cleanly before returning to `Idle`.
+    PendingLift,
 }
 
 #[cfg(feature = "touch-ui")]
@@ -399,6 +406,15 @@ impl ContactScript {
         }
         self.phase = ContactPhase::Armed { point, hold_ms };
         true
+    }
+
+    /// Cancel a contact. If `Down` was not yet reported, return to `Idle`
+    /// immediately; otherwise emit `Lift` on the next poll.
+    pub fn cancel(&mut self) {
+        self.phase = match self.phase {
+            ContactPhase::Idle | ContactPhase::Armed { .. } => ContactPhase::Idle,
+            ContactPhase::Down { .. } | ContactPhase::PendingLift => ContactPhase::PendingLift,
+        };
     }
 
     /// Advance by one input poll. The hold is timed from the first poll
@@ -426,6 +442,10 @@ impl ContactScript {
                 } else {
                     SyntheticTouch::Down(point)
                 }
+            }
+            ContactPhase::PendingLift => {
+                self.phase = ContactPhase::Idle;
+                SyntheticTouch::Lift
             }
         }
     }
@@ -460,11 +480,17 @@ pub fn begin_touch(point: app_core::touch::TouchPoint, hold_ms: u16) -> bool {
     })
 }
 
-/// Abandon a contact the input task did not finish, so the next one can
-/// start. The input task may be parked in a sleep handoff and not polling.
+/// Cancel a contact the input task did not finish. When `Down` was already
+/// reported, schedule a one-shot `Lift` on the next poll instead of abandoning
+/// the active contact.
 #[cfg(feature = "touch-ui")]
 pub fn cancel_touch() {
-    critical_section::with(|cs| CONTACT.borrow(cs).set(ContactScript::new()));
+    critical_section::with(|cs| {
+        let cell = CONTACT.borrow(cs);
+        let mut script = cell.get();
+        script.cancel();
+        cell.set(script);
+    });
 }
 
 /// Called by the input task once per poll, before it uses the controller's
@@ -1036,6 +1062,24 @@ mod tests {
     }
 
     #[test]
+    fn an_over_long_command_with_leading_whitespace_is_refused() {
+        let mut buffer = LineBuffer::new();
+        let mut line = String::from("  @1 hold next 10");
+        while line.len() <= LINE_MAX {
+            line.push('0');
+        }
+        line.push('\n');
+        let parsed = feed(&mut buffer, line.as_bytes());
+        assert_eq!(
+            parsed,
+            [Err(Rejection {
+                seq: None,
+                reason: Reject::TooLong
+            })]
+        );
+    }
+
+    #[test]
     fn over_long_noise_gets_no_reply() {
         let mut buffer = LineBuffer::new();
         let noise = [b'x'; LINE_MAX * 3];
@@ -1225,6 +1269,30 @@ mod tests {
             assert_eq!(script.poll(u32::MAX - 20), SyntheticTouch::Down(point));
             assert_eq!(script.poll(10), SyntheticTouch::Down(point));
             assert_eq!(script.poll(79), SyntheticTouch::Lift);
+        }
+
+        #[test]
+        fn cancelling_an_armed_contact_returns_immediately_to_idle() {
+            let point = TouchPoint::new(10, 20);
+            let mut script = ContactScript::new();
+            assert!(script.begin(point, 60));
+            script.cancel();
+            assert_eq!(script.poll(1_000), SyntheticTouch::None);
+            assert!(script.begin(TouchPoint::new(30, 40), 30));
+        }
+
+        #[test]
+        fn cancelling_a_down_contact_emits_lift_before_accepting_another() {
+            let point = TouchPoint::new(10, 20);
+            let next = TouchPoint::new(30, 40);
+            let mut script = ContactScript::new();
+            assert!(script.begin(point, 100));
+            assert_eq!(script.poll(1_000), SyntheticTouch::Down(point));
+            script.cancel();
+            assert!(!script.begin(next, 30));
+            assert_eq!(script.poll(1_015), SyntheticTouch::Lift);
+            assert_eq!(script.poll(1_030), SyntheticTouch::None);
+            assert!(script.begin(next, 30));
         }
     }
 }

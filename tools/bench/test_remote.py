@@ -142,9 +142,13 @@ class CommandLines(unittest.TestCase):
             {"op": "key", "name": "menu"},
             {"op": "hold", "name": "next", "ms": 0},
             {"op": "hold", "name": "next", "ms": 10_001},
+            {"op": "hold", "name": "next", "ms": True},
             {"op": "tap", "x": -1, "y": 0, "ms": None},
+            {"op": "tap", "x": True, "y": 1, "ms": None},
+            {"op": "tap", "x": 1, "y": False, "ms": None},
             {"op": "tap", "x": 1, "y": 2, "ms": 5_001},
             {"op": "quiet", "ms": 30_001},
+            {"op": "quiet", "ms": True},
             {"op": "reboot"},
         ]
         for request in bad:
@@ -155,6 +159,10 @@ class CommandLines(unittest.TestCase):
         short = remote.reply_budget({"op": "key", "name": "next"})
         held = remote.reply_budget({"op": "hold", "name": "next", "ms": 10_000})
         self.assertGreaterEqual(held - short, 10.0)
+        tap_500 = remote.reply_budget({"op": "tap", "x": 10, "y": 20, "ms": 500})
+        self.assertGreaterEqual(tap_500, (0.5 + 8.0 + 2.0 + 0.04 + 8.0) * remote.CLOCK_SLACK)
+        tap_default = remote.reply_budget({"op": "tap", "x": 10, "y": 20, "ms": None})
+        self.assertGreaterEqual(tap_default, (0.06 + 8.0 + 2.0 + 0.04 + 8.0) * remote.CLOCK_SLACK)
         self.assertGreater(remote.reply_budget({"op": "fb"}), 90.0)
         self.assertGreater(remote.reply_budget({"op": "quiet", "ms": 30_000}), 90.0)
 
@@ -225,6 +233,13 @@ class Frames(unittest.TestCase):
         frame.feed(lines[0])
         with self.assertRaisesRegex(remote.RemoteError, "1 rows, the reply says 2"):
             frame.finish(remote.parse_reply(lines[-1]))
+
+    def test_invalid_frame_dimensions_are_an_error(self) -> None:
+        for width, height in ((0, 2), (8, 0), (-1, 2), (8, -2), (True, 2), (8, False)):
+            with self.subTest(width=width, height=height):
+                frame = remote.FrameCollector(9)
+                with self.assertRaisesRegex(remote.RemoteError, "valid size"):
+                    frame.finish({"ok": 1, "w": width, "h": height, "crc": 0})
 
     def test_png_holds_the_same_pixels(self) -> None:
         # 10 wide, so each row carries padding bits in its second byte.
@@ -467,6 +482,32 @@ class UartBridge(unittest.TestCase):
         with patch.object(remote, "_set_modem_lines") as lines:
             self.addCleanup(os.close, remote.open_port(os.ttyname(secondary)))
         lines.assert_not_called()
+
+    def test_open_port_wraps_missing_path_and_termios_errors(self) -> None:
+        missing = "/nonexistent/calendula-remote-port"
+        with self.assertRaisesRegex(remote.RemoteError, f"cannot open {missing}"):
+            remote.open_port(missing)
+
+        primary, secondary = os.openpty()
+        self.addCleanup(os.close, primary)
+        self.addCleanup(os.close, secondary)
+        tty = os.ttyname(secondary)
+        with (
+            patch.object(remote.termios, "tcgetattr", side_effect=termios.error("bad tty")),
+            self.assertRaisesRegex(remote.RemoteError, "bad tty"),
+        ):
+            remote.open_port(tty)
+
+    def test_start_reports_missing_port_without_traceback(self) -> None:
+        missing = "/nonexistent/calendula-remote-port"
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            code = remote.main(["--session", tmp, "start", "--port", missing])
+        self.assertEqual(code, 1)
+        self.assertIn(f"cannot open {missing}", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
 
     def test_reset_pulses_en_and_lets_gpio0_go(self) -> None:
         with (

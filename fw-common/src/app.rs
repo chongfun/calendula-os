@@ -189,10 +189,17 @@ async fn run_inner(
             chapter_touch_fence.is_active(),
         );
         #[cfg(feature = "bench-selftest")]
-        crate::bench_selftest::note_app_busy(bench_app_busy(
-            nothing_in_flight,
-            !state.library_browse.is_idle(),
-        ));
+        {
+            #[cfg(feature = "touch-ui")]
+            let step_repaint_pending = step_repaint_deadline.is_some();
+            #[cfg(not(feature = "touch-ui"))]
+            let step_repaint_pending = false;
+            crate::bench_selftest::note_app_busy(bench_app_busy(
+                nothing_in_flight,
+                !state.library_browse.is_idle(),
+                step_repaint_pending,
+            ));
+        }
 
         // Every event has been handled: if the reader is on a settled page
         // with nothing in flight, let the display task draw the next one.
@@ -1322,8 +1329,12 @@ fn app_nothing_in_flight(
 }
 
 #[cfg(any(test, feature = "bench-selftest"))]
-const fn bench_app_busy(nothing_in_flight: bool, library_browse_pending: bool) -> bool {
-    !nothing_in_flight || library_browse_pending
+const fn bench_app_busy(
+    nothing_in_flight: bool,
+    library_browse_pending: bool,
+    step_repaint_pending: bool,
+) -> bool {
+    !nothing_in_flight || library_browse_pending || step_repaint_pending
 }
 
 impl ChapterTouchFence {
@@ -1490,10 +1501,12 @@ fn pending_library_pick_keeps_bench_busy_until_idle() {
         request_id: 9,
         browse_epoch: 1,
     };
-    assert!(bench_app_busy(true, !rescanning.is_idle()));
-    assert!(bench_app_busy(true, !choosing.is_idle()));
-    assert!(bench_app_busy(true, !leaving.is_idle()));
-    assert!(!bench_app_busy(true, !LibraryBrowse::Idle.is_idle()));
+    assert!(bench_app_busy(true, !rescanning.is_idle(), false));
+    assert!(bench_app_busy(true, !choosing.is_idle(), false));
+    assert!(bench_app_busy(true, !leaving.is_idle(), false));
+    assert!(!bench_app_busy(true, !LibraryBrowse::Idle.is_idle(), false));
+    assert!(bench_app_busy(true, false, true));
+    assert!(!bench_app_busy(true, false, false));
 }
 
 #[cfg(test)]
