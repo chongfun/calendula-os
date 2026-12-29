@@ -1356,8 +1356,8 @@ where
 
 /// [`restamp_file`] for the image index, whose header carries a checksum
 /// over its fan-out as well: `proto::image::index::restamp_image_index`
-/// reads both back and writes the header once. Its decodes are fitted to
-/// this board's page boxes, which a move does not change.
+/// reads both back and writes the header once. A move does not change the
+/// page boxes its decodes are fitted to, so the header keeps its own.
 fn restamp_image_index<
     D,
     T,

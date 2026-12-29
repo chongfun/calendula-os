@@ -711,6 +711,110 @@ fn an_initial_inside_a_line_decodes_at_the_lines_size_while_idle() {
     assert_eq!(records[1], (64, 64), "the initial at the line's size");
 }
 
+/// Gives the index at `path` the page boxes of a board with another panel,
+/// as that board would have written them.
+fn fit_index_to_another_board(card: &Card, path: &str) {
+    let mut index = card.read(path).expect("the image index");
+    for at in [16, 18, 20, 22] {
+        let side = u16::from_le_bytes([index[at], index[at + 1]]);
+        index[at..at + 2].copy_from_slice(&(side - 24).to_le_bytes());
+    }
+    let fanout = 64..64 + proto::image::index::IMAGE_FANOUT_BYTES;
+    let checksum = index[..60]
+        .iter()
+        .chain(&index[fanout])
+        .fold(0x811c_9dc5_u32, |hash, &byte| {
+            (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+        });
+    index[60..64].copy_from_slice(&checksum.to_le_bytes());
+    card.delete(path);
+    card.put_short(path, &index);
+}
+
+/// How the book opens on the second board.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arrival {
+    /// From a cache already laid out here, as after an earlier visit.
+    Loaded,
+    /// Laid out again from `CONT.BIN`.
+    Replayed,
+    /// Moved on a computer between the boards.
+    Moved,
+}
+
+/// A card from a board with other page boxes shows its pictures, though no
+/// build runs to make the image index again.
+#[test]
+fn a_picture_book_from_another_board_shows_its_pictures() {
+    for arrival in [Arrival::Loaded, Arrival::Replayed, Arrival::Moved] {
+        let card = Card::blank();
+        card.put(HOME, &picture_book_with(INITIAL_PNG));
+        let mut device = Device::wake(&card);
+        open_book(&mut device);
+        device.settle();
+        assert!(device.store.book_images_settled(), "{arrival:?}");
+        let pack_name = pack_file(device.store.portrait());
+        let dir = cache_dir(&card);
+        let entries_before = card.read(&format!("{dir}/IMAGES.BIN")).expect("index");
+        device.sleep();
+        fit_index_to_another_board(&card, &format!("{dir}/IMAGES.BIN"));
+
+        if arrival == Arrival::Moved {
+            card.rename(HOME, MOVED);
+        }
+        let mut device = Device::wake(&card);
+        match arrival {
+            Arrival::Loaded => open_book(&mut device),
+            Arrival::Replayed => {
+                device.app.font_size = FontSize::Large;
+                open_book(&mut device);
+            }
+            Arrival::Moved => {
+                device.open_library();
+                device.choose("Art");
+                device.choose(BOOK);
+                assert_eq!(device.app.view, AppView::Reading, "{:?}", device.log);
+            }
+        }
+        assert!(
+            device.store.images_settled(0),
+            "{arrival:?}: the open decoded the plate: {:?}",
+            device.log
+        );
+        device.settle();
+        assert!(
+            device.store.book_images_settled(),
+            "{arrival:?}: every image decoded while idle: {:?}",
+            device.log
+        );
+
+        // The other board's pack is gone, and the initial decoded at its
+        // line's size, by the inline mark only a build's walk sets.
+        let dir = cache_dir(&card);
+        let pack = card.read(&format!("{dir}/{pack_name}")).expect("the pack");
+        let records = pack_records(&pack);
+        assert_eq!(records.len(), 2, "{arrival:?}: {records:?}");
+        assert!(records.contains(&(64, 64)), "{arrival:?}: {records:?}");
+        let entries_after = card.read(&format!("{dir}/IMAGES.BIN")).expect("index");
+        assert_eq!(
+            entries_after[16..24],
+            entries_before[16..24],
+            "{arrival:?}: the index names this board's boxes"
+        );
+
+        // Once refitted, the index is this board's: the next wake decodes
+        // nothing again.
+        device.sleep();
+        let mut device = Device::wake(&card);
+        device.settle();
+        assert_eq!(
+            card.read(&format!("{dir}/{pack_name}")).expect("the pack"),
+            pack,
+            "{arrival:?}"
+        );
+    }
+}
+
 /// Whether the book's published index says it has images.
 fn book_index_has_images(card: &Card) -> bool {
     let book = card

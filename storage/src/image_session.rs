@@ -13,7 +13,7 @@
 //! nothing costs no session at all.
 
 use crate::book_build::{book_locator, ReaderCacheScratch, SdFileReadAt};
-use crate::book_images::{book_cache_dir, open_existing_book_images};
+use crate::book_images::{book_cache_dir, open_book_images_to_decode, open_existing_book_images};
 use crate::card::Card;
 use crate::cover::{cover_on_card, mark_no_cover, package_cover, CoverStop};
 use crate::image_decode::{
@@ -60,9 +60,10 @@ fn now_ms() -> u64 {
 }
 
 /// The pass's session, from inside the card's root: the book's cache
-/// directory and index, and a session over them.
+/// directory and index, and a session over them for the orientation the
+/// store is laid out in. `$buf` is only used before the body runs.
 macro_rules! with_session {
-    ($root:expr, $library:expr, $index:expr, $portrait:expr, |$dir:ident, $session:ident| $body:block) => {{
+    ($root:expr, $library:expr, $index:expr, $buf:expr, |$dir:ident, $session:ident| $body:block) => {{
         let root = $root;
         let library: &ReaderStore = $library;
         let index: usize = $index;
@@ -71,14 +72,14 @@ macro_rules! with_session {
             let source = (entry.source_hash, entry.byte_size);
             let (at, path) = book_locator(library, index)?;
             let $dir = book_cache_dir(root, library.cache_key())?;
-            let images = open_existing_book_images(&$dir, source, Mode::ReadWriteAppend)?;
+            let images = open_book_images_to_decode(&$dir, source, $buf)?;
             upload_store::library::with_book_at(root, at, &path, |book_dir, alias| {
                 let open_archive = || {
                     let file = book_dir.open_file_in_dir(alias, Mode::ReadOnly).ok()?;
                     Some(SdFileReadAt::new(file))
                 };
                 let mut $session =
-                    ImageSession::new(&$dir, images, open_archive, $portrait, now_ms);
+                    ImageSession::new(&$dir, images, open_archive, library.portrait(), now_ms);
                 $body
             })
             .ok()
@@ -117,14 +118,13 @@ pub fn decode_images_while_idle(
             ..Default::default()
         };
     }
-    let portrait = store.portrait();
     // What the pass can vouch for: the window's pages, or the whole book.
     let mut settled = None;
     let mut out_of_budget = false;
     let mut screen_decoded = false;
     let session = card
         .with_root(|root| {
-            with_session!(root, store, index, portrait, |dir, session| {
+            with_session!(root, store, index, parts.window, |dir, session| {
                 let mut listed = 0;
                 match pass {
                     ImagePass::Window => {
@@ -329,11 +329,10 @@ pub fn decode_page_images(
         return false;
     }
     let store: &ReaderStore = library;
-    let portrait = store.portrait();
     let mut settled = whole;
     let session = card
         .with_root(|root| {
-            with_session!(root, store, index, portrait, |dir, session| {
+            with_session!(root, store, index, parts.window, |dir, session| {
                 let _ = &dir;
                 for image in (0..shown.len()).filter_map(|at| shown.get(at)) {
                     if gives_way() {

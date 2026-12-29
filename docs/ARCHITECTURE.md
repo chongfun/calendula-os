@@ -3000,6 +3000,16 @@ on the card; a decode that stops part way (a press, a card fault) leaves an
 orphan tail that nothing points at, and a pack filled mostly by orphans is
 started afresh.
 
+The index header names the page boxes its decodes are fitted to, which differ
+between boards. A card from another board keeps its content stream and may keep
+its pagination, so no build runs that would make the index again. The first
+decode pass refits it instead (`book_images::open_book_images_to_decode`,
+`proto::image::index::refit_image_index`): it forgets every decode, gives the
+header this board's boxes, and deletes both packs. Probes, inline marks and
+reading places hold on any board and stay, so the EPUB is not read again until
+an image decodes. The header is written last, so a refit cut part way starts
+over.
+
 Decodes are scheduled by the storage task. An open or a chapter jump decodes
 the images of the page it is about to announce first, giving way to a press
 or a newer request (the page is then announced as it is, placeholders and
@@ -3034,9 +3044,9 @@ ordinary refresh, though not the X4's shortened quick turn.
 
 The index and packs are carried with the rest of the cache when a move is
 proved: the index header is restamped with the new identity in place
-(`proto::image::index::restamp_image_index`), its page boxes must agree, and
-the packs move untouched, so nothing is decoded again. A spool left behind is
-reclaimed with the donor directory.
+(`proto::image::index::restamp_image_index`) and keeps its own page boxes, and
+the packs move untouched, so nothing is decoded again unless the card also
+changed boards. A spool left behind is reclaimed with the donor directory.
 
 Reading and chapter navigation typography use generated Literata bitmap assets.
 The host generator downloads OFL Literata TTFs and emits Latin-1 glyph

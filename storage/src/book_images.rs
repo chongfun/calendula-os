@@ -14,9 +14,9 @@
 use embedded_sdmmc::{Directory, File, Mode, TimeSource};
 use proto::epub::{EpubZipOps, OwnedZipEntry, ZipError, ZipInflateScratch};
 use proto::image::index::{
-    find_image, open_image_index, read_image, scan_images, search_image, write_image_state,
-    BuildStep, DecodeState, ImageEntry, ImageIndexBuilder, ImageIndexHeader, ImagePlace,
-    ImageProbe, ImageProber, ImageSearch, IndexError, ProbeStatus, IMAGE_ENTRIES_AT,
+    find_image, open_image_index, read_image, refit_image_index, scan_images, search_image,
+    write_image_state, BuildStep, DecodeState, ImageEntry, ImageIndexBuilder, ImageIndexHeader,
+    ImagePlace, ImageProbe, ImageProber, ImageSearch, IndexError, ProbeStatus, IMAGE_ENTRIES_AT,
     IMAGE_INDEX_FILE,
 };
 use proto::image::pack::{pack_file, SPOOL_FILE};
@@ -468,9 +468,9 @@ pub fn zip_has_images<Z: EpubZipOps>(zip: &mut Z, buf: &mut [u8]) -> Result<bool
     }
 }
 
-/// Opens the book's image index in its cache directory `dir` to decode or
-/// draw images, never building it: an index no build has written yet
-/// holds no image a decode could take.
+/// Opens the book's image index in its cache directory `dir` as it stands,
+/// never building it: an index no build has written yet holds no image to
+/// use.
 pub fn open_existing_book_images<'d, D, T, const ND: usize, const NF: usize, const NV: usize>(
     dir: &'d Directory<'_, D, T, ND, NF, NV>,
     source: (u32, u32),
@@ -482,6 +482,43 @@ where
 {
     let file = dir.open_file_in_dir(IMAGE_INDEX_FILE, mode).ok()?;
     let header = open_image_index(&mut IndexFile(&file), &image_index_key(source)).ok()?;
+    Some(BookImages { file, header })
+}
+
+/// [`open_existing_book_images`] for a decode pass. An index a board with
+/// other page boxes left is first refitted to this board's, through `buf`:
+/// a book loaded from its cache or replayed from `CONT.BIN` does not run a
+/// build.
+#[inline(never)]
+pub fn open_book_images_to_decode<'d, D, T, const ND: usize, const NF: usize, const NV: usize>(
+    dir: &'d Directory<'_, D, T, ND, NF, NV>,
+    source: (u32, u32),
+    buf: &mut [u8],
+) -> Option<BookImages<'d, D, T, ND, NF, NV>>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let file = dir
+        .open_file_in_dir(IMAGE_INDEX_FILE, Mode::ReadWriteAppend)
+        .ok()?;
+    let key = image_index_key(source);
+    let header = match open_image_index(&mut IndexFile(&file), &key) {
+        Err(IndexError::Stale) => {
+            let header = refit_image_index(&mut IndexFile(&file), &key, buf).ok()?;
+            slog!(
+                "images: index refitted to this board, {} image(s)",
+                header.entry_count
+            );
+            // No entry points into the packs now. One the card will not
+            // remove takes new records after its orphans.
+            for name in [pack_file(false), pack_file(true)] {
+                let _ = upload_store::remove_file_reclaiming_clusters(dir, name);
+            }
+            header
+        }
+        opened => opened.ok()?,
+    };
     Some(BookImages { file, header })
 }
 
