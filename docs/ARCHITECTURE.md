@@ -3003,7 +3003,9 @@ started afresh.
 The index header names the page boxes its decodes are fitted to, which differ
 between boards. A card from another board keeps its content stream and may keep
 its pagination, so no build runs that would make the index again. The first
-decode pass refits it instead (`book_images::open_book_images_to_decode`,
+decode or cover pass refits it instead after opening the cache directory as a
+writer (`open_v2_book_dir_for_writer*`, checking its claim and settling any cut
+carry before reclaiming packs; `book_images::open_book_images_to_decode`,
 `proto::image::index::refit_image_index`): it forgets every decode, gives the
 header this board's boxes, and deletes both packs. Probes, inline marks and
 reading places hold on any board and stay, so the EPUB is not read again until

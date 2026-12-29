@@ -485,10 +485,12 @@ where
     Some(BookImages { file, header })
 }
 
-/// [`open_existing_book_images`] for a decode pass. An index a board with
-/// other page boxes left is first refitted to this board's, through `buf`:
-/// a book loaded from its cache or replayed from `CONT.BIN` does not run a
-/// build.
+/// [`open_existing_book_images`] for a decode or cover pass. An index a
+/// board with other page boxes left is first refitted to this board's,
+/// through `buf`: a book loaded from its cache or replayed from `CONT.BIN`
+/// does not run a build. The caller must have opened `dir` as a writer
+/// (`open_v2_book_dir_for_writer*`) so any cut carry is settled before pack
+/// clusters are reclaimed.
 #[inline(never)]
 pub fn open_book_images_to_decode<'d, D, T, const ND: usize, const NF: usize, const NV: usize>(
     dir: &'d Directory<'_, D, T, ND, NF, NV>,

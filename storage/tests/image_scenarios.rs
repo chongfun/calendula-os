@@ -815,6 +815,167 @@ fn a_picture_book_from_another_board_shows_its_pictures() {
     }
 }
 
+/// Refitting on another board refuses to touch a cache directory held by a
+/// foreign claim: neither the index nor either pack is modified.
+#[test]
+fn a_foreign_claim_keeps_a_cross_board_index_and_packs_untouched() {
+    let card = Card::blank();
+    card.put(HOME, &picture_book_with(INITIAL_PNG));
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    device.settle();
+    assert!(device.store.book_images_settled());
+    let pack_name = pack_file(device.store.portrait());
+    let dir = cache_dir(&card);
+    let index_path = format!("{dir}/IMAGES.BIN");
+    let pack_path = format!("{dir}/{pack_name}");
+    let claim_path = format!("{dir}/{}", proto::cache::CACHE_CLAIM_FILE);
+
+    fit_index_to_another_board(&card, &index_path);
+    let foreign_index = card.read(&index_path).expect("index");
+    let foreign_pack = card.read(&pack_path).expect("pack");
+
+    // Reassign the cache directory's claim to another book.
+    let mut claim = [0u8; proto::cache::CACHE_CLAIM_MAX_BYTES];
+    let len = proto::cache::encode_cache_claim(
+        proto::library_path::BookRoot::Library,
+        "Twin.epub",
+        false,
+        &proto::cache::CacheEvidence::default(),
+        &mut claim,
+    )
+    .expect("claim");
+    card.delete(&claim_path);
+    card.put_short(&claim_path, &claim[..len]);
+
+    let index = device
+        .store
+        .loaded_reader_row(device.app.book_id)
+        .expect("loaded book");
+    let page = device.app.page;
+    let scratch =
+        storage::task::Host::ensure_scratch(&mut device.host, &mut device.task.epub_scratch);
+    device.store.forget_settled_images();
+    storage::image_session::decode_page_images(
+        &mut device.card,
+        &mut device.store,
+        index,
+        page,
+        scratch,
+        &|| false,
+    );
+    storage::image_session::decode_images_while_idle(
+        &mut device.card,
+        &mut device.store,
+        index,
+        page,
+        scratch,
+        storage::image_session::ImagePass::Window,
+        &|| false,
+    );
+    storage::image_session::decode_images_while_idle(
+        &mut device.card,
+        &mut device.store,
+        index,
+        page,
+        scratch,
+        storage::image_session::ImagePass::Rest,
+        &|| false,
+    );
+
+    assert_eq!(card.read(&index_path), Some(foreign_index));
+    assert_eq!(card.read(&pack_path), Some(foreign_pack));
+}
+
+/// First cluster of `name` inside `READER/CACHE2/<key>`, if present.
+fn cache_file_cluster(card: &Card, key: &str, name: &str) -> Option<embedded_sdmmc::ClusterId> {
+    card.session(|root| {
+        let mut dir = root.open_dir("READER").ok()?;
+        dir.change_dir("CACHE2").ok()?;
+        dir.change_dir(key).ok()?;
+        dir.find_directory_entry(name)
+            .ok()
+            .map(|entry| entry.cluster)
+    })
+}
+
+/// Refitting on another board settles an unsettled move carry before
+/// reclaiming packs, unlinking the sibling directory's twin entry rather than
+/// leaving it pointing at freed clusters.
+#[test]
+fn refitting_on_another_board_settles_an_unsettled_carry() {
+    let base = Card::blank();
+    base.put(HOME, &picture_book_with(INITIAL_PNG));
+    let mut setup = Device::wake(&base);
+    open_book(&mut setup);
+    setup.settle();
+    assert!(setup.store.book_images_settled());
+    let pack_name = pack_file(setup.store.portrait());
+    let dir = cache_dir(&base);
+    let own_key = dir.rsplit('/').next().expect("cache key").to_string();
+    let other_key = "E0000001";
+    let other_dir = format!("READER/CACHE2/{other_key}");
+    let entries_before = base.read(&format!("{dir}/IMAGES.BIN")).expect("index");
+    setup.sleep();
+
+    // Create a sibling directory and interrupt `move_files_in_dir` between
+    // linking the pack there and unlinking it from `own_key`, so both names
+    // share the same FAT cluster chain.
+    base.make_short_folder(&other_dir);
+    let mut split = None;
+    for probe in 0..16u32 {
+        let trial = base.duplicate();
+        trial.disk.fail_after_writes(probe);
+        trial.session(|root| {
+            let mut from = root.open_dir("READER").expect("READER");
+            from.change_dir("CACHE2").expect("CACHE2");
+            from.change_dir(own_key.as_str()).expect("own dir");
+            let mut to = root.open_dir("READER").expect("READER");
+            to.change_dir("CACHE2").expect("CACHE2");
+            to.change_dir(other_key).expect("other dir");
+            let _ = from.move_files_in_dir(&to, &[pack_name]);
+        });
+        let fired = trial.disk.failed();
+        let clean = trial.duplicate();
+        if let (Some(a), Some(b)) = (
+            cache_file_cluster(&clean, &own_key, pack_name),
+            cache_file_cluster(&clean, other_key, pack_name),
+        ) {
+            assert_eq!(a, b, "pack must share one cluster chain");
+            split = Some((clean, a));
+            break;
+        }
+        if !fired {
+            break;
+        }
+    }
+    let (card, shared_cluster) = split.expect("no cut left the pack under both keys");
+    let forward_marker = format!("{dir}/{other_key}.MVD");
+    let back_marker = format!("{other_dir}/{own_key}.LNK");
+    card.put_short(&forward_marker, &[]);
+    card.put_short(&back_marker, &[]);
+    fit_index_to_another_board(&card, &format!("{dir}/IMAGES.BIN"));
+
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    device.settle();
+    assert!(device.store.book_images_settled(), "{:?}", device.log);
+
+    assert_eq!(card.read(&forward_marker), None, "forward marker settled");
+    assert_eq!(card.read(&back_marker), None, "back marker settled");
+    assert_eq!(
+        cache_file_cluster(&card, other_key, pack_name),
+        None,
+        "twin pack entry unlinked before reclaiming {shared_cluster:?}"
+    );
+    let entries_after = card.read(&format!("{dir}/IMAGES.BIN")).expect("index");
+    assert_eq!(
+        entries_after[16..24],
+        entries_before[16..24],
+        "the index names this board's boxes"
+    );
+}
+
 /// Whether the book's published index says it has images.
 fn book_index_has_images(card: &Card) -> bool {
     let book = card

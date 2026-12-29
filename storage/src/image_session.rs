@@ -13,7 +13,7 @@
 //! nothing costs no session at all.
 
 use crate::book_build::{book_locator, ReaderCacheScratch, SdFileReadAt};
-use crate::book_images::{book_cache_dir, open_book_images_to_decode, open_existing_book_images};
+use crate::book_images::open_book_images_to_decode;
 use crate::card::Card;
 use crate::cover::{cover_on_card, mark_no_cover, package_cover, CoverStop};
 use crate::image_decode::{
@@ -23,7 +23,7 @@ use crate::image_decode::{
 use embassy_time::Instant;
 use embedded_sdmmc::Mode;
 use proto::image::cover::CoverFile;
-use reader_cache::files::open_v2_book_dir_for_writer_checked;
+use reader_cache::files::{open_v2_book_dir_for_writer, open_v2_book_dir_for_writer_checked};
 use reader_cache::store::ReaderStore;
 
 /// The most one idle pass spends in its session, so a page turn waits for
@@ -71,7 +71,18 @@ macro_rules! with_session {
             let entry = library.catalog_entry(index)?;
             let source = (entry.source_hash, entry.byte_size);
             let (at, path) = book_locator(library, index)?;
-            let $dir = book_cache_dir(root, library.cache_key())?;
+            let key = library.cache_key();
+            if key.is_empty() {
+                return None;
+            }
+            let owner = proto::cache::CacheOwner {
+                key,
+                root: at,
+                locator: path.as_str(),
+            };
+            // Verify the directory's claim and settle any cut carry before
+            // refitting the index or reclaiming packs.
+            let $dir = open_v2_book_dir_for_writer(root, &owner)?;
             let images = open_book_images_to_decode(&$dir, source, $buf)?;
             upload_store::library::with_book_at(root, at, &path, |book_dir, alias| {
                 let open_archive = || {
@@ -257,7 +268,7 @@ pub fn make_cover_while_idle(
                     CoverOutcome::Retry
                 });
             }
-            let images = open_existing_book_images(&dir, source, Mode::ReadOnly)?;
+            let images = open_book_images_to_decode(&dir, source, &mut scratch.xhtml[..])?;
             upload_store::library::with_book_at(root, at, &path, |book_dir, alias| {
                 let file = book_dir.open_file_in_dir(alias, Mode::ReadOnly).ok()?;
                 let cover = match package_cover(file, scratch, gives_way) {
