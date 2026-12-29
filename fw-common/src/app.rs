@@ -998,6 +998,8 @@ async fn run_inner(
                     crate::runtime_log!("app: display refresh failed");
                     rendering = false;
                     render_pending = false;
+                    #[cfg(feature = "bench-selftest")]
+                    crate::bench_selftest::note_refresh_failed();
                     // This failure ends the display cycle the same way
                     // Settled would, and it is the only other drain point
                     // for the parked storage commands: a queued book open

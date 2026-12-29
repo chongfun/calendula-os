@@ -395,9 +395,35 @@ pub fn sleep_run_is_over() -> bool {
     SLEEP_RUN_OVER.load(Ordering::Relaxed)
 }
 
+/// Most recent display render outcome observed by `app_task`:
+/// bit 0 is `1` for `Settled`, `0` for `RefreshFailed`; bits 31..1 are a
+/// monotonic sequence counter.
+static RENDER_OUTCOME: AtomicU32 = AtomicU32::new(0);
+
+fn record_render_outcome(settled: bool) {
+    let _ = RENDER_OUTCOME.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
+        let next_count = (prev >> 1).wrapping_add(1);
+        Some((next_count << 1) | u32::from(settled))
+    });
+}
+
+fn render_outcome_snapshot() -> u32 {
+    RENDER_OUTCOME.load(Ordering::Relaxed)
+}
+
+fn render_outcome_is_settled(snapshot: u32) -> bool {
+    (snapshot & 1) == 1
+}
+
 /// Called by the app task when a render settles.
 pub fn note_settled() {
+    record_render_outcome(true);
     SETTLED.signal(());
+}
+
+/// Called by the app task when a display refresh fails (`DisplayEvent::RefreshFailed`).
+pub fn note_refresh_failed() {
+    record_render_outcome(false);
 }
 
 static APP_BUSY: AtomicBool = AtomicBool::new(false);
@@ -2031,6 +2057,7 @@ async fn finish_hold_settle<
     W: core::future::Future<Output = bool>,
     P: core::future::Future<Output = ()>,
 >(
+    outcome_before: u32,
     timeout_ms: u64,
     mut now_ms: impl FnMut() -> u64,
     mut wait_one_settle: impl FnMut(u64) -> W,
@@ -2041,37 +2068,27 @@ async fn finish_hold_settle<
     if !wait_one_settle(remaining).await {
         return false;
     }
-    if app_busy() {
-        while app_busy() {
-            if now_ms() >= deadline {
-                return false;
-            }
-            if SETTLED.signaled() {
-                SETTLED.reset();
-                continue;
-            }
-            sleep_poll().await;
+    while app_busy() {
+        if now_ms() >= deadline {
+            return false;
         }
-        if SETTLED.signaled() {
-            SETTLED.reset();
-            return true;
-        }
-        return false;
+        sleep_poll().await;
     }
-    true
+    let outcome_after = render_outcome_snapshot();
+    outcome_after != outcome_before && render_outcome_is_settled(outcome_after)
 }
 
 async fn remote_hold_armed<
     D: core::future::Future<Output = ()>,
     S: core::future::Future<Output = bool>,
-    R: core::future::Future<Output = ()>,
+    R: core::future::Future<Output = u32>,
     H: core::future::Future<Output = bool>,
 >(
     plan: HoldPlan,
     wait_ms: impl FnOnce(u64) -> D,
     wait_settled: impl FnOnce() -> S,
     repeat_loop: impl FnOnce() -> R,
-    finish_hold: impl FnOnce() -> H,
+    finish_hold: impl FnOnce(u32) -> H,
 ) -> RemoteOutcome {
     match plan {
         HoldPlan::PowerNow => {
@@ -2104,8 +2121,8 @@ async fn remote_hold_armed<
             RemoteOutcome::Settled(wait_settled().await)
         }
         HoldPlan::PressAndRepeat => {
-            repeat_loop().await;
-            RemoteOutcome::Settled(finish_hold().await)
+            let outcome_before = repeat_loop().await;
+            RemoteOutcome::Settled(finish_hold(outcome_before).await)
         }
     }
 }
@@ -2120,6 +2137,7 @@ async fn remote_hold(key: Button, ms: u16) -> Result<RemoteOutcome, crate::bench
         |delay_ms| Timer::after(Duration::from_millis(delay_ms)),
         remote_settled,
         || async {
+            let mut outcome_before = render_outcome_snapshot();
             inject_input(key, key, InputEvent::button(key)).await;
             let release = Instant::now() + Duration::from_millis(u64::from(ms));
             loop {
@@ -2132,6 +2150,7 @@ async fn remote_hold(key: Button, ms: u16) -> Result<RemoteOutcome, crate::bench
                 match kind {
                     HeldKey::Presses | HeldKey::PressesWithConfirmPower => {
                         SETTLED.reset();
+                        outcome_before = render_outcome_snapshot();
                         inject_input(key, key, InputEvent::button(key)).await
                     }
                     HeldKey::RepeatEvents => {
@@ -2141,6 +2160,7 @@ async fn remote_hold(key: Button, ms: u16) -> Result<RemoteOutcome, crate::bench
                             continue;
                         }
                         SETTLED.reset();
+                        outcome_before = render_outcome_snapshot();
                         let event = InputEvent::ButtonRepeat {
                             button: key,
                             battery_percent: 77,
@@ -2149,9 +2169,11 @@ async fn remote_hold(key: Button, ms: u16) -> Result<RemoteOutcome, crate::bench
                     }
                 }
             }
+            outcome_before
         },
-        || {
+        |outcome_before| {
             finish_hold_settle(
+                outcome_before,
                 REMOTE_SETTLE_MS,
                 || Instant::now().as_millis(),
                 |timeout_ms| async move {
@@ -2480,6 +2502,7 @@ mod tests {
     fn reset_state(view: AppView) {
         while INPUT_EVENTS.try_receive().is_ok() {}
         SETTLED.reset();
+        RENDER_OUTCOME.store(0, Ordering::Relaxed);
         APP_BUSY.store(false, Ordering::Relaxed);
         HELD_KEY.store(held_key_code(HeldKey::RepeatEvents), Ordering::Relaxed);
         ORIENTATION.store(0, Ordering::Relaxed);
@@ -2796,7 +2819,7 @@ mod tests {
             || async {
                 panic!("hold power must not repeat");
             },
-            || async {
+            |_| async {
                 panic!("hold power must not wait for repeat settle");
             },
         ));
@@ -2827,7 +2850,7 @@ mod tests {
             || async {
                 panic!("sticky confirm must not use repeat loop");
             },
-            || async {
+            |_| async {
                 panic!("sticky confirm must not use finish_hold");
             },
         ));
@@ -2856,7 +2879,7 @@ mod tests {
             || async {
                 panic!("sticky confirm must not use repeat loop");
             },
-            || async {
+            |_| async {
                 panic!("power hold must not use finish_hold");
             },
         ));
@@ -2878,8 +2901,10 @@ mod tests {
         let polls = Cell::new(0u8);
 
         // 1. Final repeat refresh and retry both fail (idle, no settle before timeout).
+        let before = render_outcome_snapshot();
         note_app_busy(false);
         let failed_idle = embassy_futures::block_on(finish_hold_settle(
+            before,
             100,
             || now.get(),
             |_| core::future::ready(false),
@@ -2888,8 +2913,10 @@ mod tests {
         assert!(!failed_idle);
 
         // 2. Intermediate settle while busy followed by final repeat settling when busy clears.
+        let before = render_outcome_snapshot();
         note_app_busy(true);
         let settled = embassy_futures::block_on(finish_hold_settle(
+            before,
             100,
             || now.get(),
             |_| core::future::ready(true),
@@ -2898,9 +2925,9 @@ mod tests {
                 polls.set(count);
                 now.set(now.get() + 20);
                 if count == 1 {
-                    SETTLED.signal(());
+                    note_settled();
                 } else if count == 2 {
-                    SETTLED.signal(());
+                    note_settled();
                     note_app_busy(false);
                 }
                 core::future::ready(())
@@ -2909,36 +2936,39 @@ mod tests {
         assert!(settled);
         assert_eq!(polls.get(), 2);
 
-        // 3. Intermediate settle while busy followed by final render+retry failing (no settle when busy clears).
+        // 3. Intermediate settle and final refresh failure both happen between polls
+        //    (leaving SETTLED signaled when app_busy clears).
         now.set(0);
         polls.set(0);
         SETTLED.reset();
+        let before = render_outcome_snapshot();
         note_app_busy(true);
-        let failed_after_intermediate = embassy_futures::block_on(finish_hold_settle(
+        let failed_between_polls = embassy_futures::block_on(finish_hold_settle(
+            before,
             100,
             || now.get(),
             |_| core::future::ready(true),
             || {
-                let count = polls.get() + 1;
-                polls.set(count);
+                polls.set(polls.get() + 1);
                 now.set(now.get() + 20);
-                if count == 1 {
-                    SETTLED.signal(());
-                } else if count == 2 {
-                    note_app_busy(false);
-                }
+                note_settled();
+                note_refresh_failed();
+                note_app_busy(false);
                 core::future::ready(())
             },
         ));
-        assert!(!failed_after_intermediate);
-        assert_eq!(polls.get(), 2);
+        assert!(SETTLED.signaled());
+        assert!(!failed_between_polls);
+        assert_eq!(polls.get(), 1);
 
-        // 4. Coalesced earlier settle while still busy, then busy clears without a new settle.
+        // 4. Busy clears with no new render outcome after `before`.
         now.set(0);
         polls.set(0);
         SETTLED.reset();
+        let before = render_outcome_snapshot();
         note_app_busy(true);
-        let failed_after_busy = embassy_futures::block_on(finish_hold_settle(
+        let no_new_outcome = embassy_futures::block_on(finish_hold_settle(
+            before,
             100,
             || now.get(),
             |_| core::future::ready(true),
@@ -2952,12 +2982,14 @@ mod tests {
                 core::future::ready(())
             },
         ));
-        assert!(!failed_after_busy);
+        assert!(!no_new_outcome);
 
         // 5. Staying busy past the deadline returns false.
         now.set(0);
+        let before = render_outcome_snapshot();
         note_app_busy(true);
         let timed_out = embassy_futures::block_on(finish_hold_settle(
+            before,
             40,
             || now.get(),
             |_| core::future::ready(true),
