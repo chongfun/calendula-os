@@ -38,7 +38,10 @@ use crate::card::RamCard;
 /// What the panel shows, for the page to read between ticks.
 pub struct Panel {
     pub rgba: Vec<u8>,
+    /// The touch epoch: a carried hub light repaint keeps it.
     pub frame_seq: u32,
+    /// Counts every frame the page has to present, a carried one included.
+    pub present_seq: u32,
     /// The last write's [`RefreshMode`] plus one, or zero before the first.
     pub last_refresh: u32,
     pub asleep: bool,
@@ -55,6 +58,7 @@ impl Panel {
         Self {
             rgba: vec![0; display::WIDTH * display::HEIGHT * 4],
             frame_seq: 0,
+            present_seq: 0,
             last_refresh: 0,
             asleep: false,
             frontlight: (0, 0),
@@ -88,15 +92,46 @@ struct Screen {
 }
 
 impl Screen {
-    async fn flush(&mut self, mode: RefreshMode) {
+    fn commit_frame(&mut self, mode: RefreshMode, keep_touch_frame: bool) {
         {
             let mut panel = self.panel.borrow_mut();
             canvas::blit(&self.fb, &mut panel.rgba);
             panel.last_refresh = mode as u32 + 1;
-            panel.frame_seq = panel.frame_seq.wrapping_add(1);
+            panel.present_seq = panel.present_seq.wrapping_add(1);
+            if !keep_touch_frame {
+                panel.frame_seq = panel.frame_seq.wrapping_add(1);
+            }
         }
         self.prev.copy_from(&self.fb);
+    }
+
+    async fn flush(&mut self, mode: RefreshMode, keep_touch_frame: bool) {
+        self.commit_frame(mode, keep_touch_frame);
         Timer::after(Duration::from_millis(busy_ms(mode))).await;
+    }
+
+    async fn flush_with_light(
+        &mut self,
+        mode: RefreshMode,
+        keep_touch_frame: bool,
+        frontlight: &mut FrontlightHardwareTracker,
+    ) {
+        self.commit_frame(mode, keep_touch_frame);
+        let mut wait = core::pin::pin!(Timer::after(Duration::from_millis(busy_ms(mode))));
+        loop {
+            let light = fw_common::wait_frontlight_pwm_change(
+                frontlight.applied_generation(),
+                frontlight.is_asleep(),
+            );
+            match select(wait.as_mut(), light).await {
+                Either::First(()) => break,
+                Either::Second(target) => {
+                    if let Some(pair) = frontlight.sync_from_live(target) {
+                        self.panel.borrow_mut().frontlight = pair;
+                    }
+                }
+            }
+        }
     }
 
     /// Whether a frame would change nothing on the panel.
@@ -112,7 +147,7 @@ impl Screen {
         let mode = self.planner.mode_for_frame(request, false);
         if !self.unchanged(mode) {
             fw_common::invalidate_touch_frame();
-            self.flush(mode).await;
+            self.flush(mode, false).await;
             if request.view == AppView::Reading {
                 self.planner.record_loading_plate(request, mode);
             } else {
@@ -156,8 +191,14 @@ impl Books {
             portrait,
         );
         if let Some(owed) = owed {
-            self.task
-                .rescan(owed, &mut self.card, &mut Host, &mut self.store, portrait);
+            self.task.rescan(
+                owed,
+                &mut self.card,
+                &mut Host,
+                &mut self.store,
+                &mut self.metrics,
+                portrait,
+            );
         }
     }
 
@@ -233,7 +274,7 @@ impl Books {
         }
     }
 
-    fn draw(&mut self, screen: &mut Screen, request: RenderRequest, shows_images: bool) {
+    fn draw(&mut self, screen: &mut Screen, request: RenderRequest, shows_images: bool) -> bool {
         // The reader has no font pack: the card holds one book and nothing
         // else, so only pictures send a page to the card.
         let sd_page =
@@ -260,11 +301,21 @@ impl Books {
                     );
                 });
                 if drawn.is_ok() {
-                    return;
+                    return false;
                 }
             }
         }
-        views::render_with_hit_map(&mut screen.fb, request, &self.store, &mut screen.hit_map);
+        let shows_cover = views::render_home_with_cover_and_hit_map(
+            &mut self.card,
+            &mut screen.fb,
+            request,
+            &self.store,
+            &mut screen.hit_map,
+        );
+        if !shows_cover {
+            views::render_with_hit_map(&mut screen.fb, request, &self.store, &mut screen.hit_map);
+        }
+        shows_cover
     }
 }
 
@@ -344,7 +395,7 @@ pub async fn run(card: RamCard, panel: SharedPanel) {
                     fw_common::latest_frontlight_pwm(),
                 );
                 screen.panel.borrow_mut().frontlight = pair;
-                let cursor = render(&mut screen, &mut books, request).await;
+                let cursor = render(&mut screen, &mut books, &mut frontlight, request).await;
                 if is_restore {
                     held_restore.completed();
                 } else {
@@ -366,8 +417,29 @@ pub async fn run(card: RamCard, panel: SharedPanel) {
                 }
             }
             Either5::First(DisplayCommand::Sleep { generation, .. }) => {
-                let request = held_restore.request_for_sleep(screen.planner.last_app_request());
-                if !sleep(&mut screen, &mut books, request).await {
+                if fw_common::sleep_is_cancelled(generation).is_some() {
+                    continue;
+                }
+                let request = held_restore
+                    .request_for_sleep(screen.planner.last_app_request())
+                    .map(|mut req| {
+                        if let Some((brightness, warmth)) =
+                            frontlight.effective_pair(fw_common::latest_frontlight_pwm())
+                        {
+                            req.frontlight_brightness = brightness;
+                            req.frontlight_warmth = warmth;
+                        }
+                        req
+                    });
+                if !sleep(
+                    &mut screen,
+                    &mut books,
+                    &mut held_restore,
+                    generation,
+                    request,
+                )
+                .await
+                {
                     send_display_event(&DisplayEvent::SleepFailed);
                     POWER_EVENTS
                         .send(PowerEvent::DisplaySleepFailed(generation))
@@ -393,8 +465,15 @@ pub async fn run(card: RamCard, panel: SharedPanel) {
                 if let Some(pair) = light {
                     screen.panel.borrow_mut().frontlight = pair;
                 }
-                if let Some(request) = app_core::sleep_resume_restore_render(reason, request, false)
+                if let Some(mut request) =
+                    app_core::sleep_resume_restore_render(reason, request, false)
                 {
+                    if let Some((brightness, warmth)) = light {
+                        request.frontlight_brightness = brightness;
+                        request.frontlight_warmth = warmth;
+                    }
+                    request.touch_reading_hub =
+                        request.touch_reading_hub.with_relayout_pending(false);
                     held_restore.hold(request);
                 }
             }
@@ -431,10 +510,20 @@ pub async fn run(card: RamCard, panel: SharedPanel) {
 async fn render(
     screen: &mut Screen,
     books: &mut Books,
+    frontlight: &mut FrontlightHardwareTracker,
     mut request: RenderRequest,
 ) -> Option<ChapterCursor> {
-    fw_common::invalidate_touch_frame();
     let last = screen.planner.last_request();
+    let page_turn = last.is_some_and(|shown| app_core::render_is_touch_page_turn(&shown, &request));
+    let light_repaint =
+        last.is_some_and(|shown| app_core::render_is_hub_light_repaint(&shown, &request));
+    let touch_frame_carried = fw_common::fence_touch_frame_for_render(if page_turn {
+        fw_common::FrameCarry::PageTurn
+    } else if light_repaint {
+        fw_common::FrameCarry::HubLight
+    } else {
+        fw_common::FrameCarry::None
+    });
     let context_changed =
         last.map(|last| (last.view, last.book_id)) != Some((request.view, request.book_id));
     books.load_rows(request, context_changed);
@@ -455,21 +544,41 @@ async fn render(
         && last.is_some();
 
     if !deferred {
-        books.draw(screen, request, shows_images);
-        let mode = screen.planner.mode_for_frame(request, shows_pictures);
+        let shows_cover = books.draw(screen, request, shows_images);
+        let shows_pictures = shows_pictures || shows_cover;
+        let mode = if light_repaint {
+            screen.planner.mode_for_light_repaint(request)
+        } else if shows_cover {
+            screen.planner.mode_for_cover_frame(request)
+        } else {
+            screen.planner.mode_for_frame(request, shows_pictures)
+        };
         if screen.unchanged(mode) {
             screen.planner.record_skipped_render(request);
         } else {
-            screen.flush(mode).await;
+            let keep_touch_frame = touch_frame_carried && light_repaint;
+            if light_repaint {
+                screen
+                    .flush_with_light(mode, keep_touch_frame, frontlight)
+                    .await;
+            } else {
+                screen.flush(mode, keep_touch_frame).await;
+            }
             if shows_plate {
                 screen.planner.record_loading_plate(request, mode);
+            } else if light_repaint {
+                screen.planner.record_light_repaint(request, mode);
             } else {
                 screen
                     .planner
                     .record_render_showing(request, mode, shows_pictures);
             }
         }
-        fw_common::publish_touch_frame(&screen.hit_map);
+        if touch_frame_carried {
+            fw_common::publish_carried_touch_frame(&screen.hit_map);
+        } else {
+            fw_common::publish_touch_frame(&screen.hit_map);
+        }
         let mut panel = screen.panel.borrow_mut();
         panel.shown = Some(request);
         panel.shows_page = request.view == AppView::Reading
@@ -513,7 +622,7 @@ async fn open_plate(screen: &mut Screen, books: &mut Books, command: &StorageCom
         }
         OpenPlate::TypeRelayout(request) => {
             let (_, shows_images) = views::pending_type_plate_reads_card(request, &books.store);
-            books.draw(screen, request, shows_images);
+            let _ = books.draw(screen, request, shows_images);
             screen.plate(request).await;
         }
         OpenPlate::None => {}
@@ -521,7 +630,13 @@ async fn open_plate(screen: &mut Screen, books: &mut Books, command: &StorageCom
 }
 
 /// Save what is owed and draw the sleep screen. False when the save failed.
-async fn sleep(screen: &mut Screen, books: &mut Books, request: Option<RenderRequest>) -> bool {
+async fn sleep(
+    screen: &mut Screen,
+    books: &mut Books,
+    held_restore: &mut HeldSleepRestore,
+    generation: u32,
+    request: Option<RenderRequest>,
+) -> bool {
     let mut sequence = SleepSequence::new(STORAGE_COMMANDS.capacity());
     while library_event_holder().sleep_may_proceed() {
         match sequence.next() {
@@ -530,7 +645,22 @@ async fn sleep(screen: &mut Screen, books: &mut Books, request: Option<RenderReq
                 Ok(command) => match sequence.drained(&command) {
                     Drained::Apply => {
                         let portrait = screen.portrait();
-                        books.handle(command, portrait);
+                        let command = fw_common::current_frontlight_command(
+                            command,
+                            fw_common::latest_frontlight_change(),
+                        );
+                        let owed = books.task.handle(
+                            command,
+                            &mut books.card,
+                            &mut Host,
+                            &mut books.store,
+                            &mut books.metrics,
+                            &mut books.sync,
+                            portrait,
+                        );
+                        if let Some(owed) = owed {
+                            books.task.abandon_rescan(owed, &mut Host);
+                        }
                         sequence.applied();
                     }
                     Drained::RequeueAndRefuse => {
@@ -548,16 +678,21 @@ async fn sleep(screen: &mut Screen, books: &mut Books, request: Option<RenderReq
             SleepAction::Proceed => break,
         }
     }
-    if !library_event_holder().sleep_may_proceed() {
+    if !library_event_holder().sleep_may_proceed()
+        || fw_common::sleep_is_cancelled(generation).is_some()
+    {
         return false;
     }
+    held_restore.supersede();
     fw_common::invalidate_touch_frame();
     match request {
-        Some(request) => views::render_sleep(&mut screen.fb, request, &books.store),
+        Some(request) => {
+            views::render_sleep_from_card(&mut books.card, &mut screen.fb, request, &books.store);
+        }
         None => views::render_sleep_blank(&mut screen.fb),
     }
     screen.panel.borrow_mut().asleep = true;
-    screen.flush(RefreshMode::Full).await;
+    screen.flush(RefreshMode::Full, false).await;
     screen.planner.record_sleep(true);
     screen.planner.hold_sleep_frame();
     true

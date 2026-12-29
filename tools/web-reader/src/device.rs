@@ -282,9 +282,14 @@ impl Device {
                 let _ = task.as_mut().poll(&mut context);
             }
             self.answer_power();
-            if SYNC_COMMANDS.try_receive() == Ok(app_core::SyncCommand::Start) {
-                let _ = SYNC_EVENTS
-                    .try_send(app_core::SyncEvent::Failed(app_core::SyncError::RadioInit));
+            while let Ok(command) = SYNC_COMMANDS.try_receive() {
+                if matches!(
+                    command,
+                    app_core::SyncCommand::Start | app_core::SyncCommand::StartHotspot
+                ) {
+                    let _ = SYNC_EVENTS
+                        .try_send(app_core::SyncEvent::Failed(app_core::SyncError::RadioInit));
+                }
             }
         }
     }

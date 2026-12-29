@@ -33,6 +33,8 @@ fn open_with(name: &str, bytes: &[u8], input_model: UiInputModel) -> Bench {
     while fw_common::LIBRARY_EVENTS.try_receive().is_ok() {}
     while fw_common::STORAGE_COMMANDS.try_receive().is_ok() {}
     while fw_common::POWER_EVENTS.try_receive().is_ok() {}
+    while fw_common::SYNC_COMMANDS.try_receive().is_ok() {}
+    while fw_common::SYNC_EVENTS.try_receive().is_ok() {}
     fw_common::invalidate_touch_frame();
     fw_common::set_touch_contact_veto(false);
 
@@ -277,4 +279,103 @@ fn a_picture_is_drawn_and_one_past_the_size_limit_does_not_stop_the_book() {
         web.press(Button::PageNext);
         assert_eq!(web.page(), 1, "{side}");
     }
+}
+
+#[test]
+fn wireless_and_hotspot_both_fail_cleanly_instead_of_hanging() {
+    let mut web = open(&epub("Wireless", 3, 3));
+    web.wait(10);
+    // Home -> Wireless.
+    web.press(Button::Back);
+    web.press(Button::Back);
+    assert_eq!(web.view(), AppView::Home);
+    web.press(Button::Previous);
+    assert_eq!(web.view(), AppView::Wireless);
+
+    // Start hotspot (Next) and confirm it settles to Error(RadioInit), not stuck starting.
+    web.press(Button::Next);
+    web.wait(1);
+    let shown = web.device.panel().shown.expect("a frame");
+    assert_eq!(shown.view, AppView::Wireless);
+    assert_eq!(
+        shown.sync_status,
+        app_core::SyncStatus::Error(app_core::SyncError::RadioInit),
+        "expected hotspot start to fail cleanly, got {:?}",
+        shown.sync_status
+    );
+
+    // Back to Home and re-enter Wireless, then start normal network sync (Confirm).
+    web.press(Button::Back);
+    assert_eq!(web.view(), AppView::Home);
+    web.press(Button::Previous);
+    assert_eq!(web.view(), AppView::Wireless);
+    web.press(Button::Confirm);
+    web.wait(1);
+    let shown = web.device.panel().shown.expect("a frame");
+    assert_eq!(shown.view, AppView::Wireless);
+    assert_eq!(
+        shown.sync_status,
+        app_core::SyncStatus::Error(app_core::SyncError::RadioInit),
+        "expected sync start to fail cleanly, got {:?}",
+        shown.sync_status
+    );
+}
+
+#[test]
+fn hub_light_track_drag_updates_frontlight_and_keeps_touch_frame() {
+    let mut web = open_with("Light.epub", &epub("Light", 4, 6), UiInputModel::TouchFirst);
+    assert_eq!(web.opening, Opening::Open);
+    web.wait(20);
+    let portrait = ::display::fb::FbFrame::Portrait;
+    let at = |x: usize, y: usize| {
+        app_core::touch::TouchPoint::new(
+            (portrait.width() * x / 100) as u16,
+            (portrait.height() * y / 100) as u16,
+        )
+    };
+    // Open the reading hub.
+    web.device.contact(Some(at(50, 50)), web.now);
+    web.now += 60.0;
+    web.device.contact(None, web.now);
+    web.wait(3);
+    assert!(web
+        .device
+        .panel()
+        .shown
+        .expect("a frame")
+        .reading_overlay
+        .is_touch_hub());
+
+    let mut hit_map = ui::hit_map::HitMap::EMPTY;
+    assert!(fw_common::snapshot_touch_frame(&mut hit_map).is_some());
+    let track = hit_map.light_tracks().brightness;
+    assert!(track.w > 0 && track.h > 0, "brightness track missing");
+    let cy = track.y + track.h / 2;
+    let x0 = track.x + track.w / 4;
+    let x1 = track.x + (track.w * 3) / 4;
+    let (frame_before, present_before, light_before) = {
+        let panel = web.device.panel();
+        (panel.frame_seq, panel.present_seq, panel.frontlight.0)
+    };
+
+    web.device
+        .contact(Some(app_core::touch::TouchPoint::new(x0, cy)), web.now);
+    web.now += 30.0;
+    web.device
+        .moved(app_core::touch::TouchPoint::new(x1, cy), web.now);
+    web.wait(1);
+    let (frame_during, present_during, light_during) = {
+        let panel = web.device.panel();
+        (panel.frame_seq, panel.present_seq, panel.frontlight.0)
+    };
+    assert_ne!(light_during, light_before, "expected brightness to change");
+    assert_ne!(present_during, present_before, "expected hub repaint");
+    assert_eq!(
+        frame_during, frame_before,
+        "hub light repaint must keep the touch frame epoch"
+    );
+
+    web.device.contact(None, web.now);
+    web.wait(2);
+    assert_eq!(web.device.panel().frame_seq, frame_before);
 }

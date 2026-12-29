@@ -5,6 +5,8 @@
 //! The page starts a new instance for each book. Copy the name and the bytes
 //! in through `x4_file_buffer`, then call `x4_open_step` until it answers.
 
+#![deny(unsafe_code)]
+
 #[path = "../../web-emulator/src/canvas.rs"]
 mod canvas;
 mod card;
@@ -55,6 +57,8 @@ fn device<R: Default>(f: impl FnOnce(&mut Device) -> R) -> R {
     module(|module| module.device.as_mut().map(f).unwrap_or_default())
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_set_input_model(model: u32) {
     module(|module| {
@@ -66,17 +70,23 @@ pub extern "C" fn x4_set_input_model(model: u32) {
     });
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_set_frontlight_available(available: u32) {
     module(|module| module.frontlight = available != 0);
 }
 
 /// Where the page puts the file's name and then its bytes.
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_file_buffer() -> *mut u8 {
     module(|module| module.buffer.as_mut_ptr())
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_file_buffer_len() -> u32 {
     FILE_BUFFER_BYTES as u32
@@ -84,6 +94,8 @@ pub extern "C" fn x4_file_buffer_len() -> u32 {
 
 /// Start the book on the card, under the UTF-8 name in the buffer's first
 /// `len` bytes. Zero when the card would not take it.
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_file_create(len: u32) -> u32 {
     module(|module| {
@@ -96,6 +108,8 @@ pub extern "C" fn x4_file_create(len: u32) -> u32 {
 
 /// Add the buffer's first `len` bytes to the book. Zero when the card would
 /// not take them.
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_file_append(len: u32) -> u32 {
     module(|module| {
@@ -112,6 +126,8 @@ pub extern "C" fn x4_file_append(len: u32) -> u32 {
 /// Do a little of the work of opening the book, switching the device on the
 /// first time. 0 is still working, 1 is open, 2 is given up, and 16 and up
 /// are the reader's reasons for refusing the book, which its panel also shows.
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_open_step() -> u32 {
     let opening = module(|module| {
@@ -134,26 +150,36 @@ pub extern "C" fn x4_open_step() -> u32 {
     }
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_toggle_frontlight() {
     device(Device::toggle_frontlight);
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_frontlight_brightness() -> u32 {
     device(|device| u32::from(device.panel().frontlight.0))
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_frontlight_warmth() -> u32 {
     device(|device| u32::from(device.panel().frontlight.1))
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_home_tap(now_ms: f64) {
     device(|device| device.home_tap(now_ms));
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_key(button: u32, now_ms: f64) {
     let button = match button {
@@ -168,6 +194,8 @@ pub extern "C" fn x4_key(button: u32, now_ms: f64) {
     device(|device| device.key(button, now_ms));
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_tick(now_ms: f64) {
     device(|device| device.tick(now_ms));
@@ -177,16 +205,22 @@ fn point(x: u32, y: u32) -> TouchPoint {
     TouchPoint::new(x as u16, y as u16)
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_touch_down(x: u32, y: u32, now_ms: f64) {
     device(|device| device.contact(Some(point(x, y)), now_ms));
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_touch_move(x: u32, y: u32, now_ms: f64) {
     device(|device| device.moved(point(x, y), now_ms));
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_touch_up(x: u32, y: u32, now_ms: f64) {
     device(|device| {
@@ -195,16 +229,22 @@ pub extern "C" fn x4_touch_up(x: u32, y: u32, now_ms: f64) {
     });
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_touch_cancel(now_ms: f64) {
     device(|device| device.touch_cancel(now_ms));
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_canvas_to_logical(u: f32, v: f32, orientation: u32, clamp: u32) -> u32 {
     canvas::packed_point(u, v, orientation, clamp != 0)
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_frame_ptr() -> *const u8 {
     module(|module| {
@@ -215,16 +255,32 @@ pub extern "C" fn x4_frame_ptr() -> *const u8 {
     })
 }
 
+/// Changes whenever there is a frame for the page to present.
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn x4_present_seq() -> u32 {
+    device(|device| device.panel().present_seq)
+}
+
+/// The touch epoch of the frame to present. A frame that keeps it has the
+/// layout of the one before, so a finger on the glass stays live through it.
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_frame_seq() -> u32 {
     device(|device| device.panel().frame_seq)
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_last_refresh() -> u32 {
     device(|device| device.panel().last_refresh)
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_sleeping() -> u32 {
     device(|device| u32::from(device.panel().asleep))
@@ -232,6 +288,8 @@ pub extern "C" fn x4_sleeping() -> u32 {
 
 /// The emulator's snapshot, filled in only where the page reads it to turn
 /// the drawn device. Nothing here is saved.
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_snapshot_ptr() -> *const u32 {
     module(|module| {

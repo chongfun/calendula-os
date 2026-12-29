@@ -417,7 +417,7 @@
   .ownbook button { margin: 3px; border: 1px solid var(--line); cursor: pointer; font-size: 14px; padding: 9px 18px; }
   .ownbook button[disabled] { opacity: .55; cursor: default; }
   .ownbook p { font-size: 13.5px; line-height: 1.6; color: var(--prose); margin: 10px 0 0; }
-  .ownbook p:empty { display: none; }
+  .ownbook p:empty { margin: 0; }
   body.dropping .screen { outline: 3px dashed var(--cal); outline-offset: 4px; }
   /* Hints follow the input model. These rules only hide, so the narrow-screen
      rule above still wins for the keyboard hints. */
@@ -1056,7 +1056,7 @@
   function cancelActiveTouch(now) {
     if (activePointerId === null) return;
     clearActivePointer();
-    wasm.x4_touch_cancel(now);
+    runOwnSafe(() => wasm.x4_touch_cancel(now));
   }
 
   function canvasGeometry() {
@@ -1078,11 +1078,16 @@
   // keepsTouch: the frame has the layout the finger went down on, so the
   // touch stays live through the refresh (see presentDrawnFrame).
   async function refresh(mode, keepsTouch = false) {
+    const owner = wasm;
     // Copy the frame out of wasm memory before the first await: a book
     // delivered mid-refresh calls x4_book_alloc, which can grow (and so
     // detach) the memory buffer, zeroing any live view into it.
     const pixels = new Uint8ClampedArray(frame());
     if (touchEnabled && !keepsTouch) cancelActiveTouch(performance.now());
+    if (wasm !== owner) {
+      presentPendingFrame();
+      return;
+    }
     busy = true;
     led.classList.add("on");
     try {
@@ -1102,31 +1107,39 @@
         // FastClean is the panel's one-flicker cleaning waveform; full runs
         // several inversion passes.
         const flashes = mode === 1 ? 3 : 1;
+        let switched = false;
         for (let i = 0; i < flashes; i++) {
           putInverted(pixels);
           await sleep(150);
+          if (wasm !== owner) { switched = true; break; }
           ctx.fillStyle = "#161614";
           ctx.fillRect(0, 0, WIDTH, HEIGHT);
           present();
           await sleep(120);
+          if (wasm !== owner) { switched = true; break; }
           ctx.fillStyle = "#eeece2";
           ctx.fillRect(0, 0, WIDTH, HEIGHT);
           present();
           await sleep(120);
+          if (wasm !== owner) { switched = true; break; }
         }
-        ghosting = false;
-        putFinal(pixels);
-        await sleep(160);
+        if (!switched) {
+          ghosting = false;
+          putFinal(pixels);
+          await sleep(160);
+        }
       }
     } finally {
       led.classList.remove("on");
       busy = false;
-      if (queued !== null) {
+      if (wasm !== owner) {
+        runOwnSafe(() => presentPendingFrame());
+      } else if (queued !== null) {
         const next = queued;
         queued = null;
         press(next);
       } else if (touchEnabled) {
-        presentPendingFrame();
+        runOwnSafe(() => presentPendingFrame());
       }
     }
   }
@@ -1151,20 +1164,27 @@
     return !busy && presentDrawnFrame();
   }
 
-  function pump() {
-    const wanted = samples.x4_book_wanted();
-    if (wanted >= 0) requestBook(wanted);
-    const now = performance.now();
+  function runOwnSafe(fn) {
     try {
-      if (activePointerId !== null) cancelTouchIfGeometryChanged(now);
-      wasm.x4_tick(now);
-      presentPendingFrame();
+      return fn();
     } catch (err) {
       // A book that stops its reader must not stop the page.
       if (wasm === samples) throw err;
       console.error("reader stopped", err);
       closeOwnBook("The reader stopped on this book. The sample books are back.", true);
+      return undefined;
     }
+  }
+
+  function pump() {
+    const wanted = samples.x4_book_wanted();
+    if (wanted >= 0) requestBook(wanted);
+    const now = performance.now();
+    runOwnSafe(() => {
+      if (activePointerId !== null) cancelTouchIfGeometryChanged(now);
+      wasm.x4_tick(now);
+      presentPendingFrame();
+    });
     requestAnimationFrame(pump);
   }
 
@@ -1180,9 +1200,13 @@
 
   function press(button) {
     if (busy) { queued = button; return; }
+    const owner = wasm;
     if (touchEnabled) cancelActiveTouch(performance.now());
-    wasm.x4_key(button, performance.now());
-    presentDrawnFrame();
+    if (wasm !== owner) return;
+    runOwnSafe(() => {
+      wasm.x4_key(button, performance.now());
+      presentDrawnFrame();
+    });
   }
 
   if (touchEnabled) {
@@ -1203,16 +1227,18 @@
 
     canvas.addEventListener("pointerdown", (event) => {
       if (busy || !event.isPrimary || activePointerId !== null) return;
-      if (presentPendingFrame()) return;
-      if (event.pointerType === "mouse" && event.button !== 0) return;
-      const geometry = canvasGeometry();
-      const pt = mapCanvasPointer(event, geometry, false);
-      if (!pt) return;
-      activePointerId = event.pointerId;
-      activePointerGeometry = geometry;
-      try { canvas.setPointerCapture(event.pointerId); } catch (_) {}
-      wasm.x4_touch_down(pt.x, pt.y, performance.now());
-      syncTouchFrame();
+      runOwnSafe(() => {
+        if (presentPendingFrame()) return;
+        if (event.pointerType === "mouse" && event.button !== 0) return;
+        const geometry = canvasGeometry();
+        const pt = mapCanvasPointer(event, geometry, false);
+        if (!pt) return;
+        activePointerId = event.pointerId;
+        activePointerGeometry = geometry;
+        try { canvas.setPointerCapture(event.pointerId); } catch (_) {}
+        wasm.x4_touch_down(pt.x, pt.y, performance.now());
+        syncTouchFrame();
+      });
     });
 
     // A pointer still active while the panel is busy went down on the layout
@@ -1228,13 +1254,15 @@
       const now = performance.now();
       const geometry = canvasGeometry();
       if (cancelTouchIfGeometryChanged(now, geometry)) return;
-      const pt = mapCanvasPointer(event, geometry, true);
-      if (!pt) {
-        cancelActiveTouch(now);
-        return;
-      }
-      wasm.x4_touch_move(pt.x, pt.y, now);
-      syncTouchFrame();
+      runOwnSafe(() => {
+        const pt = mapCanvasPointer(event, geometry, true);
+        if (!pt) {
+          cancelActiveTouch(now);
+          return;
+        }
+        wasm.x4_touch_move(pt.x, pt.y, now);
+        syncTouchFrame();
+      });
     });
 
     canvas.addEventListener("pointerup", (event) => {
@@ -1243,14 +1271,16 @@
       const geometry = canvasGeometry();
       if (cancelTouchIfGeometryChanged(now, geometry)) return;
       clearActivePointer();
-      if (event.pointerType === "mouse" && event.button !== 0) {
-        wasm.x4_touch_cancel(now);
-        return;
-      }
-      const pt = mapCanvasPointer(event, geometry, true);
-      if (pt) wasm.x4_touch_up(pt.x, pt.y, now);
-      else wasm.x4_touch_cancel(now);
-      syncTouchFrame();
+      runOwnSafe(() => {
+        if (event.pointerType === "mouse" && event.button !== 0) {
+          wasm.x4_touch_cancel(now);
+          return;
+        }
+        const pt = mapCanvasPointer(event, geometry, true);
+        if (pt) wasm.x4_touch_up(pt.x, pt.y, now);
+        else wasm.x4_touch_cancel(now);
+        syncTouchFrame();
+      });
     });
 
     const cancelFromPointerEvent = (event) => {
@@ -1291,9 +1321,13 @@
   // The X4 Pro's capacitive Home pad and the H key both call this.
   function homeTap() {
     if (busy || typeof wasm.x4_home_tap !== "function") return;
+    const owner = wasm;
     cancelActiveTouch(performance.now());
-    wasm.x4_home_tap(performance.now());
-    presentPendingFrame();
+    if (wasm !== owner) return;
+    runOwnSafe(() => {
+      wasm.x4_home_tap(performance.now());
+      presentPendingFrame();
+    });
   }
   document.getElementById("k-home").addEventListener("click", homeTap);
   addEventListener("keydown", (event) => {
@@ -1344,6 +1378,7 @@
   const bookStatus = document.getElementById("book-status");
   let readerModule = null;
   let opening = false;
+  let openGeneration = 0;
 
   function changeModule(module, notify = true) {
     if (notify) {
@@ -1353,12 +1388,17 @@
     }
     queued = null;
     wasm = module;
-    // Not a frame number, so the next pass paints whatever is showing.
+    // Not a frame number, so the next pass paints whatever is showing and
+    // cannot treat it as carrying the previous module's touch layout.
     seq = -1;
+    touchFrame = -1;
     bookClose.hidden = module === samples;
   }
 
   function closeOwnBook(message, trapped = false) {
+    openGeneration += 1;
+    opening = false;
+    bookPick.disabled = false;
     if (trapped) {
       changeModule(samples, false);
     } else {
@@ -1372,19 +1412,28 @@
     bookStatus.textContent = message;
   }
 
-  // Answers null once the book is open, or why it is not.
-  async function openOwnBook(file) {
-    if (file.size === 0) return "This file is empty.";
+  // Answers { ok: true, module } once the book is open, { ok: false, problem }
+  // on refusal, or null if a newer open or close superseded this one.
+  async function openOwnBook(file, gen) {
+    if (file.size === 0) return { ok: false, problem: "This file is empty." };
     if (file.size > MAX_BOOK_BYTES) {
-      return "This file is larger than 100 MB, which is the most this page opens.";
+      return {
+        ok: false,
+        problem: "This file is larger than 100 MB, which is the most this page opens.",
+      };
     }
     try {
       readerModule = readerModule || await WebAssembly.compileStreaming(fetch(cfg.reader));
     } catch (err) {
       console.error("reader download failed", err);
-      return "The reader did not download. Check your connection and try again.";
+      return {
+        ok: false,
+        problem: "The reader did not download. Check your connection and try again.",
+      };
     }
+    if (gen !== openGeneration) return null;
     const own = (await WebAssembly.instantiate(readerModule, {})).exports;
+    if (gen !== openGeneration) return null;
     setInputModel(own);
     const room = own.x4_file_buffer_len();
     // Any call can grow memory and detach the last view, so take the address
@@ -1395,46 +1444,60 @@
     };
     const name = new TextEncoder().encode(file.name).subarray(0, room);
     put(name);
-    if (!own.x4_file_create(name.length)) return "This file could not be opened.";
+    if (!own.x4_file_create(name.length)) {
+      return { ok: false, problem: "This file could not be opened." };
+    }
     for (let at = 0; at < file.size; at += room) {
+      if (gen !== openGeneration) return null;
       let bytes;
       try {
         bytes = new Uint8Array(await file.slice(at, at + room).arrayBuffer());
       } catch (_) {
-        return "Your browser could not read this file.";
+        return { ok: false, problem: "Your browser could not read this file." };
       }
+      if (gen !== openGeneration) return null;
       put(bytes);
-      if (!own.x4_file_append(bytes.length)) return "This file could not be opened.";
+      if (!own.x4_file_append(bytes.length)) {
+        return { ok: false, problem: "This file could not be opened." };
+      }
     }
     // A long book takes a while, so let the page draw between steps.
     let answer = 0;
     while (answer === 0) {
+      if (gen !== openGeneration) return null;
       const until = performance.now() + 12;
       while (answer === 0 && performance.now() < until) answer = own.x4_open_step();
       await sleep(0);
     }
-    if (answer !== 1) return REFUSALS[answer] || "Can't open this book.";
-    changeModule(own);
-    return null;
+    if (gen !== openGeneration) return null;
+    if (answer !== 1) {
+      return { ok: false, problem: REFUSALS[answer] || "Can't open this book." };
+    }
+    return { ok: true, module: own };
   }
 
   async function chooseBook(file) {
     if (!file || opening) return;
+    const gen = ++openGeneration;
     opening = true;
     bookPick.disabled = true;
     bookStatus.textContent = "Opening " + file.name + "\u2026";
-    let problem;
+    let result;
     try {
-      problem = await openOwnBook(file);
+      result = await openOwnBook(file, gen);
     } catch (err) {
       console.error("book open failed", err);
-      problem = "The reader stopped while opening this book.";
+      result = { ok: false, problem: "The reader stopped while opening this book." };
     }
+    if (gen !== openGeneration || result === null) return;
     opening = false;
     bookPick.disabled = false;
-    bookStatus.textContent = problem === null
-      ? file.name + " is open on the reader."
-      : file.name + " did not open. " + problem;
+    if (result.ok) {
+      changeModule(result.module);
+      bookStatus.textContent = file.name + " is open on the reader.";
+    } else {
+      bookStatus.textContent = file.name + " did not open. " + result.problem;
+    }
   }
 
   bookPick.addEventListener("click", () => bookFile.click());

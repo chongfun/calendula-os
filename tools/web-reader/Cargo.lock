@@ -184,7 +184,6 @@ name = "display"
 version = "0.1.0"
 dependencies = [
  "embedded-graphics-core",
- "embedded-hal 1.0.0",
 ]
 
 [[package]]

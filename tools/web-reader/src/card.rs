@@ -192,7 +192,7 @@ fn book_file_name(name: &str) -> String {
     };
     let mut clean = String::new();
     for c in stem.trim().chars() {
-        let c = if c.is_control() || "\"*/:<>?\\|".contains(c) {
+        let c = if c.is_control() || c == '\u{FFFF}' || "\"*/:<>?\\|".contains(c) {
             '_'
         } else {
             c
@@ -245,6 +245,7 @@ mod tests {
         assert_eq!(book_file_name("Emma.epub"), "Emma.epub");
         assert_eq!(book_file_name("Emma.EPUB"), "Emma.epub");
         assert_eq!(book_file_name("a/b:c?.epub"), "a_b_c_.epub");
+        assert_eq!(book_file_name("a\u{FFFF}b.epub"), "a_b.epub");
         assert_eq!(book_file_name("._Emma.epub"), "_Emma.epub");
         assert_eq!(book_file_name(".epub"), "Book.epub");
         assert_eq!(book_file_name(""), "Book.epub");

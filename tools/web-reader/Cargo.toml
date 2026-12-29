@@ -13,10 +13,13 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [features]
-# `touch-ui` is always wanted here. It is a feature only because the storage
-# crate's test device, which the tests include, reads it by that name.
+# `touch-ui` and `outline-fonts` are declared because the tests include
+# `storage/tests/support/mod.rs`, which checks those feature names.
+# `touch-ui` is always enabled; `outline-fonts` stays off because this module
+# has no font pack.
 default = ["touch-ui"]
 touch-ui = []
+outline-fonts = []
 # Xteink X3 geometry (792x528), as in `tools/web-emulator`.
 device-x3 = ["display/device-x3", "storage/device-x3"]
 
@@ -46,3 +49,9 @@ opt-level = "s"
 lto = true
 codegen-units = 1
 panic = "abort"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
