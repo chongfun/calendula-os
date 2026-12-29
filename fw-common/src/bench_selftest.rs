@@ -2042,23 +2042,21 @@ async fn finish_hold_settle<
         return false;
     }
     if app_busy() {
-        let mut settled_after_busy = false;
         while app_busy() {
             if now_ms() >= deadline {
                 return false;
             }
             if SETTLED.signaled() {
                 SETTLED.reset();
-                settled_after_busy = true;
                 continue;
             }
             sleep_poll().await;
         }
         if SETTLED.signaled() {
             SETTLED.reset();
-            settled_after_busy = true;
+            return true;
         }
-        return settled_after_busy;
+        return false;
     }
     true
 }
@@ -2889,7 +2887,7 @@ mod tests {
         ));
         assert!(!failed_idle);
 
-        // 2. Coalesced earlier settle while still busy, followed by final repeat settling.
+        // 2. Intermediate settle while busy followed by final repeat settling when busy clears.
         note_app_busy(true);
         let settled = embassy_futures::block_on(finish_hold_settle(
             100,
@@ -2899,7 +2897,9 @@ mod tests {
                 let count = polls.get() + 1;
                 polls.set(count);
                 now.set(now.get() + 20);
-                if count == 2 {
+                if count == 1 {
+                    SETTLED.signal(());
+                } else if count == 2 {
                     SETTLED.signal(());
                     note_app_busy(false);
                 }
@@ -2909,7 +2909,31 @@ mod tests {
         assert!(settled);
         assert_eq!(polls.get(), 2);
 
-        // 3. Coalesced earlier settle while still busy, then busy clears without a new settle.
+        // 3. Intermediate settle while busy followed by final render+retry failing (no settle when busy clears).
+        now.set(0);
+        polls.set(0);
+        SETTLED.reset();
+        note_app_busy(true);
+        let failed_after_intermediate = embassy_futures::block_on(finish_hold_settle(
+            100,
+            || now.get(),
+            |_| core::future::ready(true),
+            || {
+                let count = polls.get() + 1;
+                polls.set(count);
+                now.set(now.get() + 20);
+                if count == 1 {
+                    SETTLED.signal(());
+                } else if count == 2 {
+                    note_app_busy(false);
+                }
+                core::future::ready(())
+            },
+        ));
+        assert!(!failed_after_intermediate);
+        assert_eq!(polls.get(), 2);
+
+        // 4. Coalesced earlier settle while still busy, then busy clears without a new settle.
         now.set(0);
         polls.set(0);
         SETTLED.reset();
@@ -2930,7 +2954,7 @@ mod tests {
         ));
         assert!(!failed_after_busy);
 
-        // 4. Staying busy past the deadline returns false.
+        // 5. Staying busy past the deadline returns false.
         now.set(0);
         note_app_busy(true);
         let timed_out = embassy_futures::block_on(finish_hold_settle(
