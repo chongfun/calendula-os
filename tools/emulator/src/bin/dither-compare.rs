@@ -24,8 +24,9 @@ use proto::image::SinkError;
 use std::error::Error;
 use std::fs;
 use std::hint::black_box;
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 use ui::reading::{fit_image, fit_inline_image, fits_inline, PageBox};
@@ -88,7 +89,7 @@ struct Args {
 }
 
 impl Args {
-    fn parse(args: impl Iterator<Item = String>) -> Result<Self, String> {
+    fn parse(args: impl Iterator<Item = String>) -> Result<Option<Self>, String> {
         let mut parsed = Self {
             out: PathBuf::from("target/dither-compare"),
             portrait: false,
@@ -110,14 +111,14 @@ impl Args {
                 }
                 "--match" => parsed.filter = Some(args.next().ok_or("--match needs text")?),
                 "--no-builtin" => parsed.builtin = false,
-                "--help" | "-h" => return Err(USAGE.into()),
+                "--help" | "-h" => return Ok(None),
                 option if option.starts_with("--") => {
                     return Err(format!("unknown option: {option}\n{USAGE}"))
                 }
                 path => parsed.paths.push(PathBuf::from(path)),
             }
         }
-        Ok(parsed)
+        Ok(Some(parsed))
     }
 }
 
@@ -131,14 +132,47 @@ struct Picture {
     luma: Vec<u8>,
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
-    let args = match Args::parse(std::env::args().skip(1)) {
-        Ok(args) => args,
-        Err(message) => {
-            eprintln!("{message}");
-            std::process::exit(2);
+fn parse_args_or_print_help(
+    args: impl Iterator<Item = String>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<Option<Args>, ExitCode> {
+    match Args::parse(args) {
+        Ok(Some(args)) => Ok(Some(args)),
+        Ok(None) => {
+            if let Err(error) = writeln!(stdout, "{USAGE}") {
+                let _ = writeln!(stderr, "{error}");
+                return Err(ExitCode::FAILURE);
+            }
+            Ok(None)
         }
+        Err(message) => {
+            let _ = writeln!(stderr, "{message}");
+            Err(ExitCode::from(2))
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let args = match parse_args_or_print_help(
+        std::env::args().skip(1),
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    ) {
+        Ok(Some(args)) => args,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(code) => return code,
     };
+    match run(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let page_box = PageBox::for_portrait(args.portrait);
     let column = (page_box.right - page_box.left) as u32;
     let rows = (page_box.bottom - page_box.top) as u32;
@@ -1002,14 +1036,47 @@ mod tests {
             "a.epub",
             "b.png",
         ])
-        .expect("parses");
+        .expect("parses")
+        .expect("not help");
         assert!(args.portrait && args.builtin);
         assert_eq!(args.limit, 3);
         assert_eq!(args.filter.as_deref(), Some("plate"));
         assert_eq!(args.paths.len(), 2);
         assert_eq!(args.out, PathBuf::from("target/dither-compare"));
+        assert!(matches!(parse(&["--help"]), Ok(None)));
+        assert!(matches!(parse(&["-h"]), Ok(None)));
         assert!(parse(&["--limit"]).is_err());
         assert!(parse(&["--nope"]).is_err());
+    }
+
+    #[test]
+    fn help_prints_usage_to_stdout_and_exits_successfully() {
+        for flag in ["--help", "-h"] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let result = parse_args_or_print_help(
+                std::iter::once(String::from(flag)),
+                &mut stdout,
+                &mut stderr,
+            );
+            assert!(matches!(result, Ok(None)), "{flag}");
+            assert!(
+                String::from_utf8_lossy(&stdout).contains("usage: dither-compare"),
+                "{flag}: {:?}",
+                String::from_utf8_lossy(&stdout)
+            );
+            assert!(stderr.is_empty(), "{flag}");
+        }
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let result = parse_args_or_print_help(
+            std::iter::once(String::from("--nope")),
+            &mut stdout,
+            &mut stderr,
+        );
+        assert!(matches!(result, Err(code) if code == ExitCode::from(2)));
+        assert!(stdout.is_empty());
+        assert!(String::from_utf8_lossy(&stderr).contains("unknown option"));
     }
 
     #[test]
