@@ -181,9 +181,10 @@ impl Framebuffer {
         self.gray.clear();
     }
 
-    /// Gray is copied only into a frame that has a layer for it.
+    /// Copy pixels, frame orientation, and gray (only into a frame that has a layer for it).
     pub fn copy_from(&mut self, other: &Self) {
         self.data.copy_from_slice(other.bytes());
+        self.frame = other.frame;
         self.gray.copy_from(&other.gray);
     }
 
@@ -1121,6 +1122,25 @@ mod tests {
             assert_eq!(frame.map_to_native(0, fh), None);
             assert_eq!(frame.native_to_frame(WIDTH, 0), None);
             assert_eq!(frame.native_to_frame(0, HEIGHT), None);
+        }
+    }
+
+    #[test]
+    fn copy_from_preserves_frame_orientation_and_pixels() {
+        for frame in ALL_FRAMES {
+            let mut src = Framebuffer::new();
+            src.set_frame(frame);
+            src.set_pixel(1, 2, false);
+
+            let mut dst = Framebuffer::new();
+            assert_eq!(dst.frame(), FbFrame::Native);
+            dst.copy_from(&src);
+
+            assert_eq!(dst.frame(), frame);
+            assert_eq!(dst.frame_width(), frame.width());
+            assert_eq!(dst.frame_height(), frame.height());
+            assert_eq!(dst.bytes(), src.bytes());
+            assert!(!dst.pixel(1, 2));
         }
     }
 }

@@ -1004,3 +1004,17 @@ const _: () = {
     let (c3, w3) = frontlight_duties(100, 100);
     assert!(c3 == 0 && w3 == 1023);
 };
+
+/// One byte the host sent to the USB console, for the bench's `remote`
+/// scenario. It reads the Serial/JTAG FIFO through its registers. Creating
+/// esp-hal's driver resets the peripheral that esp-println logs through and
+/// drops the host's connection.
+#[cfg(feature = "bench-selftest")]
+pub fn console_rx_byte() -> Option<u8> {
+    let regs = esp_hal::peripherals::USB_DEVICE::regs();
+    regs.ep1_conf()
+        .read()
+        .serial_out_ep_data_avail()
+        .bit_is_set()
+        .then(|| regs.ep1().read().rdwr_byte().bits())
+}

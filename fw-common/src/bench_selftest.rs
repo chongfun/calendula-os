@@ -30,7 +30,9 @@
 //! dismantles the EPUB scratch and only a reset gets reading back), so the
 //! powercut campaign's HTTP control channel cannot be borrowed for anything
 //! that measures the reading path. The scenario is compiled in and runs
-//! itself; the host only resets and listens.
+//! itself; the host only resets and listens. The one exception is the
+//! `remote` scenario, which takes its presses from serial instead of a
+//! script (`bench_remote`), for checks nobody has written a scenario for.
 
 use core::cell::Cell;
 use critical_section::Mutex;
@@ -115,7 +117,7 @@ static SELECTION: AtomicU16 = AtomicU16::new(u16::MAX);
 /// `invalid=` record naming it without threading the name through every call.
 static SCENARIO: AtomicU8 = AtomicU8::new(u8::MAX);
 
-const SCENARIOS: [&str; 8] = [
+const SCENARIOS: [&str; 9] = [
     "page-turn",
     "storage-cache",
     "folder-nav",
@@ -124,6 +126,7 @@ const SCENARIOS: [&str; 8] = [
     "panel-refresh",
     "deep-sleep",
     "touch-report",
+    "remote",
 ];
 
 fn set_scenario(name: &str) {
@@ -392,9 +395,47 @@ pub fn sleep_run_is_over() -> bool {
     SLEEP_RUN_OVER.load(Ordering::Relaxed)
 }
 
+/// Most recent display render outcome observed by `app_task`:
+/// bit 0 is `1` for `Settled`, `0` for `RefreshFailed`; bits 31..1 are a
+/// monotonic sequence counter.
+static RENDER_OUTCOME: AtomicU32 = AtomicU32::new(0);
+
+fn record_render_outcome(settled: bool) {
+    let _ = RENDER_OUTCOME.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
+        let next_count = (prev >> 1).wrapping_add(1);
+        Some((next_count << 1) | u32::from(settled))
+    });
+}
+
+fn render_outcome_snapshot() -> u32 {
+    RENDER_OUTCOME.load(Ordering::Relaxed)
+}
+
+fn render_outcome_is_settled(snapshot: u32) -> bool {
+    (snapshot & 1) == 1
+}
+
 /// Called by the app task when a render settles.
 pub fn note_settled() {
+    record_render_outcome(true);
     SETTLED.signal(());
+}
+
+/// Called by the app task when a display refresh fails (`DisplayEvent::RefreshFailed`).
+pub fn note_refresh_failed() {
+    record_render_outcome(false);
+}
+
+static APP_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Called by the app task before each wait for its next event, with whether
+/// it has a render, a book open or parked storage work in flight.
+pub fn note_app_busy(busy: bool) {
+    APP_BUSY.store(busy, Ordering::Relaxed);
+}
+
+fn app_busy() -> bool {
+    APP_BUSY.load(Ordering::Relaxed) || !INPUT_EVENTS.is_empty()
 }
 
 fn view_code(view: AppView) -> u8 {
@@ -1781,13 +1822,524 @@ async fn scenario_sleep_sync() -> Result_ {
     "sleep-refused"
 }
 
+/// What a held key sends after its press. The two input tasks differ, and
+/// `remote` follows the board it runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldKey {
+    /// `InputEvent::ButtonRepeat`, as the C3 ladder debouncer sends, with
+    /// Back and Confirm repeats dropped outside the two list views.
+    RepeatEvents,
+    /// The press again, as the S3's `DigitalButton` sends.
+    Presses,
+    /// `DigitalButton` repeats for page keys, and `ConfirmPowerButton` for
+    /// `Confirm` (reTerminal Sticky): a short press sends `Confirm` on release,
+    /// while a hold sends `Power` once and never sends `Confirm`.
+    PressesWithConfirmPower,
+}
+
+static HELD_KEY: AtomicU8 = AtomicU8::new(0);
+
+fn held_key() -> HeldKey {
+    match HELD_KEY.load(Ordering::Relaxed) {
+        1 => HeldKey::Presses,
+        2 => HeldKey::PressesWithConfirmPower,
+        _ => HeldKey::RepeatEvents,
+    }
+}
+
+fn held_key_code(held_key: HeldKey) -> u8 {
+    match held_key {
+        HeldKey::RepeatEvents => 0,
+        HeldKey::Presses => 1,
+        HeldKey::PressesWithConfirmPower => 2,
+    }
+}
+
+/// How often a held key repeats: 32 polls of 15 ms on both input tasks
+/// (`app_core::buttons::REPEAT_COOLDOWN_TICKS`, `DigitalButton::REPEAT_TICKS`).
+const HELD_KEY_REPEAT_MS: u64 = 480;
+
+/// Hold duration before a shared Confirm/Power key emits `Power` at the 15 ms
+/// S3 input cadence (`ConfirmPowerButton::HOLD_TICKS`).
+const CONFIRM_POWER_HOLD_MS: u64 = crate::board::ConfirmPowerButton::HOLD_TICKS as u64 * 15;
+
+/// Ceiling on the render a remote key or tap waits for before it answers
+/// `settled=0`, and on the wait for an idle app ahead of it. A key that
+/// changes nothing pays all of it, so this is kept near the slowest first
+/// paint a press produces and the host follows a slow open with `quiet`.
+const REMOTE_SETTLE_MS: u64 = 8_000;
+
+/// Ceiling on `quiet`, on top of the window it was asked for.
+const REMOTE_QUIET_BUDGET_MS: u64 = 60_000;
+
+/// Ceiling on a frame dump. The display task serves it between its own
+/// jobs, and a cold library scan holds that task for most of a minute.
+const REMOTE_FRAME_MS: u64 = 90_000;
+
+/// How often an input waiting for the app to go idle looks again.
+const REMOTE_IDLE_POLL_MS: u64 = 20;
+
+/// How long past its own hold a scripted touch may take to lift before the
+/// input task is taken to be parked.
+#[cfg(feature = "touch-ui")]
+const REMOTE_LIFT_GRACE_MS: u64 = 2_000;
+
+/// Two input polls of 15 ms, with margin.
+#[cfg(feature = "touch-ui")]
+const REMOTE_TAP_RESOLVE_MS: u64 = 40;
+
+/// The published state, as the tail of every `remote:` reply. `-1` stands
+/// for a page or list cursor the current view does not have.
+struct RemoteState;
+
+impl core::fmt::Display for RemoteState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let page = match current_page() {
+            u32::MAX => -1,
+            page => i64::from(page),
+        };
+        let selection = match current_selection() {
+            u16::MAX => -1,
+            selection => i32::from(selection),
+        };
+        write!(
+            f,
+            "view={} page={} sel={} depth={} busy={} touch={} t_ms={}",
+            view_name(current_view()),
+            page,
+            selection,
+            current_depth(),
+            u8::from(app_busy()),
+            u8::from(is_touch_bench()),
+            Instant::now().as_millis()
+        )
+    }
+}
+
+enum RemoteOutcome {
+    Plain,
+    Settled(bool),
+    #[cfg_attr(not(feature = "touch-ui"), allow(dead_code))] // Built by the touch tap alone.
+    Tapped {
+        acted: bool,
+        settled: bool,
+    },
+    Quiet(bool),
+    Frame(crate::bench_remote::FrameSummary),
+}
+
+fn remote_refuse(seq: Option<u16>, reason: crate::bench_remote::Reject) {
+    match seq {
+        Some(seq) => runtime_log!("remote: seq={} ok=0 err={}", seq, reason.as_str()),
+        None => runtime_log!("remote: seq=? ok=0 err={}", reason.as_str()),
+    }
+}
+
+async fn remote_settled() -> bool {
+    SETTLED
+        .wait()
+        .with_timeout(Duration::from_millis(REMOTE_SETTLE_MS))
+        .await
+        .is_ok()
+}
+
+/// Wait out work already in flight, then arm the settle signal for the
+/// input about to be sent. The reply then reports the input's own settle,
+/// and a tap does not land mid-refresh, where it is dropped as stale. If
+/// the reader is still busy at the 8 s deadline, returns `false` so the
+/// caller refuses the input with `busy` instead of injecting it.
+async fn remote_arm_with<F: core::future::Future<Output = ()>>(
+    timeout_ms: u64,
+    mut now_ms: impl FnMut() -> u64,
+    mut sleep_poll: impl FnMut() -> F,
+) -> bool {
+    let give_up = now_ms().saturating_add(timeout_ms);
+    while app_busy() {
+        if now_ms() >= give_up {
+            return false;
+        }
+        sleep_poll().await;
+    }
+    SETTLED.reset();
+    true
+}
+
+async fn remote_arm() -> bool {
+    remote_arm_with(
+        REMOTE_SETTLE_MS,
+        || Instant::now().as_millis(),
+        || Timer::after(Duration::from_millis(REMOTE_IDLE_POLL_MS)),
+    )
+    .await
+}
+
+/// `await_quiet`, and the app with nothing in flight at the end of it. A
+/// book that builds for a while without painting is silent but not done.
+async fn remote_quiet(quiet_ms: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(quiet_ms + REMOTE_QUIET_BUDGET_MS);
+    loop {
+        let left = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis();
+        if !await_quiet(quiet_ms, left).await {
+            return false;
+        }
+        if !app_busy() {
+            return true;
+        }
+    }
+}
+
+/// One raw key, exactly as named. This skips the orientation and front-pair
+/// mapping, and the firmware decides what the key does.
+async fn remote_key(key: Button) -> Result<RemoteOutcome, crate::bench_remote::Reject> {
+    if !remote_arm().await {
+        return Err(crate::bench_remote::Reject::Busy);
+    }
+    inject_input(key, key, InputEvent::button(key)).await;
+    if key == Button::Power {
+        // Power asks for sleep, which settles nothing and takes the serial
+        // port down with it. Answer while there is still a port.
+        return Ok(RemoteOutcome::Settled(false));
+    }
+    Ok(RemoteOutcome::Settled(remote_settled().await))
+}
+
+async fn remote_act_armed<S: core::future::Future<Output = bool>>(
+    action: Button,
+    wait_settled: impl FnOnce() -> S,
+) -> Result<RemoteOutcome, crate::bench_remote::Reject> {
+    if !press(action).await {
+        // A touch-first view with no target for this action.
+        return Err(crate::bench_remote::Reject::Unsupported);
+    }
+    if action == Button::Power {
+        // Power asks for sleep, which sends Asleep rather than Settled.
+        return Ok(RemoteOutcome::Settled(false));
+    }
+    Ok(RemoteOutcome::Settled(wait_settled().await))
+}
+
+async fn remote_act(action: Button) -> Result<RemoteOutcome, crate::bench_remote::Reject> {
+    if !remote_arm().await {
+        return Err(crate::bench_remote::Reject::Busy);
+    }
+    remote_act_armed(action, remote_settled).await
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoldPlan {
+    PowerNow,
+    ConfirmAsPower { after_ms: u64 },
+    ConfirmOnRelease { after_ms: u64 },
+    PressAndRepeat,
+}
+
+fn plan_hold(kind: HeldKey, key: Button, ms: u16, confirm_power_hold_ms: u64) -> HoldPlan {
+    if key == Button::Power {
+        HoldPlan::PowerNow
+    } else if kind == HeldKey::PressesWithConfirmPower && key == Button::Confirm {
+        if u64::from(ms) >= confirm_power_hold_ms {
+            HoldPlan::ConfirmAsPower {
+                after_ms: confirm_power_hold_ms,
+            }
+        } else {
+            HoldPlan::ConfirmOnRelease {
+                after_ms: u64::from(ms),
+            }
+        }
+    } else {
+        HoldPlan::PressAndRepeat
+    }
+}
+
+async fn finish_hold_settle<
+    W: core::future::Future<Output = bool>,
+    P: core::future::Future<Output = ()>,
+>(
+    outcome_before: u32,
+    timeout_ms: u64,
+    mut now_ms: impl FnMut() -> u64,
+    mut wait_one_settle: impl FnMut(u64) -> W,
+    mut sleep_poll: impl FnMut() -> P,
+) -> bool {
+    let deadline = now_ms().saturating_add(timeout_ms);
+    let remaining = deadline.saturating_sub(now_ms());
+    if !wait_one_settle(remaining).await {
+        return false;
+    }
+    while app_busy() {
+        if now_ms() >= deadline {
+            return false;
+        }
+        sleep_poll().await;
+    }
+    let outcome_after = render_outcome_snapshot();
+    outcome_after != outcome_before && render_outcome_is_settled(outcome_after)
+}
+
+async fn remote_hold_armed<
+    D: core::future::Future<Output = ()>,
+    S: core::future::Future<Output = bool>,
+    R: core::future::Future<Output = u32>,
+    H: core::future::Future<Output = bool>,
+>(
+    plan: HoldPlan,
+    wait_ms: impl FnOnce(u64) -> D,
+    wait_settled: impl FnOnce() -> S,
+    repeat_loop: impl FnOnce() -> R,
+    finish_hold: impl FnOnce(u32) -> H,
+) -> RemoteOutcome {
+    match plan {
+        HoldPlan::PowerNow => {
+            inject_input(
+                Button::Power,
+                Button::Power,
+                InputEvent::button(Button::Power),
+            )
+            .await;
+            RemoteOutcome::Settled(false)
+        }
+        HoldPlan::ConfirmAsPower { after_ms } => {
+            wait_ms(after_ms).await;
+            inject_input(
+                Button::Power,
+                Button::Power,
+                InputEvent::button(Button::Power),
+            )
+            .await;
+            RemoteOutcome::Settled(false)
+        }
+        HoldPlan::ConfirmOnRelease { after_ms } => {
+            wait_ms(after_ms).await;
+            inject_input(
+                Button::Confirm,
+                Button::Confirm,
+                InputEvent::button(Button::Confirm),
+            )
+            .await;
+            RemoteOutcome::Settled(wait_settled().await)
+        }
+        HoldPlan::PressAndRepeat => {
+            let outcome_before = repeat_loop().await;
+            RemoteOutcome::Settled(finish_hold(outcome_before).await)
+        }
+    }
+}
+
+async fn remote_hold(key: Button, ms: u16) -> Result<RemoteOutcome, crate::bench_remote::Reject> {
+    if !remote_arm().await {
+        return Err(crate::bench_remote::Reject::Busy);
+    }
+    let kind = held_key();
+    let outcome = remote_hold_armed(
+        plan_hold(kind, key, ms, CONFIRM_POWER_HOLD_MS),
+        |delay_ms| Timer::after(Duration::from_millis(delay_ms)),
+        remote_settled,
+        || async {
+            let mut outcome_before = render_outcome_snapshot();
+            inject_input(key, key, InputEvent::button(key)).await;
+            let release = Instant::now() + Duration::from_millis(u64::from(ms));
+            loop {
+                let repeat = Instant::now() + Duration::from_millis(HELD_KEY_REPEAT_MS);
+                if repeat > release {
+                    Timer::at(release).await;
+                    break;
+                }
+                Timer::at(repeat).await;
+                match kind {
+                    HeldKey::Presses | HeldKey::PressesWithConfirmPower => {
+                        SETTLED.reset();
+                        outcome_before = render_outcome_snapshot();
+                        inject_input(key, key, InputEvent::button(key)).await
+                    }
+                    HeldKey::RepeatEvents => {
+                        let in_list =
+                            matches!(current_view(), Some(AppView::Library | AppView::Chapters));
+                        if matches!(key, Button::Back | Button::Confirm) && !in_list {
+                            continue;
+                        }
+                        SETTLED.reset();
+                        outcome_before = render_outcome_snapshot();
+                        let event = InputEvent::ButtonRepeat {
+                            button: key,
+                            battery_percent: 77,
+                        };
+                        inject_input(key, key, event).await;
+                    }
+                }
+            }
+            outcome_before
+        },
+        |outcome_before| {
+            finish_hold_settle(
+                outcome_before,
+                REMOTE_SETTLE_MS,
+                || Instant::now().as_millis(),
+                |timeout_ms| async move {
+                    SETTLED
+                        .wait()
+                        .with_timeout(Duration::from_millis(timeout_ms))
+                        .await
+                        .is_ok()
+                },
+                || Timer::after(Duration::from_millis(REMOTE_IDLE_POLL_MS)),
+            )
+        },
+    )
+    .await;
+    Ok(outcome)
+}
+
+#[cfg(feature = "touch-ui")]
+async fn remote_tap(x: u16, y: u16, ms: u16) -> Result<RemoteOutcome, crate::bench_remote::Reject> {
+    use crate::bench_remote::{self as remote, Reject};
+
+    if !remote_arm().await {
+        return Err(Reject::Busy);
+    }
+    let actions_before = remote::touch_action_count();
+    if !remote::begin_touch(app_core::touch::TouchPoint::new(x, y), ms) {
+        return Err(Reject::Busy);
+    }
+    let lift_budget = Duration::from_millis(u64::from(ms) + REMOTE_LIFT_GRACE_MS);
+    if remote::touch_lifted()
+        .with_timeout(lift_budget)
+        .await
+        .is_err()
+    {
+        remote::cancel_touch();
+        return Err(Reject::Timeout);
+    }
+    // The lift is signaled at the top of the input poll that resolves it.
+    // Give that poll, and one more, time to send its action.
+    Timer::after(Duration::from_millis(REMOTE_TAP_RESOLVE_MS)).await;
+    let acted = remote::touch_action_count() != actions_before;
+    // A contact that resolved to nothing paints nothing, so there is no
+    // settle to wait for.
+    let settled = acted && remote_settled().await;
+    Ok(RemoteOutcome::Tapped { acted, settled })
+}
+
+#[cfg(not(feature = "touch-ui"))]
+async fn remote_tap(
+    _x: u16,
+    _y: u16,
+    _ms: u16,
+) -> Result<RemoteOutcome, crate::bench_remote::Reject> {
+    Err(crate::bench_remote::Reject::Unsupported)
+}
+
+async fn remote_frame(seq: u16) -> Result<RemoteOutcome, crate::bench_remote::Reject> {
+    use crate::bench_remote::{self as remote, Reject};
+
+    remote::request_frame(seq);
+    match remote::frame_dumped()
+        .with_timeout(Duration::from_millis(REMOTE_FRAME_MS))
+        .await
+    {
+        Ok(Some(summary)) => Ok(RemoteOutcome::Frame(summary)),
+        Ok(None) => Err(Reject::Unsupported),
+        Err(_) => {
+            remote::cancel_frame_request();
+            Err(Reject::Timeout)
+        }
+    }
+}
+
+/// `remote`: do what the host's next line says, answer, and wait for another.
+/// See [`crate::bench_remote`] for the wire format. Each command is answered
+/// before the next is read. It has no end and so no terminal record: a
+/// `--strict` capture of it has nothing to certify.
+async fn scenario_remote() -> Result_ {
+    use crate::bench_remote::{self as remote, Verb};
+
+    runtime_log!(
+        "remote: ready proto={} {}",
+        remote::PROTOCOL_VERSION,
+        RemoteState
+    );
+    loop {
+        let command = match remote::next_command().await {
+            Ok(command) => command,
+            Err(rejection) => {
+                remote_refuse(rejection.seq, rejection.reason);
+                continue;
+            }
+        };
+        let seq = command.seq;
+        let outcome = match command.verb {
+            Verb::State => Ok(RemoteOutcome::Plain),
+            Verb::Ping => {
+                let view = current_view().unwrap_or(AppView::Home);
+                let activity = note_power_activity(view);
+                let _ = POWER_EVENTS.try_send(PowerEvent::Activity(view, activity));
+                Ok(RemoteOutcome::Plain)
+            }
+            Verb::Key(key) => remote_key(key).await,
+            Verb::Act(action) => remote_act(action).await,
+            Verb::Hold { key, ms } => remote_hold(key, ms).await,
+            Verb::Tap { x, y, ms } => remote_tap(x, y, ms).await,
+            Verb::Quiet { ms } => Ok(RemoteOutcome::Quiet(remote_quiet(u64::from(ms)).await)),
+            Verb::Fb => remote_frame(seq).await,
+        };
+        let verb = command.verb.name();
+        match outcome {
+            Ok(RemoteOutcome::Plain) => {
+                runtime_log!("remote: seq={} ok=1 verb={} {}", seq, verb, RemoteState);
+            }
+            Ok(RemoteOutcome::Settled(settled)) => runtime_log!(
+                "remote: seq={} ok=1 verb={} settled={} {}",
+                seq,
+                verb,
+                u8::from(settled),
+                RemoteState
+            ),
+            Ok(RemoteOutcome::Tapped { acted, settled }) => runtime_log!(
+                "remote: seq={} ok=1 verb={} acted={} settled={} {}",
+                seq,
+                verb,
+                u8::from(acted),
+                u8::from(settled),
+                RemoteState
+            ),
+            Ok(RemoteOutcome::Quiet(quiet)) => runtime_log!(
+                "remote: seq={} ok=1 verb={} quiet={} {}",
+                seq,
+                verb,
+                u8::from(quiet),
+                RemoteState
+            ),
+            Ok(RemoteOutcome::Frame(frame)) => match frame.gray_crc {
+                Some(gray_crc) => runtime_log!(
+                    "remote: seq={} ok=1 verb={} w={} h={} crc={:08x} gcrc={:08x} {}",
+                    seq,
+                    verb,
+                    frame.width,
+                    frame.height,
+                    frame.crc,
+                    gray_crc,
+                    RemoteState
+                ),
+                None => runtime_log!(
+                    "remote: seq={} ok=1 verb={} w={} h={} crc={:08x} {}",
+                    seq,
+                    verb,
+                    frame.width,
+                    frame.height,
+                    frame.crc,
+                    RemoteState
+                ),
+            },
+            Err(reason) => remote_refuse(Some(seq), reason),
+        }
+    }
+}
+
 /// Which scenario this build runs, from `BENCH_SCENARIO` at compile time.
-///
-/// Compile time and not run time because there is nothing to ask: the radio
-/// is off by design (see the module header) and the firmware reads no
-/// serial. Every scenario is compiled into every bench build, so the choice
-/// costs a rebuild and a flash rather than a code path that only some builds
-/// type-check.
+/// The scripted scenarios have nothing to ask at run time: the radio is off
+/// by design and only `remote` reads serial. Every scenario is compiled in,
+/// so the choice costs a rebuild and not a path only some builds type-check.
 fn scenario_name() -> &'static str {
     option_env!("BENCH_SCENARIO").unwrap_or("page-turn")
 }
@@ -1858,6 +2410,12 @@ async fn scenario_touch_report() -> Result_ {
     DONE
 }
 
+/// Whether this build runs `remote`, so a board starts its serial reader
+/// for that scenario alone and the timing suites keep an untouched port.
+pub fn remote_selected() -> bool {
+    scenario_name() == "remote"
+}
+
 /// The scenario driver, configured with the board's default orientation and
 /// injected-input telemetry logger.
 ///
@@ -1867,8 +2425,10 @@ async fn scenario_touch_report() -> Result_ {
 pub async fn run_with_config(
     default_orientation: DisplayOrientation,
     log_injected_input: fn(Button, Button),
+    held_key: HeldKey,
 ) {
     DEFAULT_ORIENTATION.store(orientation_code(default_orientation), Ordering::Relaxed);
+    HELD_KEY.store(held_key_code(held_key), Ordering::Relaxed);
     critical_section::with(|cs| {
         LOG_INJECTED_INPUT.borrow(cs).set(Some(log_injected_input));
     });
@@ -1910,13 +2470,14 @@ pub async fn run_with_config(
             result
         }
         "touch-report" => scenario_touch_report().await,
+        "remote" => scenario_remote().await,
         other => {
             // Naming a scenario that does not exist should say so rather
             // than quietly running the default, which would report a
             // page-turn capture under whatever name was asked for.
             runtime_log!(
                 "bench-selftest: unknown scenario {}, doing nothing. \
-                 Valid: page-turn storage-cache folder-nav reader-soak sleep-sync panel-refresh deep-sleep touch-report",
+                 Valid: page-turn storage-cache folder-nav reader-soak sleep-sync panel-refresh deep-sleep touch-report remote",
                 other
             );
             "unknown-scenario"
@@ -1941,6 +2502,9 @@ mod tests {
     fn reset_state(view: AppView) {
         while INPUT_EVENTS.try_receive().is_ok() {}
         SETTLED.reset();
+        RENDER_OUTCOME.store(0, Ordering::Relaxed);
+        APP_BUSY.store(false, Ordering::Relaxed);
+        HELD_KEY.store(held_key_code(HeldKey::RepeatEvents), Ordering::Relaxed);
         ORIENTATION.store(0, Ordering::Relaxed);
         DEFAULT_ORIENTATION.store(0, Ordering::Relaxed);
         FRONT_BUTTONS.store(0, Ordering::Relaxed);
@@ -2194,5 +2758,316 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn remote_arm_returns_false_when_app_stays_busy() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_state(AppView::Reading);
+
+        let now = Cell::new(0u64);
+        note_app_busy(true);
+        let armed = embassy_futures::block_on(remote_arm_with(
+            40,
+            || now.get(),
+            || {
+                now.set(now.get() + 20);
+                core::future::ready(())
+            },
+        ));
+        assert!(!armed);
+        assert_eq!(now.get(), 40);
+
+        note_app_busy(false);
+        SETTLED.signal(());
+        let armed = embassy_futures::block_on(remote_arm_with(
+            40,
+            || now.get(),
+            || {
+                now.set(now.get() + 20);
+                core::future::ready(())
+            },
+        ));
+        assert!(armed);
+        assert!(!SETTLED.signaled());
+    }
+
+    #[test]
+    fn remote_act_and_hold_power_reply_immediately_with_settled_zero() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_state(AppView::Reading);
+
+        let act_outcome = embassy_futures::block_on(remote_act_armed(Button::Power, || async {
+            panic!("act power must not wait for settle");
+        }));
+        assert!(matches!(act_outcome, Ok(RemoteOutcome::Settled(false))));
+        let first = embassy_futures::block_on(recv_input());
+        assert_eq!(first, InputEvent::button(Button::Power));
+        assert!(INPUT_EVENTS.try_receive().is_err());
+
+        let hold_outcome = embassy_futures::block_on(remote_hold_armed(
+            plan_hold(
+                HeldKey::Presses,
+                Button::Power,
+                1_000,
+                CONFIRM_POWER_HOLD_MS,
+            ),
+            |_| core::future::ready(()),
+            || async {
+                panic!("hold power must not wait for settle");
+            },
+            || async {
+                panic!("hold power must not repeat");
+            },
+            |_| async {
+                panic!("hold power must not wait for repeat settle");
+            },
+        ));
+        assert!(matches!(hold_outcome, RemoteOutcome::Settled(false)));
+        let second = embassy_futures::block_on(recv_input());
+        assert_eq!(second, InputEvent::button(Button::Power));
+        assert!(INPUT_EVENTS.try_receive().is_err());
+    }
+
+    #[test]
+    fn sticky_confirm_power_hold_distinguishes_click_from_power_hold() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_state(AppView::Home);
+
+        let waited = Cell::new(0u64);
+        let short = embassy_futures::block_on(remote_hold_armed(
+            plan_hold(
+                HeldKey::PressesWithConfirmPower,
+                Button::Confirm,
+                100,
+                CONFIRM_POWER_HOLD_MS,
+            ),
+            |ms| {
+                waited.set(ms);
+                core::future::ready(())
+            },
+            || core::future::ready(true),
+            || async {
+                panic!("sticky confirm must not use repeat loop");
+            },
+            |_| async {
+                panic!("sticky confirm must not use finish_hold");
+            },
+        ));
+        assert!(matches!(short, RemoteOutcome::Settled(true)));
+        assert_eq!(waited.get(), 100);
+        assert_eq!(
+            embassy_futures::block_on(recv_input()),
+            InputEvent::button(Button::Confirm)
+        );
+        assert!(INPUT_EVENTS.try_receive().is_err());
+
+        let long = embassy_futures::block_on(remote_hold_armed(
+            plan_hold(
+                HeldKey::PressesWithConfirmPower,
+                Button::Confirm,
+                900,
+                CONFIRM_POWER_HOLD_MS,
+            ),
+            |ms| {
+                waited.set(ms);
+                core::future::ready(())
+            },
+            || async {
+                panic!("power hold must not wait for settle");
+            },
+            || async {
+                panic!("sticky confirm must not use repeat loop");
+            },
+            |_| async {
+                panic!("power hold must not use finish_hold");
+            },
+        ));
+        assert!(matches!(long, RemoteOutcome::Settled(false)));
+        assert_eq!(waited.get(), CONFIRM_POWER_HOLD_MS);
+        assert_eq!(
+            embassy_futures::block_on(recv_input()),
+            InputEvent::button(Button::Power)
+        );
+        assert!(INPUT_EVENTS.try_receive().is_err());
+    }
+
+    #[test]
+    fn hold_completion_waits_for_final_repeat_and_rejects_failed_or_timed_out_settle() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_state(AppView::Reading);
+
+        let now = Cell::new(0u64);
+        let polls = Cell::new(0u8);
+
+        // 1. Final repeat refresh and retry both fail (idle, no settle before timeout).
+        let before = render_outcome_snapshot();
+        note_app_busy(false);
+        let failed_idle = embassy_futures::block_on(finish_hold_settle(
+            before,
+            100,
+            || now.get(),
+            |_| core::future::ready(false),
+            || core::future::ready(()),
+        ));
+        assert!(!failed_idle);
+
+        // 2. Intermediate settle while busy followed by final repeat settling when busy clears.
+        let before = render_outcome_snapshot();
+        note_app_busy(true);
+        let settled = embassy_futures::block_on(finish_hold_settle(
+            before,
+            100,
+            || now.get(),
+            |_| core::future::ready(true),
+            || {
+                let count = polls.get() + 1;
+                polls.set(count);
+                now.set(now.get() + 20);
+                if count == 1 {
+                    note_settled();
+                } else if count == 2 {
+                    note_settled();
+                    note_app_busy(false);
+                }
+                core::future::ready(())
+            },
+        ));
+        assert!(settled);
+        assert_eq!(polls.get(), 2);
+
+        // 3. Intermediate settle and final refresh failure both happen between polls
+        //    (leaving SETTLED signaled when app_busy clears).
+        now.set(0);
+        polls.set(0);
+        SETTLED.reset();
+        let before = render_outcome_snapshot();
+        note_app_busy(true);
+        let failed_between_polls = embassy_futures::block_on(finish_hold_settle(
+            before,
+            100,
+            || now.get(),
+            |_| core::future::ready(true),
+            || {
+                polls.set(polls.get() + 1);
+                now.set(now.get() + 20);
+                note_settled();
+                note_refresh_failed();
+                note_app_busy(false);
+                core::future::ready(())
+            },
+        ));
+        assert!(SETTLED.signaled());
+        assert!(!failed_between_polls);
+        assert_eq!(polls.get(), 1);
+
+        // 4. Busy clears with no new render outcome after `before`.
+        now.set(0);
+        polls.set(0);
+        SETTLED.reset();
+        let before = render_outcome_snapshot();
+        note_app_busy(true);
+        let no_new_outcome = embassy_futures::block_on(finish_hold_settle(
+            before,
+            100,
+            || now.get(),
+            |_| core::future::ready(true),
+            || {
+                let count = polls.get() + 1;
+                polls.set(count);
+                now.set(now.get() + 20);
+                if count == 2 {
+                    note_app_busy(false);
+                }
+                core::future::ready(())
+            },
+        ));
+        assert!(!no_new_outcome);
+
+        // 5. Staying busy past the deadline returns false.
+        now.set(0);
+        let before = render_outcome_snapshot();
+        note_app_busy(true);
+        let timed_out = embassy_futures::block_on(finish_hold_settle(
+            before,
+            40,
+            || now.get(),
+            |_| core::future::ready(true),
+            || {
+                now.set(now.get() + 20);
+                core::future::ready(())
+            },
+        ));
+        assert!(!timed_out);
+        assert_eq!(now.get(), 40);
+    }
+
+    #[test]
+    fn queued_repeat_prevents_earlier_settle_from_completing_hold() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_state(AppView::Reading);
+
+        // Failure case: an earlier render settles while the final repeat sits in
+        // INPUT_EVENTS; app_task dequeues it and marks busy while awaiting a full
+        // DISPLAY_COMMANDS queue, then the repeat's render fails.
+        let before = render_outcome_snapshot();
+        let _ = INPUT_EVENTS.try_send(InputEvent::button(Button::Next));
+        note_settled();
+        assert!(app_busy());
+
+        let now = Cell::new(0u64);
+        let polls = Cell::new(0u8);
+        let failed = embassy_futures::block_on(finish_hold_settle(
+            before,
+            100,
+            || now.get(),
+            |_| core::future::ready(true),
+            || {
+                let count = polls.get() + 1;
+                polls.set(count);
+                now.set(now.get() + 20);
+                if count == 1 {
+                    assert!(INPUT_EVENTS.try_receive().is_ok());
+                    note_app_busy(true);
+                } else if count == 2 {
+                    note_refresh_failed();
+                    note_app_busy(false);
+                }
+                core::future::ready(())
+            },
+        ));
+        assert!(!failed);
+        assert_eq!(polls.get(), 2);
+
+        // Success case: same ordering, except the repeat's render succeeds.
+        reset_state(AppView::Reading);
+        let before = render_outcome_snapshot();
+        let _ = INPUT_EVENTS.try_send(InputEvent::button(Button::Next));
+        note_settled();
+        assert!(app_busy());
+
+        now.set(0);
+        polls.set(0);
+        let succeeded = embassy_futures::block_on(finish_hold_settle(
+            before,
+            100,
+            || now.get(),
+            |_| core::future::ready(true),
+            || {
+                let count = polls.get() + 1;
+                polls.set(count);
+                now.set(now.get() + 20);
+                if count == 1 {
+                    assert!(INPUT_EVENTS.try_receive().is_ok());
+                    note_app_busy(true);
+                } else if count == 2 {
+                    note_settled();
+                    note_app_busy(false);
+                }
+                core::future::ready(())
+            },
+        ));
+        assert!(succeeded);
+        assert_eq!(polls.get(), 2);
     }
 }

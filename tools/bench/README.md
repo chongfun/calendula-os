@@ -4,6 +4,11 @@
 `bench:` telemetry, and summarizes development bench runs. It does not control
 the reader over serial; current hardware suites are guided workflows.
 
+`tools/bench/remote.py` is the tool that does control it. Against a
+`BENCH_SCENARIO=remote` bench build it presses keys, taps the screen and
+saves the frame the panel was given. See "Host-driven checks" in
+`docs/agents/bench.md`.
+
 ## Common runs
 
 ```sh

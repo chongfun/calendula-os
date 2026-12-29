@@ -21,6 +21,29 @@ pub mod app;
 pub mod app_desc;
 #[cfg(feature = "bench-selftest")]
 pub mod bench;
+// The line grammar and frame encoding are plain logic, so the ordinary host
+// test run covers them without the bench feature.
+#[cfg(any(test, feature = "bench-selftest"))]
+pub mod bench_remote;
+
+/// The display task's idle wait: `$idle`, and nothing else, unless this is
+/// a bench build. There a `remote` session's frame requests are served
+/// while it runs (see `bench_remote::serving_frames` for the arguments).
+#[cfg(not(feature = "bench-selftest"))]
+#[macro_export]
+macro_rules! display_idle_wait {
+    ($idle:expr, $vouched:expr, $width:expr, $height:expr, $pixel:expr $(,)?) => {
+        $idle
+    };
+}
+
+#[cfg(feature = "bench-selftest")]
+#[macro_export]
+macro_rules! display_idle_wait {
+    ($idle:expr, $vouched:expr, $width:expr, $height:expr, $pixel:expr $(,)?) => {
+        $crate::bench_remote::serving_frames($idle, $vouched, $width, $height, $pixel)
+    };
+}
 #[cfg(feature = "bench-selftest")]
 pub mod bench_selftest;
 pub mod board;

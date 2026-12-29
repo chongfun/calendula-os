@@ -203,6 +203,10 @@ async fn main(spawner: Spawner) {
     spawner.spawn(app(wake_into_reading).expect("app task not yet spawned"));
     #[cfg(feature = "bench-selftest")]
     spawner.spawn(bench_selftest::run().expect("bench_selftest task not yet spawned"));
+    #[cfg(feature = "bench-selftest")]
+    if bench_selftest::remote_selected() {
+        spawner.spawn(bench_selftest::remote_rx().expect("remote_rx task not yet spawned"));
+    }
 
     esp_println::println!(
         "s3-boot: tasks spawned board={} chip=esp32s3",
