@@ -1188,8 +1188,18 @@ fn a_picture_book_from_another_board_makes_its_cover() {
 
     drop_cover(&card, &path);
     fit_index_to_another_board(&card, &index_path);
+    let stale_index = card.read(&index_path).expect("stale index");
+    let stage_path = path.replace(COVER_FILE, proto::image::index::IMAGE_REFIT_FILE);
+    assert_eq!(
+        cover_pass(&mut device, &|| true),
+        Some(CoverOutcome::Cancelled)
+    );
+    assert_eq!(card.read(&index_path), Some(stale_index));
+    assert_eq!(card.read(&path), None);
+    assert_eq!(card.read(&stage_path), None);
     assert_eq!(cover_pass(&mut device, &|| false), Some(CoverOutcome::Made));
     assert_eq!(card.read(&path).as_ref(), Some(&expected_cover));
+    assert_eq!(card.read(&stage_path), None);
     let index_after = card.read(&index_path).expect("index");
     assert_eq!(index_after[16..24], index_before[16..24]);
 

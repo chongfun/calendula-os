@@ -3006,11 +3006,13 @@ its pagination, so no build runs that would make the index again. The first
 decode or cover pass refits it instead after opening the cache directory as a
 writer (`open_v2_book_dir_for_writer*`, checking its claim and settling any cut
 carry before reclaiming packs; `book_images::open_book_images_to_decode`,
-`proto::image::index::refit_image_index`): it forgets every decode, gives the
-header this board's boxes, and deletes both packs. Probes, inline marks and
+`proto::image::index::prepare_refit_image_index`): it checks `gives_way` and
+the session budget between block runs, forgets every decode, stages the new
+header and fan-out in `IMGREF.TMP`, overwrites sector 0 of `IMAGES.BIN`,
+reclaims both packs, and removes `IMGREF.TMP`. Probes, inline marks and
 reading places hold on any board and stay, so the EPUB is not read again until
-an image decodes. The header is written last, so a refit cut part way starts
-over.
+an image decodes. Stopping early leaves sector 0 untouched, and a torn sector-0
+write recovers from `IMGREF.TMP` on the next open.
 
 Decodes are scheduled by the storage task. An open or a chapter jump decodes
 the images of the page it is about to announce first, giving way to a press

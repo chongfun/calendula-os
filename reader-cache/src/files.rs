@@ -4129,6 +4129,7 @@ where
         CACHE_TOC_FILE,
         CACHE_COVER_FILE,
         CACHE_CONTENT_FILE,
+        proto::image::index::IMAGE_REFIT_FILE,
         proto::image::index::IMAGE_INDEX_FILE,
         proto::image::pack::LANDSCAPE_PACK_FILE,
         proto::image::pack::PORTRAIT_PACK_FILE,
