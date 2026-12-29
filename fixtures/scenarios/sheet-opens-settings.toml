@@ -1,0 +1,29 @@
+# With the key sheet up over a portrait page, the front Next key opens
+# Settings. Back there names the book, since it returns to the page.
+
+[[steps]]
+library = "Scanned"
+count = 1
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+library = "Loaded"
+book_id = 2
+pages = 3
+chapters = 1
+
+# Back raises the sheet, and Next acts on its settings icon.
+[[steps]]
+button = "Back"
+
+[[steps]]
+button = "Next"
+
+[expect]
+view = "Settings"
+orientation = "portrait-left"
+selection = 0
+reading_sheet = false
+book_id = 2

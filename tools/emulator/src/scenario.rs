@@ -109,6 +109,9 @@ struct Expect {
     selection: Option<u16>,
     orientation: Option<String>,
     front_buttons: Option<String>,
+    /// Whether a portrait reading page raises the key sheet before Back and
+    /// Confirm act.
+    key_sheet: Option<bool>,
     refresh_policy: Option<String>,
     font_size: Option<String>,
     line_spacing: Option<String>,
@@ -372,6 +375,12 @@ impl Scenario {
                     "expected front buttons {expected:?}, got {:?}",
                     state.front_buttons
                 ));
+            }
+        }
+        if let Some(key_sheet) = self.expect.key_sheet {
+            let actual = state.reading_keys == app_core::ReadingKeys::Sheet;
+            if actual != key_sheet {
+                return Err(format!("expected key_sheet {key_sheet}, got {actual}"));
             }
         }
         if let Some(policy) = &self.expect.refresh_policy {

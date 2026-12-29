@@ -871,6 +871,9 @@ async fn run_inner(
                 // overview is the exception: its list arrives in a beat, so it
                 // waits for that Loaded rather than painting a partial frame.
                 chapter_touch_fence.on_transition(state.view, dispatched.pending_chapters_request);
+                // The book's folder lists in a beat too, so the Library the
+                // key sheet opened paints once, with that folder's rows.
+                let awaiting_book_folder = awaiting_book_folder(&previous, &state);
                 #[cfg(feature = "touch-ui")]
                 if dispatched.pending_chapters_request.is_some()
                     || awaiting_jump_result
@@ -881,7 +884,11 @@ async fn run_inner(
                     // the matching ChaptersLoaded or Loaded lands.
                     crate::invalidate_touch_frame();
                 }
-                if awaiting_chapter_list || awaiting_jump_result || awaiting_relayout_result {
+                if awaiting_chapter_list
+                    || awaiting_jump_result
+                    || awaiting_relayout_result
+                    || awaiting_book_folder
+                {
                     render_pending = false;
                     // The frame that answers this wait carries the light too.
                     #[cfg(feature = "touch-ui")]
@@ -1391,6 +1398,18 @@ fn app_nothing_in_flight(
         && opening_book.is_none()
         && !suppress_input_until_open_settled
         && !chapter_fence_active
+}
+
+/// Whether this transition asked storage for the open book's folder. A
+/// command storage never took has already settled the wait, so it paints.
+fn awaiting_book_folder(previous: &ReaderState, state: &ReaderState) -> bool {
+    let locating = |state: &ReaderState| {
+        matches!(
+            state.library_browse,
+            app_core::LibraryBrowse::Locating { .. }
+        )
+    };
+    locating(state) && !locating(previous)
 }
 
 #[cfg(any(test, feature = "bench-selftest"))]
@@ -3484,6 +3503,9 @@ fn log_storage_command(label: &str, command: StorageCommand) {
         StorageCommand::AdoptTitleIndex { request_id, browse_epoch, .. } => crate::runtime_log!(
             "app: storage {label} adopt title index request={request_id} browse={browse_epoch}"
         ),
+        StorageCommand::ShowBookFolder { request_id } => {
+            crate::runtime_log!("app: storage {label} show book folder request={request_id}")
+        }
     }
 }
 

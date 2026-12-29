@@ -1,0 +1,45 @@
+# The Key sheet row in landscape. The footer hint says what the value does
+# in place of the line about the page keys.
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+# Portrait to buttons-below landscape. This hold maps keys directly.
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[expect]
+view = "Settings"
+orientation = "landscape-bottom"
+selection = 10
+key_sheet = true
