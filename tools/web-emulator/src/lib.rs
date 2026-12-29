@@ -99,7 +99,10 @@ struct WebEmulator {
     /// `places` as the page saves it (`x4_places_ptr`): u32::MAX for none.
     place_words: [u32; SHELF.len()],
     ops: Vec<(f64, Op)>,
+    /// The touch epoch: a carried hub light repaint keeps it.
     frame_seq: u32,
+    /// Counts every frame the page has to present, a carried one included.
+    present_seq: u32,
     last_refresh: u32,
     refresh_count: u64,
     snapshot: [u32; 11],
@@ -152,6 +155,7 @@ impl WebEmulator {
             place_words: [u32::MAX; SHELF.len()],
             ops: Vec::new(),
             frame_seq: 0,
+            present_seq: 0,
             last_refresh: 0,
             refresh_count: 0,
             snapshot: [0; 11],
@@ -563,6 +567,7 @@ impl WebEmulator {
                         if cached {
                             awaiting_relayout_result = true;
                             self.frame_seq = self.frame_seq.wrapping_add(1);
+                            self.present_seq = self.present_seq.wrapping_add(1);
                             self.displayed_hit_map = HitMap::EMPTY;
                             REOPEN_BOOK_MS
                         } else {
@@ -1000,6 +1005,12 @@ impl WebEmulator {
             self.cached_layouts.insert(relayout.layout_key);
         }
         self.render(RenderKind::Page);
+        // The firmware ends a light drag on a library redraw, the one that
+        // keeps the hub's frame included.
+        if self.edge_slide.is_active() {
+            let eff = self.edge_slide.force_finalize(&self.state);
+            self.record_edge_slide_effect(eff, 0.0);
+        }
     }
 
     /// Build the paginated store for `book_index` if its body has arrived
@@ -1428,6 +1439,7 @@ impl WebEmulator {
         self.last_refresh = RefreshMode::Full as u32 + 1;
         self.refresh_count += 1;
         self.frame_seq = self.frame_seq.wrapping_add(1);
+        self.present_seq = self.present_seq.wrapping_add(1);
     }
 
     fn finish_frame(&mut self, request: app_core::RenderRequest) {
@@ -1449,6 +1461,7 @@ impl WebEmulator {
         self.last_refresh = mode as u32 + 1;
         self.blit();
         self.refresh_count += 1;
+        self.present_seq = self.present_seq.wrapping_add(1);
         if !carried {
             self.frame_seq = self.frame_seq.wrapping_add(1);
         }
@@ -2115,11 +2128,11 @@ pub extern "C" fn x4_frame_ptr() -> *const u8 {
     with_emulator(|emu| emu.rgba.as_ptr())
 }
 
-// Exported wasm C ABI symbol.
+/// Changes whenever there is a frame for the page to present.
 #[allow(unsafe_code)]
 #[no_mangle]
-pub extern "C" fn x4_frame_seq() -> u32 {
-    with_emulator(|emu| emu.frame_seq)
+pub extern "C" fn x4_present_seq() -> u32 {
+    with_emulator(|emu| emu.present_seq)
 }
 
 /// Refresh mode of the most recent panel write: 0 none, 1 full, 2 fast,
@@ -4018,7 +4031,7 @@ mod tests {
                 emu.frontlight_pwm_count,
                 emu.frontlight_save_count,
             );
-            let frame = emu.frame_seq;
+            let (frame, presented) = (emu.frame_seq, emu.present_seq);
             emu.touch_down(x0, cy, now);
             emu.touch_move(x1, cy, now + 20.0);
             let level = level_at(track, x1);
@@ -4027,6 +4040,7 @@ mod tests {
             assert_eq!(emu.refresh_count, r0 + 1);
             assert_eq!(emu.last_refresh, RefreshMode::Fast as u32 + 1);
             assert_eq!(emu.frame_seq, frame, "the drag keeps its frame");
+            assert_ne!(emu.present_seq, presented, "the page draws the knob");
             assert!(emu.touch.is_active() && emu.edge_slide.track_active());
             pump(&mut emu, now + 40.0);
             assert_eq!(emu.refresh_count, r0 + 1);
@@ -4091,7 +4105,33 @@ mod tests {
             assert_eq!(emu.state.frontlight_brightness, brightness);
             assert_eq!(emu.refresh_count, r0 + 5);
             assert!(has_step(&emu, false, false));
-            let _ = now;
+
+            // A book load that redraws the hub ends a drag on the value it
+            // reached, though the hub keeps its frame.
+            let track = tracks.warmth;
+            let cy = u32::from(track.y + track.h / 2);
+            let (x0, x1) = (
+                u32::from(track.x + track.w / 2),
+                u32::from(track.x + (track.w * 3) / 4),
+            );
+            let save1 = emu.frontlight_save_count;
+            emu.touch_down(x0, cy, now);
+            emu.touch_move(x1, cy, now + 20.0);
+            assert!(emu.edge_slide.track_active());
+            let frame = emu.frame_seq;
+            let book = ReaderSource::from_book_id(emu.state.book_id)
+                .sd_index()
+                .expect("a shelf book");
+            emu.finish_open(book, true, None);
+            assert!(emu.state.reading_overlay.is_touch_hub());
+            assert_eq!(emu.frame_seq, frame, "the hub kept its frame");
+            assert!(!emu.edge_slide.is_active());
+            assert_eq!(emu.frontlight_save_count, save1 + 1);
+            assert_eq!(emu.state.frontlight_warmth, level_at(track, x1));
+            emu.touch_move(x0, cy, now + 40.0);
+            assert_eq!(emu.state.frontlight_warmth, level_at(track, x1));
+            emu.touch_up(x0, cy, now + 60.0);
+            assert_eq!(emu.frontlight_save_count, save1 + 1);
         }
     }
 

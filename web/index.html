@@ -1109,10 +1109,10 @@
     }
   }
 
-  let seq = wasm.x4_frame_seq();
+  let seq = wasm.x4_present_seq();
   function presentPendingFrame() {
     if (busy) return false;
-    const now = wasm.x4_frame_seq();
+    const now = wasm.x4_present_seq();
     if (now === seq) return false;
     seq = now;
     refresh(wasm.x4_last_refresh());
@@ -1144,7 +1144,7 @@
     if (busy) { queued = button; return; }
     if (touchEnabled) cancelActiveTouch(performance.now());
     wasm.x4_key(button, performance.now());
-    const now = wasm.x4_frame_seq();
+    const now = wasm.x4_present_seq();
     if (now !== seq) {
       seq = now;
       refresh(wasm.x4_last_refresh());

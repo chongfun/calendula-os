@@ -8841,8 +8841,10 @@ pub fn render_is_touch_page_turn(shown: &RenderRequest, next: &RenderRequest) ->
 /// display keeps them live and a finger on a light track keeps its drag.
 #[cfg(feature = "touch-ui")]
 pub fn render_is_hub_light_repaint(shown: &RenderRequest, next: &RenderRequest) -> bool {
-    // The time, the battery and the send stamp move no target either.
+    // The time, the battery, the send stamp and the build progress the
+    // display fills in move no target either.
     let mut relit = *shown;
+    relit.footer_percent = next.footer_percent;
     relit.kind = next.kind;
     relit.last_button = next.last_button;
     relit.frontlight_brightness = next.frontlight_brightness;
@@ -16283,6 +16285,15 @@ mod tests {
         relit.battery_percent = shown.battery_percent.saturating_sub(1);
         assert!(render_is_hub_light_repaint(&shown, &relit));
         assert!(render_is_hub_light_repaint(&shown, &shown));
+        // The display stamps build progress on the frame it draws and the
+        // app sends none, so the shown frame may carry any and the next none.
+        let mut building = shown;
+        building.footer_percent = Some(40);
+        assert!(render_is_hub_light_repaint(&building, &relit));
+        assert!(render_is_hub_light_repaint(&building, &shown));
+        let mut further = relit;
+        further.footer_percent = Some(41);
+        assert!(render_is_hub_light_repaint(&building, &further));
 
         // A page turned under the hub, another sheet, a bare page and a
         // board with no light are each some other frame.

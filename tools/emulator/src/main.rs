@@ -2102,6 +2102,12 @@ impl Emulator {
         }
         if self.touch_jump_pending.is_none() && self.type_relayout_pending.is_none() {
             self.render(app_core::RenderKind::Page);
+            // The firmware ends a light drag on a library redraw, the one
+            // that keeps the hub's frame included.
+            if self.edge_slide.is_active() {
+                let eff = self.edge_slide.force_finalize(&self.state);
+                self.record_edge_slide_effect(eff);
+            }
         }
         // A scan says how many books the catalog holds; what the Library
         // screen shows is a folder listing, which the storage task sends
@@ -10468,6 +10474,34 @@ mod tests {
             assert_eq!(emu.refresh_count(), r0 + 1, "nothing more to draw");
             assert_eq!(emu.frontlight_save_count(), save0 + 1);
             assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchHub);
+
+            // A library redraw during a drag ends it on the value reached,
+            // though the hub it draws keeps the same frame.
+            let (_, _, save0) = light_counts(&emu);
+            emu.touch_down(x2, cy, clock, None);
+            clock += 20;
+            emu.touch_move(x0, cy, clock);
+            let level = track_level(track, x0);
+            assert!(emu.edge_slide.track_active());
+            let (r0, frame) = (emu.refresh_count(), emu.frame_epoch);
+            emu.library_event(LibraryEvent::Scanned {
+                count: emu.state().library_count,
+                catalog_epoch: emu.state().catalog_epoch,
+            });
+            assert!(emu.refresh_count() > r0);
+            assert_eq!(emu.frame_epoch, frame, "the hub kept its frame");
+            assert!(!emu.edge_slide.is_active());
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchHub);
+            assert_eq!(emu.frontlight_save_count(), save0 + 1);
+            assert_eq!(emu.last_frontlight_save(), Some((level, 0)));
+            clock += 20;
+            emu.touch_move(x2, cy, clock);
+            assert_eq!(emu.state().frontlight_brightness, level);
+            clock += 20;
+            emu.touch_up(None, clock);
+            clock += app_core::TOUCH_STEP_REPAINT_CONTACT_RETRY_MS + 20;
+            emu.advance_clock(clock);
+            assert_eq!(emu.frontlight_save_count(), save0 + 1);
 
             // 2. The Home key during a drag: the value reached is saved, and
             // the key closes the hub as it always does.
