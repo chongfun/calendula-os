@@ -966,6 +966,14 @@ described above. `fb` took 1.8 s for Home and about 5 s for a page of text,
 and each PNG was read by eye, since no emulator has this board to compare
 with. The frame is 480 x 800 and 1-bit.
 
+Re-verified on the same Sticky (`app1`, `--uart-bridge`) on 2026-12-28:
+`start`, `state`, `ping`, `quiet`, a blank-margin miss tap (`acted=0` in
+0.18 s), opening a book, `key`, `hold page-next 600`, `act`, Reading Hub,
+`hold confirm 200` (< 405 ms, staying awake), `hold confirm 500` (≥ 405 ms,
+returning `settled=0` in 0.50 s and entering deep sleep), `reset` waking
+back to Home in 6.56 s, and `stop` all behaved as described above, with
+`fb` taking 4.92 s for Home (with a cover) and 5.17 s for Reading.
+
 Measured on an Xteink X4 Pro (ESP32-S3, 8 MB PSRAM, USB-Serial/JTAG) on
 2026-12-28. `start`, `state`, `ping`, `quiet`, taps (including a blank-margin
 miss returning `acted=0` in 0.18 s, opening a book, Reading Hub, Library, a
