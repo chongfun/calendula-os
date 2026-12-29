@@ -6,6 +6,27 @@ edition = "2021"
 [lints]
 workspace = true
 
+[features]
+# How book pictures are dithered to 1 bpp (`proto::image::dither`). With none
+# of these on, the build stores the bits it always has: the white-point
+# stretch into Floyd-Steinberg. Each feature swaps or adds one step, the three
+# are independent, and any mix of them is a valid pipeline. They are here to
+# compare the pipelines on the panel's glass, and are off in every
+# release. A firmware crate forwards them (`fw-c3`, `fw-s3`).
+#
+# The image index and the book cache add the selected pipeline to their
+# versions (`DitherPipeline::version_tag`). A card that a build with another
+# pipeline wrote is laid out and decoded again, book by book as each is
+# opened, and so is a card going back to a default build.
+#
+# The tone curve from marigold-os in place of the white-point stretch: 256
+# bytes of flash.
+dither-tone-curve = []
+# Atkinson's kernel in place of Floyd-Steinberg's. Same scratch.
+dither-atkinson = []
+# A three-tap horizontal sharpen after the tone step. No scratch.
+dither-sharpen = []
+
 [dependencies]
 # Byte scratch viewed as u32 accumulators and i16 error rows, without unsafe
 # (the image decoders and ditherer carve their buffers from borrowed bytes).

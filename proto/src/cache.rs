@@ -91,8 +91,17 @@ pub const CACHE_VERSION: u16 = 2;
 // breaks all change.
 // Bumped 53 -> 54 to rebuild books that may have lost text to a damaged
 // stylesheet or prose cleanup of preformatted blocks.
-pub const CACHE_V2_VERSION: u16 = 54;
-const CACHE_V2_COMPAT_VERSION: u16 = 54;
+const CACHE_V2_FORMAT_VERSION: u16 = 54;
+const CACHE_V2_COMPAT_FORMAT_VERSION: u16 = 54;
+// The build's dither pipeline rides in the high byte of both versions, zero
+// for the default pipeline. A book's image index is built only when the book
+// is, so a cache from a build with another pipeline must be built again, or
+// its pictures would stay placeholders (`DitherPipeline::version_tag`).
+pub const CACHE_V2_VERSION: u16 = CACHE_V2_FORMAT_VERSION | DITHER_TAG;
+const CACHE_V2_COMPAT_VERSION: u16 = CACHE_V2_COMPAT_FORMAT_VERSION | DITHER_TAG;
+const DITHER_TAG: u16 = crate::image::dither::DitherPipeline::BUILD.version_tag();
+// The tag owns the high byte.
+const _: () = assert!(CACHE_V2_FORMAT_VERSION < 0x100 && CACHE_V2_COMPAT_FORMAT_VERSION < 0x100);
 /// Everything this firmware keeps on the card, under one directory.
 ///
 /// Named for the reader rather than for a board: the same firmware runs on
@@ -2391,6 +2400,22 @@ mod tests {
     }
 
     #[test]
+    fn a_cache_from_a_build_with_another_dither_pipeline_is_refused() {
+        use crate::image::dither::DitherPipeline;
+
+        assert_eq!(CACHE_V2_VERSION & 0xFF, CACHE_V2_FORMAT_VERSION);
+        assert_eq!(CACHE_V2_VERSION >> 8, u16::from(DitherPipeline::BUILD.id()));
+        for pipeline in DitherPipeline::ALL {
+            let stamped = CACHE_V2_FORMAT_VERSION | pipeline.version_tag();
+            assert_eq!(
+                valid_cache_v2_version(stamped),
+                pipeline == DitherPipeline::BUILD,
+                "{pipeline:?}"
+            );
+        }
+    }
+
+    #[test]
     fn content_header_round_trips_and_rejects_foreign_bytes() {
         for complete in [false, true] {
             for hyphenation in [
@@ -2453,6 +2478,15 @@ mod tests {
         bad_book_version[18] ^= 0xFF;
         assert_eq!(
             decode_content_header(&bad_book_version),
+            Err(CacheError::BadVersion)
+        );
+        // Only the pipeline tag in the high byte differs from the current
+        // version, which must still be refused independently of the low byte.
+        assert_eq!(decode_content_header(&bytes).map(|h| h.source_hash), Ok(1));
+        let mut other_pipeline = bytes;
+        other_pipeline[19] ^= 0x01;
+        assert_eq!(
+            decode_content_header(&other_pipeline),
             Err(CacheError::BadVersion)
         );
         assert_eq!(
