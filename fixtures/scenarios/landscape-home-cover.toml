@@ -71,5 +71,5 @@ button = "Back"
 view = "Home"
 orientation = "landscape-bottom"
 book_id = 2
-# The cover comes onto the glass as a picture does, on a full refresh.
-last_refresh = "Full"
+# Home takes the clean from another view, with a cover as without one.
+last_refresh = "FastClean"

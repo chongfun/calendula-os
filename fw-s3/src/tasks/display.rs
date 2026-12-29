@@ -555,15 +555,18 @@ pub async fn run(
                 }
                 // Wake now takes FastClean or Full, neither of which needs
                 // the old frame prestaged in controller RAM.
+                let gray = fb.gray_plane().is_some();
                 let mode = if shows_cover {
-                    refresh_planner.mode_for_cover_frame(request)
+                    let mode = refresh_planner.mode_for_cover_frame(request);
+                    if gray {
+                        refresh_planner.mode_for_gray(mode)
+                    } else {
+                        mode
+                    }
+                } else if gray {
+                    refresh_planner.mode_for_gray_frame(request, shows_pictures)
                 } else {
                     refresh_planner.mode_for_frame(request, shows_pictures)
-                };
-                let mode = if fb.gray_plane().is_some() {
-                    refresh_planner.mode_for_gray(mode)
-                } else {
-                    mode
                 };
                 if deferred {
                     fb.copy_from(prev_fb);

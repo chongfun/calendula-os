@@ -867,7 +867,10 @@ faces, and logs over UART0 because its USB port is a UART bridge.
 
 The motion sensor (LSM6DS3TR-C, I2C1) keeps its supply in deep sleep, and only a
 loss of power resets it. Nothing here uses it, so `InputHardware::init` turns it
-off at every boot and logs what it found as `s3-imu:`.
+off at every boot and logs what it found as `s3-imu:`. Its interrupt pin (GPIO7)
+rests at ground by default, against a 10K pull-up to that same supply.
+`lsm6ds3::power_down` makes the pin active low and open drain, so it lets go of the
+line. The gauge's alert output shares it.
 
 ### The Sticky's touch controller
 
@@ -1478,8 +1481,8 @@ The desktop emulator has no card, so a scenario stands in for the cover file:
 8-bit gray PNG from 48x48 to 448x720, made into the four sizes with the
 firmware's scaler and ditherer), and `book_title` and `book_author` give them labels.
 It takes the firmware's refresh for a frame that shows the cover
-(`RefreshPlanner::mode_for_cover_frame`), so the cover scenarios check that
-the cover comes onto the glass on a full refresh. The web emulator shows no
+(`RefreshPlanner::mode_for_cover_frame`), so the cover scenarios check the
+refresh the cover comes onto the glass with. The web emulator shows no
 covers.
 
 A touch Library row marks the book the reader has open with a bar in the left
@@ -2951,7 +2954,8 @@ lines the same way. A frame that shows a picture, an image block, takes the
 full refresh (`RefreshPlanner::mode_for_frame`): a halftone is a field of
 isolated pixels, and the one-flicker clean left the text it replaced
 ghosted over it on the X3. The frame after it takes the clean, which is
-enough to keep the halftone's ghost out of the text. Images inside lines
+enough to keep the halftone's ghost out of the text. A gray page on the X4 Pro
+is the exception and takes a normal turn (see Gray faces). Images inside lines
 (symbols set as images, initials) are too small to ghost and keep the
 ordinary refresh, though not the X4's shortened quick turn.
 
@@ -3095,13 +3099,18 @@ cover. The wake path draws the sleep screen the same way before it compares
 the frame with the sleep marker's digest, so a sleep screen with a cover is
 still recognized.
 
-A dithered cover is a picture to the refresh planner, as an image block on a
-page is (see Pictures). The frame that brings the cover onto the glass takes
-the full refresh (`RefreshPlanner::mode_for_cover_frame`), and the display
-tasks count it as a frame that shows images, which keeps the X4's quick turn
-away from it. A Home that repaints over the cover it already shows, as when
-the selection moves, changes none of the cover's pixels and keeps the mode it
-would take without one.
+A dithered cover is a picture, as an image block on a page is (see Pictures),
+but Home takes the same refresh with a cover as without one
+(`RefreshPlanner::mode_for_cover_frame`). Coming from another view that is the
+one-flicker clean, 0.5 s on the X3. The full refresh a picture page takes costs
+1.7 s there, which is slow for a screen the reader passes through on the way
+to Settings or the Library. The clean can leave a trace of the text it
+replaces in the cover's dots, and the next full refresh clears it. A Home that
+repaints over the cover it already shows, as when the selection moves, takes a
+fast diff. A cover that arrives over a Home drawn without one, as when a
+wireless session ends, takes the clean, since the layout moves. The display tasks still count a cover frame as one that shows
+images, which keeps the X4's quick turn away from it, and the frame after it
+cleans as the frame after a picture page does.
 
 ### Gray faces
 
@@ -3134,6 +3143,11 @@ Without PSRAM or with another panel, no plane is attached and text is 1-bit.
 Gray turns leave a light residue, so after eight fast turns one cleans under every
 refresh policy (`RefreshPlanner::mode_for_gray`). The gray tables are in
 `display/src/epd/uc8279_text.rs`.
+
+A gray page after a picture page takes a normal turn
+(`RefreshPlanner::mode_for_gray_frame`), where a 1-bit page takes the clean.
+The gray clean inverts the whole page for 812 ms against 453 ms for a normal
+turn, and the normal turn showed no ghost of the picture on the X4 Pro.
 
 ### Outline fonts
 

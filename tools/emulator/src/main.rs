@@ -2259,9 +2259,9 @@ impl Emulator {
                 &mut self.displayed_hit_map,
             );
         }
-        // The firmware's rule (`fw::tasks::display`): a cover coming onto the
-        // glass takes the full refresh a picture does, and a repaint over the
-        // cover already there does not. The cover is the emulator's one picture.
+        // The emulator matches the firmware's display task here. Home takes the
+        // same refresh with a cover as without one, and the frame after a cover
+        // cleans. The cover is the emulator's one picture.
         let mode = if shows_cover {
             self.refresh_planner.mode_for_cover_frame(request)
         } else {
