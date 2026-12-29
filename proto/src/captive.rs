@@ -22,6 +22,7 @@ const DHCP_NAK: u8 = 6;
 const DHCP_OPTIONS_AT: usize = 240;
 pub const DHCP_REPLY_LEN: usize = 300;
 const LEASE_SECS: u32 = 3600;
+const OFFER_HOLD_SECS: u32 = 60;
 const MAX_LEASES: usize = 4;
 
 /// A DHCP lease confirmed by [`DhcpServer::handle_reply`].
@@ -42,11 +43,13 @@ pub struct DhcpReply {
 }
 
 /// Hands out addresses from `portal_ip+1` upward on a /24. The pool is
-/// tiny because onboarding serves exactly one phone, but a couple of
-/// slots tolerate a second device wandering in.
+/// tiny because onboarding serves one phone (tolerating a second device
+/// wandering in), and each slot tracks its expiry so active leases are never
+/// recycled out from under a connected client.
 pub struct DhcpServer {
     portal_ip: [u8; 4],
     leases: [Option<[u8; 6]>; MAX_LEASES],
+    expires_at: [u64; MAX_LEASES],
     fresh_lease: [bool; MAX_LEASES],
 }
 
@@ -55,6 +58,7 @@ impl DhcpServer {
         Self {
             portal_ip,
             leases: [None; MAX_LEASES],
+            expires_at: [0; MAX_LEASES],
             fresh_lease: [false; MAX_LEASES],
         }
     }
@@ -65,20 +69,23 @@ impl DhcpServer {
         ip
     }
 
-    fn slot_for(&mut self, mac: [u8; 6]) -> usize {
-        if let Some(slot) = self.leases.iter().position(|lease| *lease == Some(mac)) {
-            return slot;
-        }
+    fn is_claimable(&self, slot: usize, now_secs: u64) -> bool {
+        self.leases[slot].is_none() || now_secs >= self.expires_at[slot]
+    }
+
+    fn pick_claimable_slot(&self, now_secs: u64) -> Option<usize> {
         if let Some(slot) = self.leases.iter().position(|lease| lease.is_none()) {
-            self.leases[slot] = Some(mac);
-            self.fresh_lease[slot] = true;
-            return slot;
+            return Some(slot);
         }
-        // Pool exhausted: recycle slot 0. Onboarding traffic is one phone;
-        // a stale lease losing its address is acceptable.
-        self.leases[0] = Some(mac);
-        self.fresh_lease[0] = true;
-        0
+        (0..MAX_LEASES)
+            .filter(|&slot| now_secs >= self.expires_at[slot])
+            .min_by_key(|&slot| (self.expires_at[slot], slot))
+    }
+
+    fn claim_slot(&mut self, slot: usize, mac: [u8; 6], expires_at: u64) {
+        self.leases[slot] = Some(mac);
+        self.expires_at[slot] = expires_at;
+        self.fresh_lease[slot] = true;
     }
 
     /// Mark `lease` as no longer fresh after its ACK has been sent and any
@@ -98,12 +105,17 @@ impl DhcpServer {
     /// Handles one received UDP payload from port 67. Returns the reply
     /// length when the packet warrants a broadcast reply from `out`.
     pub fn handle(&mut self, request: &[u8], out: &mut [u8]) -> Option<usize> {
-        self.handle_reply(request, out).map(|reply| reply.len)
+        self.handle_reply(request, 0, out).map(|reply| reply.len)
     }
 
-    /// Handles one received UDP payload from port 67, returning both the reply
-    /// length and any ACKed lease metadata.
-    pub fn handle_reply(&mut self, request: &[u8], out: &mut [u8]) -> Option<DhcpReply> {
+    /// Handles one received UDP payload from port 67 using monotonic seconds
+    /// `now_secs`, returning both the reply length and any ACKed lease metadata.
+    pub fn handle_reply(
+        &mut self,
+        request: &[u8],
+        now_secs: u64,
+        out: &mut [u8],
+    ) -> Option<DhcpReply> {
         if request.len() < DHCP_OPTIONS_AT
             || request[0] != BOOTREQUEST
             || request[236..240] != DHCP_MAGIC
@@ -114,28 +126,54 @@ impl DhcpServer {
         let message_type = option_value(&request[DHCP_OPTIONS_AT..], 53)?
             .first()
             .copied()?;
+        if !matches!(message_type, DHCP_DISCOVER | DHCP_REQUEST) {
+            return None;
+        }
         let mut mac = [0u8; 6];
         mac.copy_from_slice(&request[28..34]);
-        let slot = self.slot_for(mac);
-        let your_ip = self.lease_ip(slot);
+        let existing = self.leases.iter().position(|lease| *lease == Some(mac));
 
-        let reply_type = match message_type {
-            DHCP_DISCOVER => DHCP_OFFER,
-            DHCP_REQUEST => {
-                // A client requesting an address we did not offer gets a
-                // NAK so it restarts discovery against this server.
-                let requested = option_value(&request[DHCP_OPTIONS_AT..], 50)
-                    .and_then(|value| value.get(..4))
-                    .map(|value| value == your_ip)
-                    // No option 50: renewing via ciaddr.
-                    .unwrap_or(request[12..16] == your_ip);
-                if requested {
-                    DHCP_ACK
+        let (reply_type, slot) = match message_type {
+            DHCP_DISCOVER => {
+                let hold_until = now_secs.saturating_add(u64::from(OFFER_HOLD_SECS));
+                if let Some(slot) = existing {
+                    // Do not shorten an active lease if a client re-discovers.
+                    self.expires_at[slot] = self.expires_at[slot].max(hold_until);
+                    (DHCP_OFFER, Some(slot))
                 } else {
-                    DHCP_NAK
+                    let slot = self.pick_claimable_slot(now_secs)?;
+                    self.claim_slot(slot, mac, hold_until);
+                    (DHCP_OFFER, Some(slot))
                 }
             }
-            _ => return None,
+            DHCP_REQUEST => {
+                let requested = requested_ip(request);
+                let lease_until = now_secs.saturating_add(u64::from(LEASE_SECS));
+                if let Some(slot) = existing {
+                    // A client requesting an address we did not offer gets a
+                    // NAK so it restarts discovery against this server.
+                    if requested == Some(self.lease_ip(slot)) {
+                        self.expires_at[slot] = lease_until;
+                        (DHCP_ACK, Some(slot))
+                    } else {
+                        (DHCP_NAK, None)
+                    }
+                } else if let Some(slot) = requested.and_then(|ip| {
+                    (0..MAX_LEASES).find(|&slot| {
+                        self.is_claimable(slot, now_secs) && self.lease_ip(slot) == ip
+                    })
+                }) {
+                    self.claim_slot(slot, mac, lease_until);
+                    (DHCP_ACK, Some(slot))
+                } else if self.pick_claimable_slot(now_secs).is_some() {
+                    (DHCP_NAK, None)
+                } else {
+                    // Pool exhausted by active leases: stay silent rather than
+                    // reclaiming an address still in use.
+                    return None;
+                }
+            }
+            _ => unreachable!(),
         };
 
         out[..DHCP_REPLY_LEN].fill(0);
@@ -144,7 +182,8 @@ impl DhcpServer {
         out[2] = request[2]; // hlen
         out[4..8].copy_from_slice(&request[4..8]); // xid
         out[10..12].copy_from_slice(&request[10..12]); // flags
-        if reply_type != DHCP_NAK {
+        if let Some(slot) = slot {
+            let your_ip = self.lease_ip(slot);
             out[16..20].copy_from_slice(&your_ip); // yiaddr
             out[20..24].copy_from_slice(&self.portal_ip); // siaddr
         }
@@ -169,15 +208,29 @@ impl DhcpServer {
             push(&self.portal_ip); // dns -> the captive responder
         }
         push(&[255]);
-        let granted = (reply_type == DHCP_ACK).then_some(DhcpLease {
-            ip: your_ip,
-            fresh: self.fresh_lease[slot],
-            slot: slot as u8,
-        });
+        let granted = (reply_type == DHCP_ACK)
+            .then_some(slot)
+            .flatten()
+            .map(|slot| DhcpLease {
+                ip: self.lease_ip(slot),
+                fresh: self.fresh_lease[slot],
+                slot: slot as u8,
+            });
         Some(DhcpReply {
             len: DHCP_REPLY_LEN,
             granted,
         })
+    }
+}
+
+fn requested_ip(request: &[u8]) -> Option<[u8; 4]> {
+    match option_value(&request[DHCP_OPTIONS_AT..], 50) {
+        Some(value) => value.get(..4).and_then(|ip| ip.try_into().ok()),
+        // No option 50: renewing via ciaddr when non-zero.
+        None => {
+            let ciaddr: [u8; 4] = request[12..16].try_into().ok()?;
+            (ciaddr != [0, 0, 0, 0]).then_some(ciaddr)
+        }
     }
 }
 
@@ -660,11 +713,11 @@ mod tests {
         let mut out = [0u8; DHCP_REPLY_LEN];
         let mut sign_in = SignInCheck::new();
 
-        // Fill all four lease slots.
+        // Fill all four lease slots at t = 0.
         for slot in 0..MAX_LEASES {
             let mac = [2, 0, 0, 0, 0, slot as u8 + 1];
             let req = dhcp_request(DHCP_REQUEST, mac, &[50, 4, 192, 168, 4, (slot + 2) as u8]);
-            let reply = dhcp.handle_reply(&req, &mut out).unwrap();
+            let reply = dhcp.handle_reply(&req, 0, &mut out).unwrap();
             let lease = reply.granted.unwrap();
             assert!(lease.fresh);
             dhcp.confirm_lease(lease);
@@ -679,10 +732,28 @@ mod tests {
         sign_in.record_note_delivered(recycled_ip, old_gen);
         assert_eq!(sign_in.classify(recycled_ip, check), SignInResponse::Online);
 
-        // Fifth MAC recycles 192.168.4.2; the fresh lease clears prior history.
+        // Before the leases expire, a fifth MAC cannot evict an active occupant.
         let fifth_mac = [2, 0, 0, 0, 0, 9];
+        let discover5 = dhcp_request(DHCP_DISCOVER, fifth_mac, &[]);
         let req5 = dhcp_request(DHCP_REQUEST, fifth_mac, &[50, 4, 192, 168, 4, 2]);
-        let lease5 = dhcp.handle_reply(&req5, &mut out).unwrap().granted.unwrap();
+        let req5_foreign = dhcp_request(DHCP_REQUEST, fifth_mac, &[50, 4, 10, 0, 0, 5]);
+        let almost_expired = u64::from(LEASE_SECS) - 1;
+        assert!(dhcp
+            .handle_reply(&discover5, almost_expired, &mut out)
+            .is_none());
+        assert!(dhcp.handle_reply(&req5, almost_expired, &mut out).is_none());
+        assert!(dhcp
+            .handle_reply(&req5_foreign, almost_expired, &mut out)
+            .is_none());
+        assert_eq!(sign_in.classify(recycled_ip, check), SignInResponse::Online);
+
+        // Once the leases expire, the fifth MAC claims 192.168.4.2 and clears prior history.
+        let expired_at = u64::from(LEASE_SECS);
+        let lease5 = dhcp
+            .handle_reply(&req5, expired_at, &mut out)
+            .unwrap()
+            .granted
+            .unwrap();
         assert_eq!(lease5.ip, recycled_ip);
         assert!(lease5.fresh);
         dhcp.confirm_lease(lease5);
@@ -701,9 +772,91 @@ mod tests {
         sign_in.record_note_delivered(recycled_ip, new_gen);
         assert_eq!(sign_in.classify(recycled_ip, check), SignInResponse::Online);
 
-        let renew5 = dhcp.handle_reply(&req5, &mut out).unwrap().granted.unwrap();
+        let renew5 = dhcp
+            .handle_reply(&req5, expired_at + 10, &mut out)
+            .unwrap()
+            .granted
+            .unwrap();
         assert!(!renew5.fresh);
         assert_eq!(sign_in.classify(recycled_ip, check), SignInResponse::Online);
+    }
+
+    #[test]
+    fn dhcp_protects_renewed_leases_and_reclaims_expired_offers_and_slots() {
+        let mut dhcp = DhcpServer::new(PORTAL);
+        let mut out = [0u8; DHCP_REPLY_LEN];
+
+        // A NAK for a foreign IP must not consume a pool slot.
+        let foreign = dhcp_request(DHCP_REQUEST, [2, 0, 0, 0, 0, 99], &[50, 4, 10, 0, 0, 5]);
+        let nak = dhcp.handle_reply(&foreign, 0, &mut out).unwrap();
+        assert_eq!(nak.granted, None);
+        assert_eq!(
+            option_value(&out[DHCP_OPTIONS_AT..nak.len], 53),
+            Some(&[DHCP_NAK][..])
+        );
+
+        // Fill slots 0..3 with confirmed leases at t = 0, except slot 3 which
+        // holds an unconfirmed DISCOVER offer.
+        for slot in 0..MAX_LEASES - 1 {
+            let mac = [2, 0, 0, 0, 0, slot as u8 + 1];
+            let req = dhcp_request(DHCP_REQUEST, mac, &[50, 4, 192, 168, 4, (slot + 2) as u8]);
+            let lease = dhcp
+                .handle_reply(&req, 0, &mut out)
+                .unwrap()
+                .granted
+                .unwrap();
+            assert_eq!(lease.ip, [192, 168, 4, (slot + 2) as u8]);
+            dhcp.confirm_lease(lease);
+        }
+        let offer_mac = [2, 0, 0, 0, 0, 4];
+        let offer_req = dhcp_request(DHCP_DISCOVER, offer_mac, &[]);
+        let offer = dhcp.handle_reply(&offer_req, 0, &mut out).unwrap();
+        assert_eq!(offer.granted, None);
+        assert_eq!(&out[16..20], &[192, 168, 4, 5]);
+
+        // Before OFFER_HOLD_SECS the unconfirmed offer keeps slot 3 reserved.
+        let mac5 = [2, 0, 0, 0, 0, 5];
+        let discover5 = dhcp_request(DHCP_DISCOVER, mac5, &[]);
+        assert!(dhcp
+            .handle_reply(&discover5, u64::from(OFFER_HOLD_SECS) - 1, &mut out)
+            .is_none());
+
+        // At OFFER_HOLD_SECS the abandoned offer can be reclaimed and confirmed.
+        let reclaim_offer = dhcp
+            .handle_reply(&discover5, u64::from(OFFER_HOLD_SECS), &mut out)
+            .unwrap();
+        assert_eq!(reclaim_offer.granted, None);
+        assert_eq!(&out[16..20], &[192, 168, 4, 5]);
+        let req5 = dhcp_request(DHCP_REQUEST, mac5, &[50, 4, 192, 168, 4, 5]);
+        let lease5 = dhcp
+            .handle_reply(&req5, u64::from(OFFER_HOLD_SECS), &mut out)
+            .unwrap()
+            .granted
+            .unwrap();
+        assert_eq!(lease5.ip, [192, 168, 4, 5]);
+        assert!(lease5.fresh);
+        dhcp.confirm_lease(lease5);
+
+        // Renew slot 0 before LEASE_SECS and verify a re-DISCOVER cannot shorten it.
+        let mac1 = [2, 0, 0, 0, 0, 1];
+        let renew1 = dhcp_request(DHCP_REQUEST, mac1, &[50, 4, 192, 168, 4, 2]);
+        let renewed = dhcp
+            .handle_reply(&renew1, 1000, &mut out)
+            .unwrap()
+            .granted
+            .unwrap();
+        assert!(!renewed.fresh);
+        let rediscover1 = dhcp_request(DHCP_DISCOVER, mac1, &[]);
+        assert!(dhcp.handle_reply(&rediscover1, 1000, &mut out).is_some());
+
+        // At t = LEASE_SECS, slot 0 is still active; slot 1 (192.168.4.3) is the
+        // earliest expired slot and is reclaimed instead.
+        let mac6 = [2, 0, 0, 0, 0, 6];
+        let discover6 = dhcp_request(DHCP_DISCOVER, mac6, &[]);
+        assert!(dhcp
+            .handle_reply(&discover6, u64::from(LEASE_SECS), &mut out)
+            .is_some());
+        assert_eq!(&out[16..20], &[192, 168, 4, 3]);
     }
 
     #[test]

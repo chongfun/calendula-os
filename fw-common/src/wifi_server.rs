@@ -1196,7 +1196,9 @@ pub async fn serve_captive_dhcp(
     let mut server = captive::DhcpServer::new(PORTAL_IP);
     loop {
         let reply = socket
-            .recv_from_with(|packet, _meta| server.handle_reply(packet, udp_buffers.reply))
+            .recv_from_with(|packet, _meta| {
+                server.handle_reply(packet, Instant::now().as_secs(), udp_buffers.reply)
+            })
             .await;
         if let Some(reply) = reply {
             let sent = socket
@@ -1686,5 +1688,25 @@ mod tests {
             plan_stranger_response(direct, Some(phone_b), check),
             ("200 OK", captive::APPLE_ONLINE_PAGE, None)
         );
+    }
+
+    #[test]
+    fn hotspot_shelf_excludes_wifi_setup_form() {
+        let _guard = crate::channels::test_global_lock();
+        assert!(!UPLOAD_PAGE.contains("/save"));
+        let save_request = b"POST /save HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n";
+        let sign_in = core::cell::RefCell::new(captive::SignInCheck::new());
+        assert_eq!(
+            plan_stranger_response(
+                Strangers::Direct(&sign_in),
+                Some([192, 168, 4, 2]),
+                save_request
+            ),
+            ("200 OK", JOINED_PAGE, None)
+        );
+        let token = app_core::ShelfToken::new(*b"k7mfqx").unwrap();
+        let mut activity = None;
+        assert!(!admit_request(save_request, token, &mut activity));
+        assert!(activity.is_none());
     }
 }
