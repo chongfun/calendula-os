@@ -389,8 +389,9 @@ enum ContactPhase {
         since_ms: u32,
     },
     /// A contact that already emitted `Down` was cancelled before its hold
-    /// elapsed; the next poll must emit `Lift` so `TouchPollController` clears
-    /// the active contact cleanly before returning to `Idle`.
+    /// elapsed; the next poll must emit `SyntheticTouch::Cancel` so
+    /// `TouchPollController` clears the active contact without emitting a
+    /// gesture before returning to `Idle`.
     PendingLift,
 }
 
@@ -412,7 +413,8 @@ impl ContactScript {
     }
 
     /// Cancel a contact. If `Down` was not yet reported, return to `Idle`
-    /// immediately; otherwise emit `Lift` on the next poll.
+    /// immediately; otherwise emit `SyntheticTouch::Cancel` on the next poll
+    /// to clear the controller without emitting a gesture.
     pub fn cancel(&mut self) {
         self.phase = match self.phase {
             ContactPhase::Idle | ContactPhase::Armed { .. } => ContactPhase::Idle,
@@ -484,8 +486,8 @@ pub fn begin_touch(point: app_core::touch::TouchPoint, hold_ms: u16) -> bool {
 }
 
 /// Cancel a contact the input task did not finish. When `Down` was already
-/// reported, schedule a one-shot `Lift` on the next poll instead of abandoning
-/// the active contact.
+/// reported, schedule a one-shot `SyntheticTouch::Cancel` on the next poll
+/// so the controller clears without emitting a gesture.
 #[cfg(feature = "touch-ui")]
 pub fn cancel_touch() {
     critical_section::with(|cs| {

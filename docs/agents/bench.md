@@ -862,7 +862,10 @@ A reply looks like this:
   `busy=0` and `quiet=1` only mean no work is currently in flight: if a
   refresh and its retry fail, the app can go idle while the panel still shows
   an older frame, so idle status alone does not prove the screen is current.
-  Rely on `settled=1` or inspect the frame with `fb`.
+  Likewise, `settled=1` can reflect an earlier or intermediate render rather
+  than the final requested frame if a later refresh and its retry fail; inspect
+  the frame with `fb` (which captures the last successfully flushed frame) for
+  confirmation.
 - **`acted`** (taps) is 0 when the contact resolved to no action. Nothing
   will paint, and the reply does not wait.
 - **`restarted`** appears once when the device rebooted since the last
