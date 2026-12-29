@@ -1,0 +1,11 @@
+# Wireless with a network saved, before any session: every key has a use.
+
+[[steps]]
+sync = "NetworkSaved"
+
+[[steps]]
+button = "Previous"
+
+[expect]
+view = "Wireless"
+sync_status = "idle"

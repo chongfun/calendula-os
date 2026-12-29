@@ -13,6 +13,7 @@ use crate::{
     WIFI_STORAGE_RESULTS,
 };
 use app_core::{SyncError, WifiCredentials};
+use embassy_futures::join::join3;
 use embassy_futures::select::{select, Either};
 use embassy_net::tcp::TcpSocket;
 use embassy_net::udp::{PacketMetadata, UdpSocket};
@@ -28,6 +29,13 @@ pub const DHCP_CLIENT_PORT: u16 = 68;
 pub const UPLOAD_STAGING_BUF_LEN: usize = 4096;
 pub const DHCP_UDP_BUF_LEN: usize = 1536;
 pub const DNS_UDP_BUF_LEN: usize = 1024;
+pub const DNS_ANSWER_LEN: usize = 360;
+const HOTSPOT_DHCP_UDP_BUF_LEN: usize = 1024;
+const HOTSPOT_DNS_MIN_UDP_BUF_LEN: usize = 512;
+pub const HOTSPOT_UDP_BUFFER_BYTES: usize = 2 * HOTSPOT_DHCP_UDP_BUF_LEN
+    + captive::DHCP_REPLY_LEN
+    + DNS_ANSWER_LEN
+    + 2 * HOTSPOT_DNS_MIN_UDP_BUF_LEN;
 
 /// Alphabet for the per-session portal PSK; lives in app-core next to
 /// `PortalPsk` so the emulators' fixed demo value is host-tested against
@@ -39,12 +47,41 @@ const PSK_ALPHABET: &[u8] = app_core::PSK_ALPHABET;
 const _: () = assert!(PSK_ALPHABET.len() <= 64);
 const _: () = assert!(app_core::SHELF_TOKEN_ALPHABET.len() <= 64);
 
-/// Caller-supplied RX/TX byte buffers for a captive-portal UDP socket.
-/// Allocated from the Wi-Fi session's loaned heap by the chip crate so
-/// `fw-common` stays allocation-free.
+/// Caller-supplied RX/TX/reply byte buffers for a captive-portal UDP socket.
+/// Allocated from the Wi-Fi session's loaned heap or scratch by the chip crate
+/// so `fw-common` stays allocation-free and keeps large arrays out of the async
+/// state machine.
 pub struct SyncUdpBuffers {
     pub rx: &'static mut [u8],
     pub tx: &'static mut [u8],
+    pub reply: &'static mut [u8],
+}
+
+/// Split the 4 KB `http_b` scratch buffer into captive DHCP and DNS socket and
+/// reply buffers for the book hotspot.
+pub fn split_hotspot_udp_buffers(
+    scratch: &'static mut [u8],
+) -> Option<(SyncUdpBuffers, SyncUdpBuffers)> {
+    let (dhcp_rx, rest) = scratch.split_at_mut_checked(HOTSPOT_DHCP_UDP_BUF_LEN)?;
+    let (dhcp_tx, rest) = rest.split_at_mut_checked(HOTSPOT_DHCP_UDP_BUF_LEN)?;
+    let (dhcp_reply, rest) = rest.split_at_mut_checked(captive::DHCP_REPLY_LEN)?;
+    let (dns_reply, rest) = rest.split_at_mut_checked(DNS_ANSWER_LEN)?;
+    if rest.len() < 2 * HOTSPOT_DNS_MIN_UDP_BUF_LEN {
+        return None;
+    }
+    let (dns_rx, dns_tx) = rest.split_at_mut(rest.len() / 2);
+    Some((
+        SyncUdpBuffers {
+            rx: dhcp_rx,
+            tx: dhcp_tx,
+            reply: dhcp_reply,
+        },
+        SyncUdpBuffers {
+            rx: dns_rx,
+            tx: dns_tx,
+            reply: dns_reply,
+        },
+    ))
 }
 
 /// Caller-supplied static/loaned buffers for the shelf HTTP upload server.
@@ -53,6 +90,16 @@ pub struct UploadServerBuffers {
     pub tcp_tx: &'static mut [u8],
     pub request_buf: &'static mut [u8],
     pub staging: [&'static mut [u8]; 2],
+}
+
+/// What the shelf server says to a request without this session's token.
+#[derive(Clone, Copy)]
+pub enum Strangers<'a> {
+    /// Say only that the page does not exist.
+    Refuse,
+    /// Point to the reader's screen. On the reader's own hotspot, a phone's
+    /// sign-in sheet sends this request.
+    Direct(&'a core::cell::RefCell<captive::SignInCheck>),
 }
 
 /// Caller-supplied static/loaned buffers for the onboarding portal HTTP server.
@@ -393,6 +440,20 @@ const REFUSED_PAGE: &str = concat!(
     "or scan the code there.</p></body></html>",
 );
 
+/// What a phone sees on joining the book hotspot. It does not give the
+/// address away: the hotspot answers for every site, so a page left open in
+/// the phone's browser could read this one.
+const JOINED_PAGE: &str = concat!(
+    "<!doctype html><html lang=en><head><meta charset=utf-8>",
+    "<meta name=viewport content=\"width=device-width,initial-scale=1\">",
+    "<title>CalendulaOS</title></head><body>",
+    "<h1>You are connected to the reader</h1>",
+    "<p>The reader's screen now shows a new code and an address.</p>",
+    "<p>Close this page and stay on this network. Then scan the code ",
+    "with your camera, or type the address in your browser.</p>",
+    "</body></html>",
+);
+
 /// Ensure an active SD upload session is ready, coordinating with any session
 /// currently tearing down so commands do not begin against a dying session.
 pub async fn ensure_upload_session(browser_activity: &mut Option<Instant>) {
@@ -424,7 +485,93 @@ pub async fn serve_uploads(
     token: app_core::ShelfToken,
     hooks: WifiServerHooks,
 ) -> ! {
-    serve_uploads_with_routes(stack, buffers, token, hooks, NoExtraRoutes).await
+    serve_uploads_with_routes(
+        stack,
+        buffers,
+        token,
+        Strangers::Refuse,
+        hooks,
+        NoExtraRoutes,
+    )
+    .await
+}
+
+/// Serve the shelf on the reader's own hotspot. The screen moves from the
+/// join code to the shelf's address when the first device joins.
+pub async fn serve_hotspot(
+    stack: Stack<'static>,
+    dhcp: SyncUdpBuffers,
+    dns: SyncUdpBuffers,
+    buffers: UploadServerBuffers,
+    token: app_core::ShelfToken,
+    hooks: WifiServerHooks,
+) -> ! {
+    let sign_in = core::cell::RefCell::new(captive::SignInCheck::new());
+    let mut waiting = true;
+    let joined = async |lease: captive::DhcpLease| {
+        if lease.fresh {
+            sign_in.borrow_mut().reset_peer(lease.ip);
+        }
+        if waiting {
+            note_browser_activity(&mut None);
+            let address = app_core::ShelfAddress {
+                ip: PORTAL_IP,
+                token,
+                name: None,
+            };
+            // Waits for room: no later event carries the token.
+            SYNC_EVENTS.send(SyncEvent::Serving(address)).await;
+            waiting = false;
+        }
+    };
+    let shelf = serve_uploads_with_routes(
+        stack,
+        buffers,
+        token,
+        Strangers::Direct(&sign_in),
+        hooks,
+        NoExtraRoutes,
+    );
+    join3(
+        serve_captive_dhcp(stack, dhcp, joined),
+        serve_captive_dns(stack, dns),
+        shelf,
+    )
+    .await;
+    unreachable!()
+}
+
+/// Pick the HTTP response for a tokenless request and, if this response is the
+/// hotspot note for a probed Apple sign-in sheet, return the client address and
+/// generation to mark once writing and flushing succeed with an empty send queue.
+fn plan_stranger_response(
+    strangers: Strangers<'_>,
+    peer: Option<[u8; 4]>,
+    head: &[u8],
+) -> (&'static str, &'static str, Option<([u8; 4], u16)>) {
+    match strangers {
+        Strangers::Refuse => ("404 Not Found", REFUSED_PAGE, None),
+        Strangers::Direct(sign_in) => {
+            let Some(ip) = peer else {
+                return ("200 OK", JOINED_PAGE, None);
+            };
+            match sign_in.borrow_mut().classify(ip, head) {
+                captive::SignInResponse::Online => ("200 OK", captive::APPLE_ONLINE_PAGE, None),
+                captive::SignInResponse::Note => ("200 OK", JOINED_PAGE, None),
+                captive::SignInResponse::SheetNote(generation) => {
+                    ("200 OK", JOINED_PAGE, Some((ip, generation)))
+                }
+            }
+        }
+    }
+}
+
+/// `embassy-net`'s `TcpSocket::flush` returns `Ok(())` when a peer `RST`
+/// closes the socket with unacknowledged bytes still queued in `smoltcp`'s
+/// `tx_buffer`. Require an empty `send_queue` as well so only peer-ACKed
+/// deliveries advance the captive sign-in check.
+fn note_delivery_confirmed(wrote: bool, flushed: bool, send_queue: usize) -> bool {
+    wrote && flushed && send_queue == 0
 }
 
 /// Serve the browser book-shelf HTTP server on port 80, allowing optional
@@ -434,6 +581,7 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
     stack: Stack<'static>,
     buffers: UploadServerBuffers,
     token: app_core::ShelfToken,
+    strangers: Strangers<'_>,
     hooks: WifiServerHooks,
     mut extra_routes: R,
 ) -> ! {
@@ -456,6 +604,10 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
         if socket.accept(80).await.is_err() {
             continue;
         }
+        let peer = socket.remote_endpoint().map(|endpoint| {
+            let IpAddress::Ipv4(ip) = endpoint.addr;
+            ip.octets()
+        });
         // Left by a writer that closed before this connection opened. The
         // wait for headers below would take it for this request's own.
         if UPLOAD_INTERRUPTS.try_take().is_some() {
@@ -522,12 +674,24 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
             .get(full_path_at..full_path_at + path_len)
             .and_then(|path| token.strip_path_prefix(path))
         else {
-            let _ = write_http_response(&mut socket, "404 Not Found", REFUSED_PAGE).await;
+            let (status, page, record_sheet_for) =
+                plan_stranger_response(strangers, peer, &request_buf[..body_start]);
+            let wrote = write_http_response(&mut socket, status, page).await.is_ok();
             let unread = content_length.saturating_sub(filled - body_start);
             let read = async |buf: &mut [u8]| socket.read(buf).await.unwrap_or(0);
             let _ = with_timeout(REFUSED_BODY_LIMIT, discard_body(read, request_buf, unread)).await;
             socket.close();
-            let _ = with_timeout(Duration::from_secs(2), socket.flush()).await;
+            let flushed = matches!(
+                with_timeout(Duration::from_secs(2), socket.flush()).await,
+                Ok(Ok(()))
+            );
+            if note_delivery_confirmed(wrote, flushed, socket.send_queue()) {
+                if let (Strangers::Direct(sign_in), Some((ip, generation))) =
+                    (strangers, record_sheet_for)
+                {
+                    sign_in.borrow_mut().record_note_delivered(ip, generation);
+                }
+            }
             continue;
         };
         let path_at = full_path_at + prefix;
@@ -1008,7 +1172,12 @@ const SAVED_PAGE: &str = concat!(
 );
 
 /// Serve the captive DHCP responder on UDP port 67.
-pub async fn serve_captive_dhcp(stack: Stack<'static>, udp_buffers: SyncUdpBuffers) -> ! {
+/// `on_lease` runs each time a device is successfully sent its address.
+pub async fn serve_captive_dhcp(
+    stack: Stack<'static>,
+    udp_buffers: SyncUdpBuffers,
+    mut on_lease: impl AsyncFnMut(captive::DhcpLease),
+) -> ! {
     let mut rx_meta = [PacketMetadata::EMPTY; 4];
     let mut tx_meta = [PacketMetadata::EMPTY; 4];
     let mut socket = UdpSocket::new(
@@ -1025,19 +1194,26 @@ pub async fn serve_captive_dhcp(stack: Stack<'static>, udp_buffers: SyncUdpBuffe
         }
     }
     let mut server = captive::DhcpServer::new(PORTAL_IP);
-    let mut packet = [0u8; 600];
-    let mut reply = [0u8; captive::DHCP_REPLY_LEN];
     loop {
-        let Ok((len, _meta)) = socket.recv_from(&mut packet).await else {
-            continue;
-        };
-        if let Some(reply_len) = server.handle(&packet[..len], &mut reply) {
-            let _ = socket
+        let reply = socket
+            .recv_from_with(|packet, _meta| {
+                server.handle_reply(packet, Instant::now().as_secs(), udp_buffers.reply)
+            })
+            .await;
+        if let Some(reply) = reply {
+            let sent = socket
                 .send_to(
-                    &reply[..reply_len],
+                    &udp_buffers.reply[..reply.len],
                     (IpAddress::v4(255, 255, 255, 255), DHCP_CLIENT_PORT),
                 )
-                .await;
+                .await
+                .is_ok();
+            if sent {
+                if let Some(lease) = reply.granted {
+                    server.confirm_lease(lease);
+                    on_lease(lease).await;
+                }
+            }
         }
     }
 }
@@ -1059,14 +1235,14 @@ pub async fn serve_captive_dns(stack: Stack<'static>, udp_buffers: SyncUdpBuffer
             core::future::pending::<()>().await;
         }
     }
-    let mut query = [0u8; 300];
-    let mut answer = [0u8; 360];
     loop {
-        let Ok((len, meta)) = socket.recv_from(&mut query).await else {
-            continue;
-        };
-        if let Some(answer_len) = captive::dns_answer(&query[..len], PORTAL_IP, &mut answer) {
-            let _ = socket.send_to(&answer[..answer_len], meta).await;
+        let reply = socket
+            .recv_from_with(|query, meta| {
+                captive::dns_answer(query, PORTAL_IP, udp_buffers.reply).map(|len| (len, meta))
+            })
+            .await;
+        if let Some((answer_len, meta)) = reply {
+            let _ = socket.send_to(&udp_buffers.reply[..answer_len], meta).await;
         }
     }
 }
@@ -1290,6 +1466,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn split_hotspot_udp_buffers_sizes_slices_and_rejects_short_scratch() {
+        let short: &'static mut [u8] =
+            std::boxed::Box::leak(std::vec![0u8; HOTSPOT_UDP_BUFFER_BYTES - 1].into_boxed_slice());
+        assert!(split_hotspot_udp_buffers(short).is_none());
+
+        let scratch: &'static mut [u8] =
+            std::boxed::Box::leak(std::vec![0u8; 4096].into_boxed_slice());
+        let (dhcp, dns) = split_hotspot_udp_buffers(scratch).expect("4096 B holds hotspot UDP");
+        assert_eq!(dhcp.rx.len(), HOTSPOT_DHCP_UDP_BUF_LEN);
+        assert_eq!(dhcp.tx.len(), HOTSPOT_DHCP_UDP_BUF_LEN);
+        assert_eq!(dhcp.reply.len(), captive::DHCP_REPLY_LEN);
+        assert_eq!(dns.reply.len(), DNS_ANSWER_LEN);
+        assert_eq!(dns.rx.len(), 694);
+        assert_eq!(dns.tx.len(), 694);
+    }
+
+    #[test]
     fn an_interrupted_list_gives_its_buffer_back() {
         let _global_guard = crate::channels::test_global_lock();
         let buffer =
@@ -1427,5 +1620,93 @@ mod tests {
             let route = std::format!("base+'{route}");
             assert!(UPLOAD_PAGE.contains(&route), "{route}");
         }
+    }
+
+    #[test]
+    fn stranger_responses_isolate_clients_and_wait_for_delivery() {
+        let check = b"GET /hotspot-detect.html HTTP/1.0\r\nUser-Agent: CaptiveNetworkSupport-481 wispr\r\n\r\n";
+        let sheet =
+            b"GET /hotspot-detect.html HTTP/1.1\r\nUser-Agent: Mozilla/5.0 (iPhone)\r\n\r\n";
+        let phone_a = [192, 168, 4, 2];
+        let phone_b = [192, 168, 4, 3];
+        let sign_in = core::cell::RefCell::new(captive::SignInCheck::new());
+        let direct = Strangers::Direct(&sign_in);
+
+        assert_eq!(
+            plan_stranger_response(Strangers::Refuse, Some(phone_a), check),
+            ("404 Not Found", REFUSED_PAGE, None)
+        );
+        assert_eq!(
+            plan_stranger_response(direct, None, check),
+            ("200 OK", JOINED_PAGE, None)
+        );
+
+        assert_eq!(
+            plan_stranger_response(direct, Some(phone_a), check),
+            ("200 OK", JOINED_PAGE, None)
+        );
+        let (status, page, pending_a) = plan_stranger_response(direct, Some(phone_a), sheet);
+        assert_eq!((status, page), ("200 OK", JOINED_PAGE));
+        let (ip_a, gen_a) = pending_a.expect("expected SheetNote token for phone A");
+        assert_eq!(ip_a, phone_a);
+        // Simulate failed write/flush or reset with unacknowledged bytes queued.
+        assert!(!note_delivery_confirmed(true, true, 1));
+        assert!(!note_delivery_confirmed(false, true, 0));
+        assert!(!note_delivery_confirmed(true, false, 0));
+        assert!(note_delivery_confirmed(true, true, 0));
+        assert_eq!(
+            plan_stranger_response(direct, Some(phone_a), check),
+            ("200 OK", JOINED_PAGE, None)
+        );
+
+        // Retry succeeds: phone A now receives online success, phone B does not.
+        sign_in.borrow_mut().record_note_delivered(ip_a, gen_a);
+        assert_eq!(
+            plan_stranger_response(direct, Some(phone_a), check),
+            ("200 OK", captive::APPLE_ONLINE_PAGE, None)
+        );
+        assert_eq!(
+            plan_stranger_response(direct, Some(phone_b), check),
+            ("200 OK", JOINED_PAGE, None)
+        );
+        let (_, _, pending_b) = plan_stranger_response(direct, Some(phone_b), sheet);
+        let (ip_b, gen_b) = pending_b.expect("expected SheetNote token for phone B");
+        assert_eq!(ip_b, phone_b);
+        sign_in.borrow_mut().record_note_delivered(ip_b, gen_b);
+        assert_eq!(
+            plan_stranger_response(direct, Some(phone_b), check),
+            ("200 OK", captive::APPLE_ONLINE_PAGE, None)
+        );
+
+        // Reassigning phone A's IP resets only phone A's state.
+        sign_in.borrow_mut().reset_peer(phone_a);
+        assert_eq!(
+            plan_stranger_response(direct, Some(phone_a), check),
+            ("200 OK", JOINED_PAGE, None)
+        );
+        assert_eq!(
+            plan_stranger_response(direct, Some(phone_b), check),
+            ("200 OK", captive::APPLE_ONLINE_PAGE, None)
+        );
+    }
+
+    #[test]
+    fn hotspot_shelf_excludes_wifi_setup_form() {
+        let _guard = crate::channels::test_global_lock();
+        assert!(!UPLOAD_PAGE.contains("/save"));
+        let save_request = b"POST /save HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n";
+        let sign_in = core::cell::RefCell::new(captive::SignInCheck::new());
+        assert_eq!(
+            plan_stranger_response(
+                Strangers::Direct(&sign_in),
+                Some([192, 168, 4, 2]),
+                save_request
+            ),
+            ("200 OK", JOINED_PAGE, None)
+        );
+        let token = app_core::ShelfToken::new(*b"k7mfqx").unwrap();
+        let mut activity = None;
+        assert!(!admit_request(save_request, token, &mut activity));
+        assert!(activity.is_none());
     }
 }

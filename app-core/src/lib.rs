@@ -4494,12 +4494,18 @@ pub enum SyncStatus {
     ForgetPending,
     /// Confirm was pressed: the app shell must emit `SyncCommand::Start`.
     Starting,
+    /// The hotspot was chosen over the saved network: the app shell must
+    /// emit `SyncCommand::StartHotspot`.
+    StartingHotspot,
     Connecting,
     /// Joined and DHCP-configured with this IPv4 address.
     Connected([u8; 4]),
     /// The onboarding hotspot is up; the screen renders the join QR and
     /// manual-join password from this session's PSK.
     PortalUp(PortalPsk, PortalSsid),
+    /// The same hotspot, raised to carry books rather than to ask for a
+    /// network. `Serving` follows once a phone has joined it.
+    HotspotUp(PortalPsk, PortalSsid),
     /// Connected and the book server answers at this address until the
     /// session ends.
     Serving(ShelfAddress),
@@ -4520,6 +4526,15 @@ pub enum SyncError {
     Storage,
 }
 
+impl SyncError {
+    /// Whether Confirm / Retry on the Wireless error screen can re-arm the
+    /// session. `RadioInit` parks the wifi task until `SyncCommand::Exit`
+    /// resets the reader, so only leaving the screen recovers from it.
+    pub const fn is_retryable(self) -> bool {
+        !matches!(self, Self::RadioInit)
+    }
+}
+
 /// wifi task -> app task progress reports for the Wireless screen. The
 /// display task also sends `NetworkSaved` once at boot, after reading
 /// /READER/WIFI.BIN, so the screen can name the saved network before any
@@ -4533,6 +4548,8 @@ pub enum SyncEvent {
     Connected([u8; 4]),
     /// The onboarding hotspot is up, secured with this session's PSK.
     PortalUp(PortalPsk, PortalSsid),
+    /// The book hotspot is up and waiting for a phone.
+    HotspotUp(PortalPsk, PortalSsid),
     Serving(ShelfAddress),
     CredentialsSaved(WifiSsid),
     Failed(SyncError),
@@ -4543,7 +4560,10 @@ pub enum SyncEvent {
 /// on hardware once a session has started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncCommand {
+    /// Join the saved network, or ask for one when there is none.
     Start,
+    /// Serve the shelf on the reader's own hotspot, saved network or not.
+    StartHotspot,
     Exit,
 }
 
@@ -4932,6 +4952,10 @@ pub struct ReaderState {
     /// unanswered.
     pub library_request_seq: u32,
     pub sync_status: SyncStatus,
+    /// Whether the active or most recently failed Wireless session asked for
+    /// the book hotspot, so retrying an error keeps `StartingHotspot` rather
+    /// than switching the UI to station-join wording.
+    pub sync_hotspot: bool,
     /// The saved Wi-Fi network's name; len 0 means none is saved. Fed by
     /// `SyncEvent::NetworkSaved` at boot and `CredentialsSaved` from the
     /// portal, cleared by the forget flow.
@@ -5082,6 +5106,7 @@ impl ReaderState {
             library_menu: LibraryMenu::None,
             library_request_seq: 0,
             sync_status: SyncStatus::NotConfigured,
+            sync_hotspot: false,
             wifi_ssid: [0; 32],
             wifi_ssid_len: 0,
             #[cfg(feature = "touch-ui")]
@@ -5544,7 +5569,7 @@ impl ReaderState {
                     self.view = AppView::Home;
                     self.selection = 0;
                     self.touch_viewport_start = 0;
-                    self.sync_status = self.wireless_entry_status();
+                    self.reset_wireless_session();
                 }
                 self
             }
@@ -5847,7 +5872,7 @@ impl ReaderState {
                 // credentials the wifi task answers with the onboarding
                 // portal instead of a station join.
                 SyncStatus::NotConfigured | SyncStatus::Idle | SyncStatus::Error(_) => {
-                    next.sync_status = SyncStatus::Starting;
+                    next = next.start_or_retry_sync();
                 }
                 // Confirm affirms the forget: the app shell deletes
                 // /READER/WIFI.BIN on this transition.
@@ -5859,7 +5884,7 @@ impl ReaderState {
                 SyncStatus::CredentialsSaved | SyncStatus::Serving(..) => {
                     next.view = AppView::Home;
                     next.selection = 0;
-                    next.sync_status = next.wireless_entry_status();
+                    next.reset_wireless_session();
                 }
                 // An in-flight session ignores Confirm until it lands in
                 // Serving, CredentialsSaved, or Error.
@@ -5877,7 +5902,7 @@ impl ReaderState {
                     // emulator stays navigable.
                     next.view = AppView::Home;
                     next.selection = 0;
-                    next.sync_status = next.wireless_entry_status();
+                    next.reset_wireless_session();
                 }
             }
             (AppView::Wireless, Some(Button::Previous | Button::PagePrevious)) => {
@@ -5887,7 +5912,9 @@ impl ReaderState {
                     next.sync_status = SyncStatus::ForgetPending;
                 }
             }
-            (AppView::Wireless, Some(Button::Next | Button::PageNext)) => {}
+            (AppView::Wireless, Some(Button::Next | Button::PageNext)) => {
+                next = next.start_hotspot();
+            }
             (AppView::Settings, Some(Button::Next)) => {
                 next.selection = wrap_next(
                     self.selection,
@@ -6762,6 +6789,7 @@ impl ReaderState {
             SyncEvent::Connecting => SyncStatus::Connecting,
             SyncEvent::Connected(ip) => SyncStatus::Connected(ip),
             SyncEvent::PortalUp(psk, ssid) => SyncStatus::PortalUp(psk, ssid),
+            SyncEvent::HotspotUp(psk, ssid) => SyncStatus::HotspotUp(psk, ssid),
             SyncEvent::Serving(address) => SyncStatus::Serving(address),
             SyncEvent::CredentialsSaved(ssid) => {
                 self.wifi_ssid = ssid.bytes;
@@ -6771,6 +6799,60 @@ impl ReaderState {
             SyncEvent::Failed(error) => SyncStatus::Error(error),
         };
         self
+    }
+
+    /// Ask for the book hotspot, from a Wireless screen with no session yet.
+    /// Not from an error: the radio may already be set up to join a network,
+    /// and only the reset on leaving the screen undoes that.
+    fn start_hotspot(mut self) -> Self {
+        if self.view == AppView::Wireless
+            && matches!(
+                self.sync_status,
+                SyncStatus::NotConfigured | SyncStatus::Idle
+            )
+        {
+            self.sync_hotspot = true;
+            self.sync_status = SyncStatus::StartingHotspot;
+        }
+        self
+    }
+
+    fn start_or_retry_sync(mut self) -> Self {
+        if self.view == AppView::Wireless {
+            match self.sync_status {
+                SyncStatus::NotConfigured | SyncStatus::Idle => {
+                    self.sync_hotspot = false;
+                    self.sync_status = SyncStatus::Starting;
+                }
+                SyncStatus::Error(error) if error.is_retryable() => {
+                    self.sync_status = if self.sync_hotspot {
+                        SyncStatus::StartingHotspot
+                    } else {
+                        SyncStatus::Starting
+                    };
+                }
+                _ => {}
+            }
+        }
+        self
+    }
+
+    fn reset_wireless_session(&mut self) {
+        self.sync_status = self.wireless_entry_status();
+        self.sync_hotspot = false;
+    }
+
+    /// Return the session command that `self` requests and `previous`
+    /// did not.
+    pub fn sync_start_since(&self, previous: &Self) -> Option<SyncCommand> {
+        if self.sync_status == previous.sync_status {
+            return None;
+        }
+        match self.sync_status {
+            SyncStatus::Starting => Some(SyncCommand::Start),
+            SyncStatus::StartingHotspot => Some(SyncCommand::StartHotspot),
+            _ => None,
+        }
     }
 
     /// What the Wireless screen shows on entry, before any session: the
@@ -7944,7 +8026,7 @@ impl ReaderState {
         match target {
             AppView::Home => {
                 if self.view == AppView::Wireless {
-                    next.sync_status = next.wireless_entry_status();
+                    next.reset_wireless_session();
                 }
                 next.view = AppView::Home;
                 next.selection = 0;
@@ -8029,7 +8111,7 @@ impl ReaderState {
                 next.view = AppView::Wireless;
                 next.selection = 0;
                 next.touch_viewport_start = 0;
-                next.sync_status = next.wireless_entry_status();
+                next.reset_wireless_session();
                 next
             }
         }
@@ -8293,7 +8375,7 @@ impl ReaderState {
                     return next;
                 }
                 if next.view == AppView::Wireless {
-                    next.sync_status = next.wireless_entry_status();
+                    next.reset_wireless_session();
                 }
                 next.view = AppView::Home;
                 next.selection = 0;
@@ -8524,18 +8606,8 @@ impl ReaderState {
                 }
                 next
             }
-            touch::UiAction::StartPortal => {
-                let mut next = self;
-                if next.view == AppView::Wireless
-                    && matches!(
-                        next.sync_status,
-                        SyncStatus::NotConfigured | SyncStatus::Idle | SyncStatus::Error(_)
-                    )
-                {
-                    next.sync_status = SyncStatus::Starting;
-                }
-                next
-            }
+            touch::UiAction::StartPortal => self.start_or_retry_sync(),
+            touch::UiAction::StartHotspot => self.start_hotspot(),
             touch::UiAction::ForgetWifi => {
                 let mut next = self;
                 if next.view == AppView::Wireless {
@@ -9055,7 +9127,7 @@ fn apply_home_action(mut state: ReaderState, action: HomeAction) -> ReaderState 
         }
         HomeAction::Wireless => {
             state.view = AppView::Wireless;
-            state.sync_status = state.wireless_entry_status();
+            state.reset_wireless_session();
         }
         HomeAction::Settings => {
             state.view = AppView::Settings;
@@ -9426,6 +9498,162 @@ mod tests {
             *b"k7mf/x", *b"k7mf?x", *b"k7mf x", *b"k7mfq0", *b"k7mfql", *b"K7mfqx",
         ] {
             assert_eq!(ShelfToken::new(bad), None);
+        }
+    }
+
+    #[test]
+    fn the_hotspot_starts_only_from_an_unused_wireless_screen() {
+        let press = |button| InputEvent::Sample {
+            button: Some(button),
+            battery_percent: 77,
+        };
+        let ctx = ReducerContext::new(1, 3);
+        let mut idle = ReaderState::boot();
+        idle.view = AppView::Wireless;
+        for (status, starts) in [
+            (SyncStatus::NotConfigured, true),
+            (SyncStatus::Idle, true),
+            (SyncStatus::ForgetPending, false),
+            (SyncStatus::Starting, false),
+            (SyncStatus::Connecting, false),
+            (SyncStatus::Error(SyncError::Join), false),
+        ] {
+            idle.sync_status = status;
+            let next = idle.apply_input(ctx, press(Button::Next));
+            let command = starts.then_some(SyncCommand::StartHotspot);
+            assert_eq!(next.sync_start_since(&idle), command, "{status:?}");
+            assert_eq!(next.view, AppView::Wireless);
+        }
+        // The saved network is still there for the next session.
+        idle.sync_status = SyncStatus::Idle;
+        idle.wifi_ssid_len = 4;
+        let next = idle.apply_input(ctx, press(Button::Next));
+        assert!(next.wifi_network_saved());
+        let (psk, ssid) = (PortalPsk::EMULATOR_DEMO, PortalSsid::EMULATOR_DEMO);
+        let next = next.apply_sync_event(SyncEvent::HotspotUp(psk, ssid));
+        assert_eq!(next.sync_status, SyncStatus::HotspotUp(psk, ssid));
+        let home = next.apply_input(ctx, press(Button::Back));
+        assert_eq!(
+            (home.view, home.sync_status),
+            (AppView::Home, SyncStatus::Idle)
+        );
+    }
+
+    #[test]
+    fn retrying_a_failed_hotspot_keeps_hotspot_status_and_command() {
+        let press = |button| InputEvent::Sample {
+            button: Some(button),
+            battery_percent: 77,
+        };
+        let ctx = ReducerContext::new(1, 3);
+        let mut idle = ReaderState::boot();
+        idle.view = AppView::Wireless;
+        idle.wifi_ssid_len = 4;
+        idle.sync_status = SyncStatus::Idle;
+
+        let started = idle.apply_input(ctx, press(Button::Next));
+        assert_eq!(started.sync_status, SyncStatus::StartingHotspot);
+        assert_eq!(
+            started.sync_start_since(&idle),
+            Some(SyncCommand::StartHotspot)
+        );
+
+        let failed = started.apply_sync_event(SyncEvent::Failed(SyncError::Storage));
+        assert_eq!(failed.sync_status, SyncStatus::Error(SyncError::Storage));
+
+        let retried = failed.apply_input(ctx, press(Button::Confirm));
+        assert_eq!(retried.sync_status, SyncStatus::StartingHotspot);
+        assert_eq!(
+            retried.sync_start_since(&failed),
+            Some(SyncCommand::StartHotspot)
+        );
+
+        #[cfg(feature = "touch-ui")]
+        {
+            let touch_retried = failed.apply_input(
+                ctx,
+                InputEvent::Touch {
+                    action: touch::UiAction::StartPortal,
+                    frame_epoch: 1,
+                },
+            );
+            assert_eq!(touch_retried.sync_status, SyncStatus::StartingHotspot);
+            assert_eq!(
+                touch_retried.sync_start_since(&failed),
+                Some(SyncCommand::StartHotspot)
+            );
+        }
+
+        // Leaving and re-entering Wireless resets the hotspot retry flag.
+        let home = failed.apply_input(ctx, press(Button::Back));
+        assert_eq!(home.view, AppView::Home);
+        assert!(!home.sync_hotspot);
+        let reentered = home.apply_input(ctx, press(Button::Previous));
+        assert_eq!(reentered.view, AppView::Wireless);
+        let station = reentered.apply_input(ctx, press(Button::Confirm));
+        assert_eq!(station.sync_status, SyncStatus::Starting);
+        assert_eq!(
+            station.sync_start_since(&reentered),
+            Some(SyncCommand::Start)
+        );
+    }
+
+    #[test]
+    fn radio_init_error_is_exit_only_for_hotspot_and_station() {
+        let press = |button| InputEvent::Sample {
+            button: Some(button),
+            battery_percent: 77,
+        };
+        let ctx = ReducerContext::new(1, 3);
+        let mut idle = ReaderState::boot();
+        idle.view = AppView::Wireless;
+        idle.wifi_ssid_len = 4;
+        idle.sync_status = SyncStatus::Idle;
+
+        for (start_button, expected_cmd) in [
+            (Button::Next, SyncCommand::StartHotspot),
+            (Button::Confirm, SyncCommand::Start),
+        ] {
+            let started = idle.apply_input(ctx, press(start_button));
+            assert_eq!(started.sync_start_since(&idle), Some(expected_cmd));
+
+            let failed = started.apply_sync_event(SyncEvent::Failed(SyncError::RadioInit));
+            assert_eq!(failed.sync_status, SyncStatus::Error(SyncError::RadioInit));
+            assert!(!SyncError::RadioInit.is_retryable());
+
+            let ignored = failed.apply_input(ctx, press(Button::Confirm));
+            assert_eq!(ignored.sync_status, SyncStatus::Error(SyncError::RadioInit));
+            assert_eq!(ignored.sync_start_since(&failed), None);
+
+            #[cfg(feature = "touch-ui")]
+            {
+                let touch_ignored = failed.apply_input(
+                    ctx,
+                    InputEvent::Touch {
+                        action: touch::UiAction::StartPortal,
+                        frame_epoch: 1,
+                    },
+                );
+                assert_eq!(
+                    touch_ignored.sync_status,
+                    SyncStatus::Error(SyncError::RadioInit)
+                );
+                assert_eq!(touch_ignored.sync_start_since(&failed), None);
+            }
+
+            let home = failed.apply_input(ctx, press(Button::Back));
+            assert_eq!(home.view, AppView::Home);
+            assert!(!home.sync_hotspot);
+        }
+
+        // Dhcp and Join remain retryable on station sessions.
+        for error in [SyncError::Join, SyncError::Dhcp] {
+            assert!(error.is_retryable());
+            let started = idle.apply_input(ctx, press(Button::Confirm));
+            let failed = started.apply_sync_event(SyncEvent::Failed(error));
+            let retried = failed.apply_input(ctx, press(Button::Confirm));
+            assert_eq!(retried.sync_status, SyncStatus::Starting);
+            assert_eq!(retried.sync_start_since(&failed), Some(SyncCommand::Start));
         }
     }
 

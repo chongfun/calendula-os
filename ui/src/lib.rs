@@ -66,6 +66,7 @@ pub enum UiSyncStatus {
     Idle,
     ForgetPending,
     Starting,
+    StartingHotspot,
     Connecting,
     Connected([u8; 4]),
     /// The onboarding hotspot is up; carries the session's WPA2 PSK
@@ -73,9 +74,13 @@ pub enum UiSyncStatus {
     /// rather than raw bytes so its redacted `Debug` keeps the live
     /// password out of any formatted UI state.
     PortalUp(PortalPsk, PortalSsid),
+    HotspotUp(PortalPsk, PortalSsid),
     Serving(ShelfAddress),
     CredentialsSaved,
-    Error(&'static str),
+    Error {
+        reason: &'static str,
+        retryable: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

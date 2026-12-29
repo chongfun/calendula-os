@@ -22,14 +22,35 @@ const DHCP_NAK: u8 = 6;
 const DHCP_OPTIONS_AT: usize = 240;
 pub const DHCP_REPLY_LEN: usize = 300;
 const LEASE_SECS: u32 = 3600;
+const OFFER_HOLD_SECS: u32 = 60;
 const MAX_LEASES: usize = 4;
 
+/// A DHCP lease confirmed by [`DhcpServer::handle_reply`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DhcpLease {
+    pub ip: [u8; 4],
+    /// True until [`DhcpServer::confirm_lease`] runs for a newly assigned or
+    /// reassigned slot, so callers can drop any prior client state for `ip`.
+    pub fresh: bool,
+    slot: u8,
+}
+
+/// Encoded DHCP reply length plus any confirmed lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DhcpReply {
+    pub len: usize,
+    pub granted: Option<DhcpLease>,
+}
+
 /// Hands out addresses from `portal_ip+1` upward on a /24. The pool is
-/// tiny because onboarding serves exactly one phone, but a couple of
-/// slots tolerate a second device wandering in.
+/// tiny because onboarding serves one phone (tolerating a second device
+/// wandering in), and each slot tracks its expiry so active leases are never
+/// recycled out from under a connected client.
 pub struct DhcpServer {
     portal_ip: [u8; 4],
     leases: [Option<[u8; 6]>; MAX_LEASES],
+    expires_at: [u64; MAX_LEASES],
+    fresh_lease: [bool; MAX_LEASES],
 }
 
 impl DhcpServer {
@@ -37,6 +58,8 @@ impl DhcpServer {
         Self {
             portal_ip,
             leases: [None; MAX_LEASES],
+            expires_at: [0; MAX_LEASES],
+            fresh_lease: [false; MAX_LEASES],
         }
     }
 
@@ -46,23 +69,53 @@ impl DhcpServer {
         ip
     }
 
-    fn slot_for(&mut self, mac: [u8; 6]) -> usize {
-        if let Some(slot) = self.leases.iter().position(|lease| *lease == Some(mac)) {
-            return slot;
-        }
+    fn is_claimable(&self, slot: usize, now_secs: u64) -> bool {
+        self.leases[slot].is_none() || now_secs >= self.expires_at[slot]
+    }
+
+    fn pick_claimable_slot(&self, now_secs: u64) -> Option<usize> {
         if let Some(slot) = self.leases.iter().position(|lease| lease.is_none()) {
-            self.leases[slot] = Some(mac);
-            return slot;
+            return Some(slot);
         }
-        // Pool exhausted: recycle slot 0. Onboarding traffic is one phone;
-        // a stale lease losing its address is acceptable.
-        self.leases[0] = Some(mac);
-        0
+        (0..MAX_LEASES)
+            .filter(|&slot| now_secs >= self.expires_at[slot])
+            .min_by_key(|&slot| (self.expires_at[slot], slot))
+    }
+
+    fn claim_slot(&mut self, slot: usize, mac: [u8; 6], expires_at: u64) {
+        self.leases[slot] = Some(mac);
+        self.expires_at[slot] = expires_at;
+        self.fresh_lease[slot] = true;
+    }
+
+    /// Mark `lease` as no longer fresh after its ACK has been sent and any
+    /// per-address state from a prior occupant has been invalidated.
+    pub fn confirm_lease(&mut self, lease: DhcpLease) {
+        if let Some(flag) = self.fresh_lease.get_mut(usize::from(lease.slot)) {
+            *flag = false;
+        }
+    }
+
+    /// Whether `reply`, encoded by [`Self::handle`], gives a device its
+    /// address for good: it has joined.
+    pub fn grants_lease(reply: &[u8]) -> bool {
+        option_value(reply.get(DHCP_OPTIONS_AT..).unwrap_or(&[]), 53) == Some(&[DHCP_ACK])
     }
 
     /// Handles one received UDP payload from port 67. Returns the reply
     /// length when the packet warrants a broadcast reply from `out`.
     pub fn handle(&mut self, request: &[u8], out: &mut [u8]) -> Option<usize> {
+        self.handle_reply(request, 0, out).map(|reply| reply.len)
+    }
+
+    /// Handles one received UDP payload from port 67 using monotonic seconds
+    /// `now_secs`, returning both the reply length and any ACKed lease metadata.
+    pub fn handle_reply(
+        &mut self,
+        request: &[u8],
+        now_secs: u64,
+        out: &mut [u8],
+    ) -> Option<DhcpReply> {
         if request.len() < DHCP_OPTIONS_AT
             || request[0] != BOOTREQUEST
             || request[236..240] != DHCP_MAGIC
@@ -73,28 +126,54 @@ impl DhcpServer {
         let message_type = option_value(&request[DHCP_OPTIONS_AT..], 53)?
             .first()
             .copied()?;
+        if !matches!(message_type, DHCP_DISCOVER | DHCP_REQUEST) {
+            return None;
+        }
         let mut mac = [0u8; 6];
         mac.copy_from_slice(&request[28..34]);
-        let slot = self.slot_for(mac);
-        let your_ip = self.lease_ip(slot);
+        let existing = self.leases.iter().position(|lease| *lease == Some(mac));
 
-        let reply_type = match message_type {
-            DHCP_DISCOVER => DHCP_OFFER,
-            DHCP_REQUEST => {
-                // A client requesting an address we did not offer gets a
-                // NAK so it restarts discovery against this server.
-                let requested = option_value(&request[DHCP_OPTIONS_AT..], 50)
-                    .and_then(|value| value.get(..4))
-                    .map(|value| value == your_ip)
-                    // No option 50: renewing via ciaddr.
-                    .unwrap_or(request[12..16] == your_ip);
-                if requested {
-                    DHCP_ACK
+        let (reply_type, slot) = match message_type {
+            DHCP_DISCOVER => {
+                let hold_until = now_secs.saturating_add(u64::from(OFFER_HOLD_SECS));
+                if let Some(slot) = existing {
+                    // Do not shorten an active lease if a client re-discovers.
+                    self.expires_at[slot] = self.expires_at[slot].max(hold_until);
+                    (DHCP_OFFER, Some(slot))
                 } else {
-                    DHCP_NAK
+                    let slot = self.pick_claimable_slot(now_secs)?;
+                    self.claim_slot(slot, mac, hold_until);
+                    (DHCP_OFFER, Some(slot))
                 }
             }
-            _ => return None,
+            DHCP_REQUEST => {
+                let requested = requested_ip(request);
+                let lease_until = now_secs.saturating_add(u64::from(LEASE_SECS));
+                if let Some(slot) = existing {
+                    // A client requesting an address we did not offer gets a
+                    // NAK so it restarts discovery against this server.
+                    if requested == Some(self.lease_ip(slot)) {
+                        self.expires_at[slot] = lease_until;
+                        (DHCP_ACK, Some(slot))
+                    } else {
+                        (DHCP_NAK, None)
+                    }
+                } else if let Some(slot) = requested.and_then(|ip| {
+                    (0..MAX_LEASES).find(|&slot| {
+                        self.is_claimable(slot, now_secs) && self.lease_ip(slot) == ip
+                    })
+                }) {
+                    self.claim_slot(slot, mac, lease_until);
+                    (DHCP_ACK, Some(slot))
+                } else if self.pick_claimable_slot(now_secs).is_some() {
+                    (DHCP_NAK, None)
+                } else {
+                    // Pool exhausted by active leases: stay silent rather than
+                    // reclaiming an address still in use.
+                    return None;
+                }
+            }
+            _ => unreachable!(),
         };
 
         out[..DHCP_REPLY_LEN].fill(0);
@@ -103,7 +182,8 @@ impl DhcpServer {
         out[2] = request[2]; // hlen
         out[4..8].copy_from_slice(&request[4..8]); // xid
         out[10..12].copy_from_slice(&request[10..12]); // flags
-        if reply_type != DHCP_NAK {
+        if let Some(slot) = slot {
+            let your_ip = self.lease_ip(slot);
             out[16..20].copy_from_slice(&your_ip); // yiaddr
             out[20..24].copy_from_slice(&self.portal_ip); // siaddr
         }
@@ -128,7 +208,29 @@ impl DhcpServer {
             push(&self.portal_ip); // dns -> the captive responder
         }
         push(&[255]);
-        Some(DHCP_REPLY_LEN)
+        let granted = (reply_type == DHCP_ACK)
+            .then_some(slot)
+            .flatten()
+            .map(|slot| DhcpLease {
+                ip: self.lease_ip(slot),
+                fresh: self.fresh_lease[slot],
+                slot: slot as u8,
+            });
+        Some(DhcpReply {
+            len: DHCP_REPLY_LEN,
+            granted,
+        })
+    }
+}
+
+fn requested_ip(request: &[u8]) -> Option<[u8; 4]> {
+    match option_value(&request[DHCP_OPTIONS_AT..], 50) {
+        Some(value) => value.get(..4).and_then(|ip| ip.try_into().ok()),
+        // No option 50: renewing via ciaddr when non-zero.
+        None => {
+            let ciaddr: [u8; 4] = request[12..16].try_into().ok()?;
+            (ciaddr != [0, 0, 0, 0]).then_some(ciaddr)
+        }
     }
 }
 
@@ -218,6 +320,183 @@ pub fn dns_answer(query: &[u8], portal_ip: [u8; 4], out: &mut [u8]) -> Option<us
 // ------------------------------------------------------------------
 // HTTP request side
 // ------------------------------------------------------------------
+
+/// What Apple's devices expect of a network that reaches the internet.
+pub const APPLE_ONLINE_PAGE: &str =
+    "<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>";
+
+/// How the book hotspot answers a request that does not carry the session's
+/// shelf token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignInResponse {
+    /// Answer with [`APPLE_ONLINE_PAGE`]: this client's sheet has already
+    /// received the reader's note.
+    Online,
+    /// Answer with the reader's note. Does not advance this client's
+    /// Apple sign-in check on its own.
+    Note,
+    /// Answer with the reader's note for this client's Apple sign-in sheet.
+    /// The `u16` generation guards against marking a reassigned address after
+    /// an earlier occupant's response finishes. Call
+    /// [`SignInCheck::record_note_delivered`] only after writing and flushing
+    /// the response succeed with an empty send queue.
+    SheetNote(u16),
+}
+
+#[derive(Clone, Copy)]
+struct ClientSignIn {
+    peer: [u8; 4],
+    generation: u16,
+    note_shown: bool,
+}
+
+/// Answers a phone's check for a sign-in page on the book hotspot. An iPhone
+/// leaves the network if the sheet closes before the check succeeds, so the
+/// check passes once that phone's sheet has received the reader's note.
+pub struct SignInCheck {
+    clients: [Option<ClientSignIn>; MAX_LEASES],
+    next_evict: u8,
+    next_generation: u16,
+}
+
+impl Default for SignInCheck {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SignInCheck {
+    pub const fn new() -> Self {
+        Self {
+            clients: [None; MAX_LEASES],
+            next_evict: 0,
+            next_generation: 1,
+        }
+    }
+
+    /// Classify how to answer this tokenless request for `peer`. `head` is the
+    /// raw request line and headers. Does not record sheet delivery; call
+    /// [`Self::record_note_delivered`] after writing and flushing succeed with
+    /// an empty send queue.
+    pub fn classify(&mut self, peer: [u8; 4], head: &[u8]) -> SignInResponse {
+        if is_apple_probe_check(head) {
+            let client = self.slot_for(peer);
+            return if client.note_shown {
+                SignInResponse::Online
+            } else {
+                SignInResponse::Note
+            };
+        }
+        if is_apple_captive_request(head) {
+            if let Some(client) = self.find(peer).filter(|client| !client.note_shown) {
+                return SignInResponse::SheetNote(client.generation);
+            }
+        }
+        SignInResponse::Note
+    }
+
+    /// Record that `peer`'s sign-in sheet actually received the reader's note,
+    /// provided its slot still matches `generation`.
+    pub fn record_note_delivered(&mut self, peer: [u8; 4], generation: u16) {
+        if let Some(client) = self.find_mut(peer) {
+            if client.generation == generation {
+                client.note_shown = true;
+            }
+        }
+    }
+
+    /// Clear any sign-in history held for `peer` when DHCP assigns or
+    /// reassigns that address to a new device.
+    pub fn reset_peer(&mut self, peer: [u8; 4]) {
+        for slot in &mut self.clients {
+            if slot.is_some_and(|client| client.peer == peer) {
+                *slot = None;
+            }
+        }
+    }
+
+    fn find(&self, peer: [u8; 4]) -> Option<&ClientSignIn> {
+        self.clients
+            .iter()
+            .filter_map(|slot| slot.as_ref())
+            .find(|client| client.peer == peer)
+    }
+
+    fn find_mut(&mut self, peer: [u8; 4]) -> Option<&mut ClientSignIn> {
+        self.clients
+            .iter_mut()
+            .filter_map(|slot| slot.as_mut())
+            .find(|client| client.peer == peer)
+    }
+
+    fn slot_for(&mut self, peer: [u8; 4]) -> &mut ClientSignIn {
+        if let Some(index) = self
+            .clients
+            .iter()
+            .position(|slot| slot.is_some_and(|client| client.peer == peer))
+        {
+            return self.clients[index]
+                .as_mut()
+                .expect("matched sign-in slot is occupied");
+        }
+        let index = self
+            .clients
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or_else(|| {
+                let evicted = usize::from(self.next_evict) % MAX_LEASES;
+                self.next_evict = self.next_evict.wrapping_add(1) % (MAX_LEASES as u8);
+                evicted
+            });
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        self.clients[index].insert(ClientSignIn {
+            peer,
+            generation,
+            note_shown: false,
+        })
+    }
+}
+
+fn is_apple_probe_check(head: &[u8]) -> bool {
+    const APPLE_CHECK: &[u8] = b"CaptiveNetworkSupport";
+    has_header_matching(head, b"user-agent", |value| {
+        value
+            .windows(APPLE_CHECK.len())
+            .any(|window| window == APPLE_CHECK)
+    })
+}
+
+fn is_apple_captive_request(head: &[u8]) -> bool {
+    if !head.starts_with(b"GET ") {
+        return false;
+    }
+    let is_probe_path = request_line_path(head).is_some_and(|raw_path| {
+        let path = raw_path.split(|&b| b == b'?').next().unwrap_or(raw_path);
+        path == b"/hotspot-detect.html" || path == b"/library/test/success.html"
+    });
+    is_probe_path || has_host_header(head, b"captive.apple.com")
+}
+
+fn has_host_header(head: &[u8], expected: &[u8]) -> bool {
+    has_header_matching(head, b"host", |value| {
+        let host = value.strip_suffix(b":80").unwrap_or(value);
+        host.eq_ignore_ascii_case(expected)
+    })
+}
+
+fn has_header_matching(head: &[u8], name: &[u8], matches: impl Fn(&[u8]) -> bool) -> bool {
+    head.split(|&b| b == b'\n')
+        .skip(1)
+        .map(|raw| raw.strip_suffix(b"\r").unwrap_or(raw))
+        .take_while(|line| !line.is_empty())
+        .any(|line| {
+            let Some(colon) = line.iter().position(|&b| b == b':') else {
+                return false;
+            };
+            line[..colon].eq_ignore_ascii_case(name) && matches(line[colon + 1..].trim_ascii())
+        })
+}
 
 pub struct HttpRequest<'a> {
     pub method: &'a str,
@@ -361,6 +640,343 @@ mod tests {
         packet.extend_from_slice(extra);
         packet.push(255);
         packet
+    }
+
+    #[test]
+    fn an_iphones_check_passes_only_after_its_sheet_has_the_note() {
+        let phone = [192, 168, 4, 2];
+        let check = b"GET /hotspot-detect.html HTTP/1.0\r\nUser-Agent: CaptiveNetworkSupport-481 wispr\r\n\r\n";
+        let sheet =
+            b"GET /hotspot-detect.html HTTP/1.1\r\nUser-Agent: Mozilla/5.0 (iPhone)\r\n\r\n";
+        let mut sign_in = SignInCheck::new();
+        assert_eq!(sign_in.classify(phone, check), SignInResponse::Note);
+        assert_eq!(
+            sign_in.classify(phone, check),
+            SignInResponse::Note,
+            "asked again before the sheet opens"
+        );
+        let SignInResponse::SheetNote(generation) = sign_in.classify(phone, sheet) else {
+            panic!("expected SheetNote");
+        };
+        assert_eq!(
+            sign_in.classify(phone, check),
+            SignInResponse::Note,
+            "delivery was not yet recorded"
+        );
+        assert_eq!(
+            sign_in.classify(phone, sheet),
+            SignInResponse::SheetNote(generation)
+        );
+        sign_in.record_note_delivered(phone, generation);
+        assert_eq!(sign_in.classify(phone, check), SignInResponse::Online);
+        assert_eq!(
+            sign_in.classify(phone, sheet),
+            SignInResponse::Note,
+            "the note stays readable"
+        );
+    }
+
+    #[test]
+    fn sign_in_checks_are_isolated_per_client_and_evict_round_robin() {
+        let check = b"GET /hotspot-detect.html HTTP/1.0\r\nUser-Agent: CaptiveNetworkSupport-481 wispr\r\n\r\n";
+        let sheet =
+            b"GET /hotspot-detect.html HTTP/1.1\r\nUser-Agent: Mozilla/5.0 (iPhone)\r\n\r\n";
+        let bg = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let phone_a = [192, 168, 4, 2];
+        let phone_b = [192, 168, 4, 3];
+
+        let mut sign_in = SignInCheck::new();
+        assert_eq!(sign_in.classify(phone_a, check), SignInResponse::Note);
+        let SignInResponse::SheetNote(gen_a) = sign_in.classify(phone_a, sheet) else {
+            panic!("expected SheetNote for phone A");
+        };
+        sign_in.record_note_delivered(phone_a, gen_a);
+        assert_eq!(sign_in.classify(phone_a, check), SignInResponse::Online);
+
+        // Phone B has not received the instructions yet.
+        assert_eq!(sign_in.classify(phone_b, check), SignInResponse::Note);
+        let SignInResponse::SheetNote(gen_b) = sign_in.classify(phone_b, sheet) else {
+            panic!("expected SheetNote for phone B");
+        };
+        assert_eq!(sign_in.classify(phone_b, check), SignInResponse::Note);
+        assert_eq!(sign_in.classify(phone_a, check), SignInResponse::Online);
+        sign_in.record_note_delivered(phone_b, gen_b);
+        assert_eq!(sign_in.classify(phone_b, check), SignInResponse::Online);
+
+        // Background HTTP from unrelated addresses must not evict probed phones.
+        for octet in 10..20 {
+            assert_eq!(
+                sign_in.classify([192, 168, 4, octet], bg),
+                SignInResponse::Note
+            );
+        }
+        assert_eq!(sign_in.classify(phone_a, check), SignInResponse::Online);
+        assert_eq!(sign_in.classify(phone_b, check), SignInResponse::Online);
+
+        // Fill remaining slots and verify the next probed client evicts slot 0.
+        let phone_c = [192, 168, 4, 4];
+        let phone_d = [192, 168, 4, 5];
+        let phone_e = [192, 168, 4, 6];
+        assert_eq!(sign_in.classify(phone_c, check), SignInResponse::Note);
+        assert_eq!(sign_in.classify(phone_d, check), SignInResponse::Note);
+        assert_eq!(sign_in.classify(phone_e, check), SignInResponse::Note);
+        assert_eq!(sign_in.classify(phone_b, check), SignInResponse::Online);
+        assert_eq!(sign_in.classify(phone_a, check), SignInResponse::Note);
+    }
+
+    #[test]
+    fn reassigning_a_dhcp_address_invalidates_prior_sign_in_history() {
+        let check = b"GET /hotspot-detect.html HTTP/1.0\r\nUser-Agent: CaptiveNetworkSupport-481 wispr\r\n\r\n";
+        let sheet =
+            b"GET /hotspot-detect.html HTTP/1.1\r\nUser-Agent: Mozilla/5.0 (iPhone)\r\n\r\n";
+        let mut dhcp = DhcpServer::new(PORTAL);
+        let mut out = [0u8; DHCP_REPLY_LEN];
+        let mut sign_in = SignInCheck::new();
+
+        // Fill all four lease slots at t = 0.
+        for slot in 0..MAX_LEASES {
+            let mac = [2, 0, 0, 0, 0, slot as u8 + 1];
+            let req = dhcp_request(DHCP_REQUEST, mac, &[50, 4, 192, 168, 4, (slot + 2) as u8]);
+            let reply = dhcp.handle_reply(&req, 0, &mut out).unwrap();
+            let lease = reply.granted.unwrap();
+            assert!(lease.fresh);
+            dhcp.confirm_lease(lease);
+        }
+
+        // First device completes its captive sheet and remembers Online.
+        let recycled_ip = [192, 168, 4, 2];
+        assert_eq!(sign_in.classify(recycled_ip, check), SignInResponse::Note);
+        let SignInResponse::SheetNote(old_gen) = sign_in.classify(recycled_ip, sheet) else {
+            panic!("expected SheetNote for first occupant");
+        };
+        sign_in.record_note_delivered(recycled_ip, old_gen);
+        assert_eq!(sign_in.classify(recycled_ip, check), SignInResponse::Online);
+
+        // Before the leases expire, a fifth MAC cannot evict an active occupant.
+        let fifth_mac = [2, 0, 0, 0, 0, 9];
+        let discover5 = dhcp_request(DHCP_DISCOVER, fifth_mac, &[]);
+        let req5 = dhcp_request(DHCP_REQUEST, fifth_mac, &[50, 4, 192, 168, 4, 2]);
+        let req5_foreign = dhcp_request(DHCP_REQUEST, fifth_mac, &[50, 4, 10, 0, 0, 5]);
+        let almost_expired = u64::from(LEASE_SECS) - 1;
+        assert!(dhcp
+            .handle_reply(&discover5, almost_expired, &mut out)
+            .is_none());
+        assert!(dhcp.handle_reply(&req5, almost_expired, &mut out).is_none());
+        assert!(dhcp
+            .handle_reply(&req5_foreign, almost_expired, &mut out)
+            .is_none());
+        assert_eq!(sign_in.classify(recycled_ip, check), SignInResponse::Online);
+
+        // Once the leases expire, the fifth MAC claims 192.168.4.2 and clears prior history.
+        let expired_at = u64::from(LEASE_SECS);
+        let lease5 = dhcp
+            .handle_reply(&req5, expired_at, &mut out)
+            .unwrap()
+            .granted
+            .unwrap();
+        assert_eq!(lease5.ip, recycled_ip);
+        assert!(lease5.fresh);
+        dhcp.confirm_lease(lease5);
+        sign_in.reset_peer(lease5.ip);
+        assert_eq!(sign_in.classify(recycled_ip, check), SignInResponse::Note);
+
+        // A stale delivery token from the prior occupant cannot mark the new one.
+        sign_in.record_note_delivered(recycled_ip, old_gen);
+        assert_eq!(sign_in.classify(recycled_ip, check), SignInResponse::Note);
+
+        // The new device completes its sheet; renewing the same MAC stays Online.
+        let SignInResponse::SheetNote(new_gen) = sign_in.classify(recycled_ip, sheet) else {
+            panic!("expected SheetNote for fifth device");
+        };
+        assert_ne!(new_gen, old_gen);
+        sign_in.record_note_delivered(recycled_ip, new_gen);
+        assert_eq!(sign_in.classify(recycled_ip, check), SignInResponse::Online);
+
+        let renew5 = dhcp
+            .handle_reply(&req5, expired_at + 10, &mut out)
+            .unwrap()
+            .granted
+            .unwrap();
+        assert!(!renew5.fresh);
+        assert_eq!(sign_in.classify(recycled_ip, check), SignInResponse::Online);
+    }
+
+    #[test]
+    fn dhcp_protects_renewed_leases_and_reclaims_expired_offers_and_slots() {
+        let mut dhcp = DhcpServer::new(PORTAL);
+        let mut out = [0u8; DHCP_REPLY_LEN];
+
+        // A NAK for a foreign IP must not consume a pool slot.
+        let foreign = dhcp_request(DHCP_REQUEST, [2, 0, 0, 0, 0, 99], &[50, 4, 10, 0, 0, 5]);
+        let nak = dhcp.handle_reply(&foreign, 0, &mut out).unwrap();
+        assert_eq!(nak.granted, None);
+        assert_eq!(
+            option_value(&out[DHCP_OPTIONS_AT..nak.len], 53),
+            Some(&[DHCP_NAK][..])
+        );
+
+        // Fill slots 0..3 with confirmed leases at t = 0, except slot 3 which
+        // holds an unconfirmed DISCOVER offer.
+        for slot in 0..MAX_LEASES - 1 {
+            let mac = [2, 0, 0, 0, 0, slot as u8 + 1];
+            let req = dhcp_request(DHCP_REQUEST, mac, &[50, 4, 192, 168, 4, (slot + 2) as u8]);
+            let lease = dhcp
+                .handle_reply(&req, 0, &mut out)
+                .unwrap()
+                .granted
+                .unwrap();
+            assert_eq!(lease.ip, [192, 168, 4, (slot + 2) as u8]);
+            dhcp.confirm_lease(lease);
+        }
+        let offer_mac = [2, 0, 0, 0, 0, 4];
+        let offer_req = dhcp_request(DHCP_DISCOVER, offer_mac, &[]);
+        let offer = dhcp.handle_reply(&offer_req, 0, &mut out).unwrap();
+        assert_eq!(offer.granted, None);
+        assert_eq!(&out[16..20], &[192, 168, 4, 5]);
+
+        // Before OFFER_HOLD_SECS the unconfirmed offer keeps slot 3 reserved.
+        let mac5 = [2, 0, 0, 0, 0, 5];
+        let discover5 = dhcp_request(DHCP_DISCOVER, mac5, &[]);
+        assert!(dhcp
+            .handle_reply(&discover5, u64::from(OFFER_HOLD_SECS) - 1, &mut out)
+            .is_none());
+
+        // At OFFER_HOLD_SECS the abandoned offer can be reclaimed and confirmed.
+        let reclaim_offer = dhcp
+            .handle_reply(&discover5, u64::from(OFFER_HOLD_SECS), &mut out)
+            .unwrap();
+        assert_eq!(reclaim_offer.granted, None);
+        assert_eq!(&out[16..20], &[192, 168, 4, 5]);
+        let req5 = dhcp_request(DHCP_REQUEST, mac5, &[50, 4, 192, 168, 4, 5]);
+        let lease5 = dhcp
+            .handle_reply(&req5, u64::from(OFFER_HOLD_SECS), &mut out)
+            .unwrap()
+            .granted
+            .unwrap();
+        assert_eq!(lease5.ip, [192, 168, 4, 5]);
+        assert!(lease5.fresh);
+        dhcp.confirm_lease(lease5);
+
+        // Renew slot 0 before LEASE_SECS and verify a re-DISCOVER cannot shorten it.
+        let mac1 = [2, 0, 0, 0, 0, 1];
+        let renew1 = dhcp_request(DHCP_REQUEST, mac1, &[50, 4, 192, 168, 4, 2]);
+        let renewed = dhcp
+            .handle_reply(&renew1, 1000, &mut out)
+            .unwrap()
+            .granted
+            .unwrap();
+        assert!(!renewed.fresh);
+        let rediscover1 = dhcp_request(DHCP_DISCOVER, mac1, &[]);
+        assert!(dhcp.handle_reply(&rediscover1, 1000, &mut out).is_some());
+
+        // At t = LEASE_SECS, slot 0 is still active; slot 1 (192.168.4.3) is the
+        // earliest expired slot and is reclaimed instead.
+        let mac6 = [2, 0, 0, 0, 0, 6];
+        let discover6 = dhcp_request(DHCP_DISCOVER, mac6, &[]);
+        assert!(dhcp
+            .handle_reply(&discover6, u64::from(LEASE_SECS), &mut out)
+            .is_some());
+        assert_eq!(&out[16..20], &[192, 168, 4, 3]);
+    }
+
+    #[test]
+    fn background_http_traffic_does_not_pass_the_iphone_check() {
+        let phone = [192, 168, 4, 2];
+        let check = b"GET /hotspot-detect.html HTTP/1.0\r\nUser-Agent: CaptiveNetworkSupport-481 wispr\r\n\r\n";
+        let example = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let ocsp = b"GET / HTTP/1.1\r\nHost: ocsp.apple.com\r\n\r\n";
+        let android = b"GET /generate_204 HTTP/1.1\r\nHost: connectivitycheck.gstatic.com\r\n\r\n";
+        let early_sheet =
+            b"GET /hotspot-detect.html HTTP/1.1\r\nUser-Agent: Mozilla/5.0 (iPhone)\r\n\r\n";
+        let legacy_sheet =
+            b"GET /library/test/success.html HTTP/1.1\r\nUser-Agent: Mozilla/5.0 (iPhone)\r\n\r\n";
+        let host_sheet =
+            b"GET / HTTP/1.1\r\nHost: Captive.Apple.Com\r\nUser-Agent: Mozilla/5.0 (iPhone)\r\n\r\n";
+
+        let mut sign_in = SignInCheck::new();
+        let referer_spoof =
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nReferer: http://captive.apple.com/\r\n\r\n";
+        let suffix_host = b"GET / HTTP/1.1\r\nHost: notcaptive.apple.com\r\n\r\n";
+        let post_probe = b"POST /hotspot-detect.html HTTP/1.1\r\nHost: captive.apple.com\r\n\r\n";
+        let backup_path = b"GET /hotspot-detect.html.bak HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let non_ua_probe =
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Note: CaptiveNetworkSupport\r\n\r\n";
+        let query_sheet =
+            b"GET /hotspot-detect.html?foo=1 HTTP/1.1\r\nUser-Agent: Mozilla/5.0 (iPhone)\r\n\r\n";
+        let host_port_sheet = b"GET / HTTP/1.1\r\nHost: captive.apple.com:80\r\nUser-Agent: Mozilla/5.0 (iPhone)\r\n\r\n";
+        for req in [example.as_slice(), ocsp, android, non_ua_probe, early_sheet] {
+            assert_eq!(sign_in.classify(phone, req), SignInResponse::Note);
+        }
+        assert!(
+            sign_in.find(phone).is_none(),
+            "non-User-Agent header must not register a probed client slot"
+        );
+        assert_eq!(sign_in.classify(phone, check), SignInResponse::Note);
+        for req in [
+            example.as_slice(),
+            ocsp,
+            android,
+            referer_spoof,
+            suffix_host,
+            post_probe,
+            backup_path,
+            non_ua_probe,
+        ] {
+            assert_eq!(sign_in.classify(phone, req), SignInResponse::Note);
+            assert_eq!(sign_in.classify(phone, check), SignInResponse::Note);
+        }
+        let SignInResponse::SheetNote(legacy_gen) = sign_in.classify(phone, legacy_sheet) else {
+            panic!("expected SheetNote for legacy path");
+        };
+        sign_in.record_note_delivered(phone, legacy_gen);
+        assert_eq!(sign_in.classify(phone, check), SignInResponse::Online);
+
+        let mut by_query = SignInCheck::new();
+        assert_eq!(by_query.classify(phone, check), SignInResponse::Note);
+        let SignInResponse::SheetNote(query_gen) = by_query.classify(phone, query_sheet) else {
+            panic!("expected SheetNote for probe path with query string");
+        };
+        by_query.record_note_delivered(phone, query_gen);
+        assert_eq!(by_query.classify(phone, check), SignInResponse::Online);
+
+        let mut by_host = SignInCheck::new();
+        assert_eq!(by_host.classify(phone, check), SignInResponse::Note);
+        let SignInResponse::SheetNote(host_gen) = by_host.classify(phone, host_sheet) else {
+            panic!("expected SheetNote for captive.apple.com host");
+        };
+        by_host.record_note_delivered(phone, host_gen);
+        assert_eq!(by_host.classify(phone, check), SignInResponse::Online);
+
+        let mut by_host_port = SignInCheck::new();
+        assert_eq!(by_host_port.classify(phone, check), SignInResponse::Note);
+        let SignInResponse::SheetNote(host_port_gen) =
+            by_host_port.classify(phone, host_port_sheet)
+        else {
+            panic!("expected SheetNote for captive.apple.com:80 host");
+        };
+        by_host_port.record_note_delivered(phone, host_port_gen);
+        assert_eq!(by_host_port.classify(phone, check), SignInResponse::Online);
+    }
+
+    #[test]
+    fn a_device_has_joined_once_its_address_is_confirmed() {
+        let mut server = DhcpServer::new([192, 168, 4, 1]);
+        let mut out = [0u8; DHCP_REPLY_LEN];
+        let mut request = [0u8; 300];
+        request[0] = BOOTREQUEST;
+        request[236..240].copy_from_slice(&DHCP_MAGIC);
+        let options = |kind, ip: u8| [53, 1, kind, 50, 4, 192, 168, 4, ip, 255];
+        for (kind, ip, joined) in [
+            (DHCP_DISCOVER, 2, false),
+            (DHCP_REQUEST, 9, false),
+            (DHCP_REQUEST, 2, true),
+        ] {
+            request[240..250].copy_from_slice(&options(kind, ip));
+            let len = server.handle(&request, &mut out).unwrap();
+            assert_eq!(DhcpServer::grants_lease(&out[..len]), joined, "{kind} {ip}");
+        }
+        assert!(!DhcpServer::grants_lease(&[]));
+        assert!(!DhcpServer::grants_lease(&out[..241]));
     }
 
     #[test]
