@@ -3400,6 +3400,21 @@ orientation change lands on the same text even inside a multi-page paragraph.
 When `-places-v2` is absent, legacy `-places-v1` paragraph block indices are
 restored lazily per book without overwriting `-places-v1`.
 
+Buttons by the reader take it to a screen: Home, Library, a page of the book,
+Contents, Wireless and Settings on every board, plus the Type sheet and the
+hub's light tracks on the X4 Pro. They sit in a row under the reader, or in a
+column beside it in a wide window. Each button calls `x4_show(screen, now)`.
+The call starts from Home as a wake leaves it, then walks to the screen with
+the reducer's own inputs: touch actions on the touch shell, the positional
+Home keys and Confirm on the key boards. The steps on the way draw nothing,
+so one button is one frame. No step turns a page or picks a book, so the
+saved places stay as they were. A book not read yet takes its first page as
+its place, as Continue gives it. A type choice still on the Type sheet is
+kept and a Wi-Fi session ends, as before a sleep. When the page is still
+fetching the book's text, the walk waits for it, and a key, tap or Home press
+in the meantime drops it. `x4_can_show(screen)` says whether the board has
+the screen, and the page hides the buttons it lacks.
+
 Parity boundary: everything rendered by the shared crates tracks firmware
 changes automatically. The firmware shell (`fw-c3/`) is not compiled; the wasm
 crate carries small stand-ins for it:

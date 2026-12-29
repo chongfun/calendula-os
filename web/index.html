@@ -558,6 +558,42 @@
   .flashbtn{ cursor:pointer; }
   .ewt-note{ font-size:13px; color:var(--label); }
 
+  /* Screen buttons under the reader. `hidden` needs its own rule here,
+     because the flex display above would otherwise show the row. */
+  .shows{ width:min(620px,100%); margin-top:20px; display:flex; flex-wrap:wrap; gap:8px;
+    justify-content:center; align-items:center; }
+  .shows[hidden]{ display:none; }
+  .shows .lbl{ flex-basis:100%; text-align:center; font-size:14px; color:var(--label); }
+  .shows button{ font-family:var(--body); font-size:14px; color:var(--strong); cursor:pointer;
+    background:var(--btn); border:0; box-shadow:inset 0 0 0 1px var(--line); border-radius:12px;
+    min-height:40px; padding:9px 15px; touch-action:manipulation; transition:.14s; }
+  .shows button:hover{ color:var(--cal); background:color-mix(in srgb,var(--cal) 12%,var(--card)); }
+  .shows button:focus-visible{ outline:2px solid var(--led); outline-offset:2px; }
+  /* The reader and its screen buttons. A window wide enough holds the buttons
+     in a column right of the reader's box, which follows the scroll while the
+     reader is in view, so the whole screen and the buttons show together. */
+  .emustage{ width:100%; display:flex; flex-direction:column; align-items:center; }
+  @media(min-width:1280px){
+    .shows{ order:-1; position:sticky; top:24px; z-index:1; height:0; width:148px; margin:0;
+      transform:translateX(558px); flex-direction:column; flex-wrap:nowrap; align-items:stretch;
+      justify-content:flex-start; }
+    .shows .lbl{ flex-basis:auto; text-align:left; padding:0 2px 2px; }
+    /* An upright reader is narrower than its box, so the column sits closer. */
+    .emustage:has(.device.portrait) .shows{ transform:translateX(400px); }
+  }
+
+  /* The feature list, in the page's own column. */
+  .features{ margin-top:clamp(40px,7vw,72px); }
+  .features h2{ font-weight:400; font-size:clamp(25px,3.8vw,34px); letter-spacing:-.01em; text-align:center; }
+  .features .sub{ margin:10px auto 0; text-align:center; color:var(--label); font-size:16px; text-wrap:balance; }
+  .features .groups{ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:30px 36px; margin-top:30px; }
+  .features h3{ font-size:16px; font-weight:600; margin-bottom:8px; }
+  .features ul{ list-style:none; font-size:15.5px; line-height:1.5; color:var(--prose); }
+  .features li{ padding:5px 0; text-wrap:pretty; }
+  @media(max-width:600px){ .features .groups{ grid-template-columns:1fr; } }
+  .stickynote{ font-size:13.5px; color:var(--label); margin-top:14px; line-height:1.55; }
+  .stickynote a{ color:var(--cal); }
+
   /* The inline FWUPDATE.BIN link fell back to the browser's default blue,
      which clashed with the warm palette; match the other prose links. */
   .sdcard .txt a{ color:var(--cal); }
@@ -573,7 +609,7 @@
 <div class="intro">
   <h1>CalendulaOS</h1>
   <p class="lead">Lightweight firmware for the Xteink X4 Pro, X4 and X3 e-readers.</p>
-</div><div class="device portrait" id="device" aria-label="Simulated Xteink X4 Pro e-reader">
+</div><div class="emustage"><div class="device portrait" id="device" aria-label="Simulated Xteink X4 Pro e-reader">
   <div class="body">
     <div class="sidekeys" aria-label="Front keys">
       <div class="slot s1"><div class="rocker">
@@ -604,6 +640,21 @@
   <span class="led" id="led" aria-hidden="true"></span>
 </div>
 
+<!-- Shown by the script once the emulator runs. A button for a screen this
+     board lacks stays hidden. data-show is the screen number x4_show takes. -->
+<div class="shows" id="shows" role="group" aria-labelledby="shows-label" hidden>
+  <span class="lbl" id="shows-label">Show a screen</span>
+  <button type="button" data-show="0">Home</button>
+  <button type="button" data-show="1">Library</button>
+  <button type="button" data-show="2">A page</button>
+  <button type="button" data-show="3">Contents</button>
+  <button type="button" data-show="4">Type settings</button>
+  <button type="button" data-show="5">Light</button>
+  <button type="button" data-show="6">Wireless</button>
+  <button type="button" data-show="7">Settings</button>
+</div>
+</div>
+
 <div class="hints">
   <span class="boardswitch">board: <a id="sw-x4-pro" href="?board=x4-pro">X4 Pro</a> <a id="sw-x4" href="?board=x4">X4</a> <a id="sw-x3" href="?board=x3">X3</a></span>
   <span class="touchonly">tap or swipe the screen</span>
@@ -621,6 +672,56 @@
       X4 Pro, so you can tap and swipe the screen as you would on the reader.
       The X4 and X3 run the same firmware with their front keys.
     </p>
+    <p>
+      The buttons by the reader take it straight to a screen. They do not
+      move your place in any book. The emulator runs the newest code, so it
+      can be a step ahead of the release below.
+    </p>
+
+    <section class="features" id="features" aria-labelledby="features-title">
+      <h2 id="features-title">What it does</h2>
+      <p class="sub">Everything here is in the release you can install below.</p>
+      <div class="groups">
+        <div>
+          <h3>Reading</h3>
+          <ul>
+            <li>Opens EPUB 2 and EPUB 3 books, with each book's contents list.</li>
+            <li>Shows PNG and JPEG pictures in black and white.</li>
+            <li>Two typefaces, or one of your own from the SD card.</li>
+            <li>Three text sizes, two weights, three line spacings and three margins.</li>
+            <li>Justified text with English hyphenation, or left-aligned text.</li>
+            <li>Portrait or landscape.</li>
+            <li>Keeps your place in every book, and opens a book faster the second time.</li>
+          </ul>
+        </div>
+        <div>
+          <h3>Books and updates</h3>
+          <ul>
+            <li>Reads books and folders from the SD card.</li>
+            <li>Add, list and delete books from a web browser over Wi-Fi.</li>
+            <li>Join Wi-Fi from your phone. The reader shows a QR code to scan.</li>
+            <li>Updates install from a file on the SD card.</li>
+          </ul>
+        </div>
+        <div>
+          <h3>On the X4 Pro only</h3>
+          <ul>
+            <li>Tap and swipe every screen.</li>
+            <li>Tap the middle of a page for chapters, the Library and type settings.</li>
+            <li>A frontlight. Slide a finger along the left edge for brightness and the right edge for warmth.</li>
+            <li>The two side keys turn pages as well.</li>
+          </ul>
+        </div>
+        <div>
+          <h3>On the X4 and X3 only</h3>
+          <ul>
+            <li>Every screen works from the keys.</li>
+            <li>Hold Previous or Next to move through a long list a page at a time.</li>
+            <li>Swap the two pairs of front keys to suit your hand.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
   </main>
 
 <section class="install">
@@ -638,6 +739,7 @@
         <button type="button" class="detectbtn" id="detect">Check my reader over USB</button>
         <p class="detectnote" id="detectnote" role="status" aria-live="polite">Not sure which reader you have? If CalendulaOS is already installed, the reader can tell us itself.</p>
       </div>
+      <p class="stickynote">Have a Seeed reTerminal Sticky? CalendulaOS runs on it too. It is not in a release or in this installer yet, so you build it yourself and flash it over USB. <a href="https://github.com/chongfun/calendula-os/blob/main/docs/FLASHING.md#seeed-reterminal-sticky">See the Sticky steps</a>.</p>
     </div>
     <div class="stage">
       <p class="stitle"><span class="no">2</span>Flash over USB</p>
@@ -1019,7 +1121,7 @@
   }
 
   let busy = false;
-  let queued = null;
+  let queued = null; // one press or screen button, run when the refresh ends
   let activePointerId = null;
   let activePointerGeometry = null;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -1104,7 +1206,7 @@
       if (queued !== null) {
         const next = queued;
         queued = null;
-        press(next);
+        next();
       } else if (touchEnabled) {
         presentPendingFrame();
       }
@@ -1152,9 +1254,18 @@
   }
 
   function press(button) {
-    if (busy) { queued = button; return; }
+    if (busy) { queued = () => press(button); return; }
     if (touchEnabled) cancelActiveTouch(performance.now());
     wasm.x4_key(button, performance.now());
+    presentDrawnFrame();
+  }
+
+  // A screen button. The emulator walks there with the reader's own inputs
+  // and draws one frame. Like a key, it waits for a refresh in progress.
+  function show(screen) {
+    if (busy) { queued = () => show(screen); return; }
+    if (touchEnabled) cancelActiveTouch(performance.now());
+    wasm.x4_show(screen, performance.now());
     presentDrawnFrame();
   }
 
@@ -1267,18 +1378,31 @@
     presentPendingFrame();
   }
   document.getElementById("k-home").addEventListener("click", homeTap);
+  // A cached wasm from before the screen buttons has no x4_show, and then
+  // the row stays hidden.
+  const shows = document.getElementById("shows");
+  if (typeof wasm.x4_show === "function" && typeof wasm.x4_can_show === "function") {
+    for (const button of shows.querySelectorAll("button[data-show]")) {
+      const screen = Number(button.dataset.show);
+      button.hidden = !wasm.x4_can_show(screen);
+      button.addEventListener("click", () => show(screen));
+    }
+    shows.hidden = false;
+  }
   addEventListener("keydown", (event) => {
     if (event.metaKey || event.ctrlKey || event.altKey) return;
     // Keys meant for a control stay with it: Enter opens a link or presses a
     // button (the flasher's included) rather than becoming the reader's OK.
     // The reader's own keys are buttons too, and a click focuses them: Enter
     // stays with the key (it presses that key), the rest still drive the
-    // reader, or one click on a key would leave the arrows dead.
+    // reader, or one click on a key would leave the arrows dead. The screen
+    // buttons count as the reader's keys here.
     const target = event.target;
     const control = target instanceof Element && target.closest(
       "a, button, summary, input, select, textarea, [contenteditable], esp-web-install-button, ewt-install-dialog, ewt-no-port-picked-dialog",
     );
-    if (control && (event.key === "Enter" || !device.contains(control))) return;
+    const readerKey = control && (device.contains(control) || shows.contains(control));
+    if (control && (event.key === "Enter" || !readerKey)) return;
     const map = {
       ArrowLeft: BTN.pagePrev, ArrowRight: BTN.pageNext, Enter: BTN.ok,
       Escape: BTN.back, q: BTN.power, Q: BTN.power,

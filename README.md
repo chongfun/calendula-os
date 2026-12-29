@@ -21,7 +21,8 @@ To look before you flash, [try the emulator](https://chongfun.github.io/calendul
 in your browser. It is the firmware's own app and rendering code compiled to
 WebAssembly, driving a simulated e-ink panel with a shelf of public-domain
 books. It opens as an X4 Pro you can tap and swipe. The X4 and X3 are one
-click away.
+click away, and buttons under the reader jump to a screen. The page also
+lists what the latest release does.
 
 ## Features
 
