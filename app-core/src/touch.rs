@@ -1226,6 +1226,35 @@ impl HitMap {
             && self.swipe == SwipePolicy::READING_TOUCH
     }
 
+    /// Whether this is the reader hub with its light tracks drawn.
+    pub fn is_hub_with_light_tracks(&self) -> bool {
+        self.view == crate::AppView::Reading
+            && self.modal == TouchModal::ReadingSheet
+            && !self.overflowed
+            && self.light_tracks != LightTracks::NONE
+    }
+
+    /// Whether `other` puts every target and track where this map does. The
+    /// actions may differ: a minus or plus at the end of its range is inert.
+    pub fn lays_out_like(&self, other: &Self) -> bool {
+        self.len == other.len
+            && self
+                .targets()
+                .iter()
+                .zip(other.targets())
+                .all(|(a, b)| a.bounds == b.bounds)
+            && self.swipe == other.swipe
+            && self.outside_tap == other.outside_tap
+            && self.orientation == other.orientation
+            && self.frame_width == other.frame_width
+            && self.frame_height == other.frame_height
+            && self.view == other.view
+            && self.modal == other.modal
+            && self.overflowed == other.overflowed
+            && self.swipe_swallow_mask == other.swipe_swallow_mask
+            && self.light_tracks == other.light_tracks
+    }
+
     /// Whether a tap or swipe lands the same way on `other`. Edge-slide
     /// eligibility may differ, since that follows the page drawn.
     pub fn routes_like(&self, other: &Self) -> bool {
@@ -1470,13 +1499,25 @@ pub fn edge_slide_target(side: EdgeSide, start_value: u8, total_dy: i16) -> u8 {
     }
 }
 
-/// The light level at a position along a hub track, to the nearest
-/// [`crate::LIGHT_TRACK_STEP`].
+/// The light level at a position along a hub track, to the nearest percent.
 #[cfg(feature = "touch-ui")]
 pub const fn light_track_level(permille: u16) -> u8 {
-    let step = crate::LIGHT_TRACK_STEP as u32;
-    let permille = if permille > 1000 { 1000 } else { permille } as u32;
-    (((permille + step * 5) / (step * 10)) * step) as u8
+    let permille = if permille > 1000 { 1000 } else { permille };
+    ((permille + 5) / 10) as u8
+}
+
+/// The level a finger at `permille` asks for when the light sits at
+/// `current`. The finger has to reach the next level's own mark to leave
+/// `current`, so a finger resting between two levels does not flip them.
+#[cfg(feature = "touch-ui")]
+pub const fn light_track_target(current: u8, permille: u16) -> u8 {
+    let current = if current > 100 { 100 } else { current };
+    let permille = if permille > 1000 { 1000 } else { permille };
+    if permille.abs_diff(light_level_permille(current)) < 10 {
+        current
+    } else {
+        light_track_level(permille)
+    }
 }
 
 /// Where a light level sits along a hub track, in permille.
@@ -1489,9 +1530,9 @@ pub const fn light_level_permille(level: u8) -> u16 {
 /// The value a light slide asks for: a hub track gives the level under the
 /// finger, and an edge strip steps from where the slide began.
 #[cfg(feature = "touch-ui")]
-fn light_slide_target(side: EdgeSide, start_value: u8, travel: i16) -> u8 {
+fn light_slide_target(side: EdgeSide, start_value: u8, current: u8, travel: i16) -> u8 {
     if side.is_track() {
-        light_track_level(travel.max(0) as u16)
+        light_track_target(current, travel.max(0) as u16)
     } else {
         edge_slide_target(side, start_value, travel)
     }
@@ -1636,6 +1677,14 @@ impl EdgeSlideSession {
 
     pub const fn is_active(&self) -> bool {
         self.active.is_some()
+    }
+
+    /// Whether a slide on a hub track is in progress.
+    pub const fn track_active(&self) -> bool {
+        match self.active {
+            Some(slide) => slide.side.is_track(),
+            None => false,
+        }
     }
 
     pub const fn active_contact(&self) -> Option<ContactIdentity> {
@@ -1841,8 +1890,9 @@ impl EdgeSlideSession {
     fn apply_motion(&mut self, state: &mut crate::ReaderState, total_dy: i16) -> Option<(u8, u8)> {
         let slide = self.active.as_mut()?;
         let warmth = slide.side.drives_warmth();
-        let target = light_slide_target(slide.side, slide.start_value, total_dy);
         let before = (state.frontlight_brightness, state.frontlight_warmth);
+        let current = if warmth { before.1 } else { before.0 };
+        let target = light_slide_target(slide.side, slide.start_value, current, total_dy);
         let mut updated = if warmth {
             state.set_frontlight_warmth(target)
         } else {
@@ -3718,20 +3768,44 @@ mod tests {
 
     #[cfg(feature = "touch-ui")]
     #[test]
-    fn track_levels_round_to_the_nearest_step_and_back() {
+    fn track_levels_round_to_the_nearest_percent_and_back() {
         assert_eq!(light_track_level(0), 0);
-        assert_eq!(light_track_level(24), 0);
-        assert_eq!(light_track_level(25), 5);
+        assert_eq!(light_track_level(4), 0);
+        assert_eq!(light_track_level(5), 1);
         assert_eq!(light_track_level(502), 50);
-        assert_eq!(light_track_level(974), 95);
-        assert_eq!(light_track_level(975), 100);
+        assert_eq!(light_track_level(994), 99);
+        assert_eq!(light_track_level(995), 100);
         assert_eq!(light_track_level(1000), 100);
         assert_eq!(light_track_level(u16::MAX), 100);
         // Every level a track can show reads back as itself.
-        for level in (0..=100).step_by(usize::from(crate::LIGHT_TRACK_STEP)) {
+        for level in 0..=100 {
             assert_eq!(light_track_level(light_level_permille(level)), level);
+            assert_eq!(
+                light_track_target(level, light_level_permille(level)),
+                level
+            );
         }
         assert_eq!(light_level_permille(200), 1000);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn a_finger_resting_between_two_levels_does_not_flip_them() {
+        // Leaving a level takes the next level's own mark, either way.
+        assert_eq!(light_track_target(50, 509), 50);
+        assert_eq!(light_track_target(50, 510), 51);
+        assert_eq!(light_track_target(50, 491), 50);
+        assert_eq!(light_track_target(50, 490), 49);
+        // So a finger wavering around 505 keeps whichever level it came to.
+        for permille in [504, 506, 503, 507, 505] {
+            assert_eq!(light_track_target(50, permille), 50);
+            assert_eq!(light_track_target(51, permille), 51);
+        }
+        // A jump lands on the nearest percent, and both ends are reachable.
+        assert_eq!(light_track_target(50, 753), 75);
+        assert_eq!(light_track_target(1, 0), 0);
+        assert_eq!(light_track_target(99, 1000), 100);
+        assert_eq!(light_track_target(200, u16::MAX), 100);
     }
 
     #[cfg(feature = "touch-ui")]
@@ -3757,10 +3831,10 @@ mod tests {
         );
         assert_eq!(eff.pwm_changed, Some((75, 50)));
         assert_eq!(eff.finalized_save, None);
-        // A move inside the same step sends nothing.
+        // A move short of the next percent sends nothing.
         let eff = session.apply_event(
             &mut state,
-            track_event(1, side, 760, EdgeSlideKind::Update),
+            track_event(1, side, 758, EdgeSlideKind::Update),
             true,
         );
         assert_eq!(eff, EdgeSlideEffect::NONE);
@@ -3845,6 +3919,78 @@ mod tests {
         assert_eq!(eff.pwm_changed, Some((20, 25)));
         assert_eq!(eff.finalized_save, Some((20, 25)));
         assert_eq!(state.frontlight_brightness, 20);
+    }
+
+    /// The hub keeps its frame through a light repaint when every target
+    /// and track stays put, whatever its minus and plus do.
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn a_hub_map_lays_out_like_itself_at_another_light_level() {
+        let step = UiAction::StepFrontlight {
+            warmth: false,
+            up: false,
+        };
+        let minus = Rect::new(40, 600, 56, 56);
+        let hub = |live: bool, track: Rect| {
+            let mut map = HitMap::EMPTY;
+            map.reset(
+                crate::DisplayOrientation::PortraitButtonsLeft,
+                crate::AppView::Reading,
+                TouchModal::ReadingSheet,
+            );
+            map.push(if live {
+                HitTarget::tap_only(minus, step)
+            } else {
+                HitTarget::swallow(minus)
+            });
+            map.push_light_track(false, track);
+            map.set_outside_tap(Some(UiAction::DismissReadingOverlay));
+            map
+        };
+        let track = Rect::new(96, 600, 288, 56);
+        let lit = hub(true, track);
+        assert!(lit.is_hub_with_light_tracks());
+        assert!(lit.lays_out_like(&hub(false, track)));
+        assert!(!lit.lays_out_like(&hub(true, Rect::new(96, 600, 280, 56))));
+        let mut more = hub(true, track);
+        more.push(HitTarget::swallow(Rect::new(0, 0, 10, 10)));
+        assert!(!lit.lays_out_like(&more));
+        let mut plain = hub(true, track);
+        plain.set_outside_tap(None);
+        assert!(!lit.lays_out_like(&plain));
+
+        // A hub with no light rows, and a sheet that is not the hub's, are
+        // not carried.
+        let mut dark = HitMap::EMPTY;
+        dark.reset(
+            crate::DisplayOrientation::PortraitButtonsLeft,
+            crate::AppView::Reading,
+            TouchModal::ReadingSheet,
+        );
+        assert!(!dark.is_hub_with_light_tracks());
+        assert!(!HitMap::EMPTY.is_hub_with_light_tracks());
+
+        // A slide on a track says so until it ends.
+        let mut state = hub_light_state(50, 50);
+        let mut session = EdgeSlideSession::new();
+        assert!(!session.track_active());
+        session.apply_event(
+            &mut state,
+            track_event(1, EdgeSide::BrightnessTrack, 502, EdgeSlideKind::Start),
+            true,
+        );
+        assert!(session.track_active());
+        session.apply_event(
+            &mut state,
+            track_event(
+                1,
+                EdgeSide::BrightnessTrack,
+                502,
+                EdgeSlideKind::End(EdgeSlideEndReason::Released),
+            ),
+            true,
+        );
+        assert!(!session.track_active());
     }
 
     #[cfg(feature = "touch-ui")]

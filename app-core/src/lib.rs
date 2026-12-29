@@ -30,9 +30,9 @@ pub const DEFAULT_FRONTLIGHT_TOGGLE_BRIGHTNESS: u8 = 25;
 /// Discrete frontlight warmth percentages cycled on row 11 of Settings
 /// when the board provides a frontlight (`0` = cool, `100` = warm).
 pub const FRONTLIGHT_WARMTHS: [u8; 5] = [0, 25, 50, 75, 100];
-/// The reader hub's light tracks and their minus and plus buttons set
-/// brightness and warmth in steps of this many percent.
-pub const LIGHT_TRACK_STEP: u8 = 5;
+/// The reader hub's minus and plus buttons move brightness and warmth to the
+/// next multiple of this many percent. A track sets any whole percent.
+pub const LIGHT_BUTTON_STEP: u8 = 10;
 
 pub const fn settings_item_count(frontlight_available: bool) -> u8 {
     if frontlight_available {
@@ -738,6 +738,15 @@ impl RefreshPlanner {
         }
     }
 
+    /// Returns the mode for a hub repaint that changes only the light rows. Nothing else on
+    /// the glass moves, so it skips the periodic clean and the rules for pictures. A drag
+    /// repaints the rows about twice a second, and a clean in the middle would flash the page.
+    pub fn mode_for_light_repaint(&self, request: RenderRequest) -> RefreshMode {
+        let mut rested = *self;
+        rested.fast_refreshes = 0;
+        rested.mode_for(request)
+    }
+
     /// The mode for a frame with gray text, given [`Self::mode_for_frame`]'s
     /// answer. Gray turns leave a residue that builds up, so every
     /// `full_refresh_interval` turns one cleans, whatever the refresh policy.
@@ -960,6 +969,16 @@ impl RefreshPlanner {
             self.wake_full_pending = false;
             self.last_is_boot_plate = false;
             self.shown_app_frame = true;
+        }
+    }
+
+    /// Records a hub repaint that changed only the light rows. A fast one leaves the count
+    /// toward the next clean where it was, since the page under the hub did not turn.
+    pub fn record_light_repaint(&mut self, request: RenderRequest, mode: RefreshMode) {
+        if mode == RefreshMode::Fast {
+            self.record_skipped_render(request);
+        } else {
+            self.record_render(request, mode);
         }
     }
 
@@ -8711,8 +8730,8 @@ pub fn touch_first_input_owes_render(
     prev_req != next_req
 }
 
-/// The next light level one [`LIGHT_TRACK_STEP`] above or below `current`,
-/// or `None` at the end of the track.
+/// The next multiple of [`LIGHT_BUTTON_STEP`] above or below `current`, or
+/// `None` at the end of the track.
 #[cfg(feature = "touch-ui")]
 pub const fn light_track_neighbor(current: u8, up: bool) -> Option<u8> {
     let current = if current > 100 { 100 } else { current };
@@ -8720,12 +8739,12 @@ pub const fn light_track_neighbor(current: u8, up: bool) -> Option<u8> {
         if current >= 100 {
             return None;
         }
-        let next = (current / LIGHT_TRACK_STEP + 1) * LIGHT_TRACK_STEP;
+        let next = (current / LIGHT_BUTTON_STEP + 1) * LIGHT_BUTTON_STEP;
         Some(if next > 100 { 100 } else { next })
     } else if current == 0 {
         None
     } else {
-        Some(((current - 1) / LIGHT_TRACK_STEP) * LIGHT_TRACK_STEP)
+        Some(((current - 1) / LIGHT_BUTTON_STEP) * LIGHT_BUTTON_STEP)
     }
 }
 
@@ -8815,6 +8834,27 @@ pub fn render_is_touch_page_turn(shown: &RenderRequest, next: &RenderRequest) ->
         && bare_page(next)
         && shown.book_id == next.book_id
         && shown.orientation == next.orientation
+}
+
+/// Whether drawing `next` over `shown` repaints the reader hub with nothing
+/// changed but the light. The hub's targets stay where they are, so the
+/// display keeps them live and a finger on a light track keeps its drag.
+#[cfg(feature = "touch-ui")]
+pub fn render_is_hub_light_repaint(shown: &RenderRequest, next: &RenderRequest) -> bool {
+    // The time, the battery and the send stamp move no target either.
+    let mut relit = *shown;
+    relit.kind = next.kind;
+    relit.last_button = next.last_button;
+    relit.frontlight_brightness = next.frontlight_brightness;
+    relit.frontlight_warmth = next.frontlight_warmth;
+    relit.clock = next.clock;
+    relit.battery_percent = next.battery_percent;
+    relit.requested_at_ms = next.requested_at_ms;
+    next.input_model == UiInputModel::TouchFirst
+        && next.view == AppView::Reading
+        && next.reading_overlay.is_touch_hub()
+        && next.frontlight_available
+        && relit == *next
 }
 
 #[cfg(feature = "touch-ui")]
@@ -16226,6 +16266,72 @@ mod tests {
         assert_eq!(planner.mode_for(request), RefreshMode::Fast);
     }
 
+    /// The hub repainted for its light alone is told apart from any other
+    /// frame, turns fast, and leaves the count toward the next clean alone.
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn a_hub_light_repaint_is_told_apart_and_never_cleans_on_the_count() {
+        let mut hub = ReaderState::boot()
+            .with_frontlight_available(true)
+            .set_frontlight(50, 50);
+        hub.input_model = UiInputModel::TouchFirst;
+        hub.view = AppView::Reading;
+        hub.reading_overlay = ReadingOverlay::TouchHub;
+        let shown = hub.render_request(RenderKind::Page);
+        let mut relit = hub.set_frontlight(60, 40).render_request(RenderKind::Page);
+        relit.requested_at_ms = 9;
+        relit.battery_percent = shown.battery_percent.saturating_sub(1);
+        assert!(render_is_hub_light_repaint(&shown, &relit));
+        assert!(render_is_hub_light_repaint(&shown, &shown));
+
+        // A page turned under the hub, another sheet, a bare page and a
+        // board with no light are each some other frame.
+        let mut turned = relit;
+        turned.page += 1;
+        assert!(!render_is_hub_light_repaint(&shown, &turned));
+        let mut sheet = relit;
+        sheet.reading_overlay = ReadingOverlay::TouchTypeSheet;
+        assert!(!render_is_hub_light_repaint(&shown, &sheet));
+        assert!(!render_is_hub_light_repaint(&sheet, &sheet));
+        let mut bare = relit;
+        bare.reading_overlay = ReadingOverlay::None;
+        assert!(!render_is_hub_light_repaint(&bare, &bare));
+        let mut dark = relit;
+        dark.frontlight_available = false;
+        assert!(!render_is_hub_light_repaint(&dark, &dark));
+
+        // Past the interval a gray page cleans. The hub's light rows do not,
+        // however many times a drag repaints them, and the page's count
+        // stands when the hub closes.
+        let mut planner = RefreshPlanner::new();
+        planner.record_render_showing(shown, RefreshMode::Full, false);
+        for _ in 0..DEFAULT_FULL_REFRESH_INTERVAL {
+            planner.record_render_showing(shown, RefreshMode::Fast, false);
+        }
+        assert_eq!(
+            planner.mode_for_gray_frame(relit, false),
+            RefreshMode::FastClean
+        );
+        for _ in 0..3 * DEFAULT_FULL_REFRESH_INTERVAL {
+            assert_eq!(planner.mode_for_light_repaint(relit), RefreshMode::Fast);
+            planner.record_light_repaint(relit, RefreshMode::Fast);
+        }
+        assert_eq!(planner.last_request(), Some(relit));
+        assert_eq!(
+            planner.mode_for_gray_frame(relit, false),
+            RefreshMode::FastClean
+        );
+        // A clean that did run starts the count over.
+        planner.record_light_repaint(relit, RefreshMode::FastClean);
+        assert_eq!(planner.mode_for_gray_frame(relit, false), RefreshMode::Fast);
+        // A hub over a picture page repaints its rows fast too.
+        planner.record_render_showing(shown, RefreshMode::Full, true);
+        assert_eq!(planner.mode_for_frame(relit, true), RefreshMode::Full);
+        assert_eq!(planner.mode_for_light_repaint(relit), RefreshMode::Fast);
+        planner.record_light_repaint(relit, RefreshMode::Fast);
+        assert!(planner.last_showed_picture());
+    }
+
     #[test]
     fn a_gray_page_after_a_picture_page_takes_a_normal_turn() {
         let mut planner = RefreshPlanner::new();
@@ -18704,7 +18810,7 @@ mod tests {
         assert!(hub.touch_step_repaint_surface());
 
         let brighter = touch_action(hub, step(false, true));
-        assert_eq!(brighter.frontlight_brightness, 55);
+        assert_eq!(brighter.frontlight_brightness, 60);
         assert_eq!(brighter.frontlight_warmth, 50);
         assert!(touch_step_defers_repaint(
             event(step(false, true)),
@@ -18714,7 +18820,7 @@ mod tests {
         let cooler = touch_action(hub, step(true, false));
         assert_eq!(
             (cooler.frontlight_brightness, cooler.frontlight_warmth),
-            (50, 45)
+            (50, 40)
         );
         assert!(touch_step_defers_repaint(
             event(step(true, false)),
@@ -18731,10 +18837,10 @@ mod tests {
         );
         assert_eq!(
             touch_action(odd, step(false, false)).frontlight_brightness,
-            35
+            30
         );
         assert_eq!(touch_action(odd, step(true, true)).frontlight_warmth, 100);
-        assert_eq!(touch_action(odd, step(true, false)).frontlight_warmth, 95);
+        assert_eq!(touch_action(odd, step(true, false)).frontlight_warmth, 90);
 
         // Each end refuses the step past it, and a refused step owes nothing.
         let ends = hub.set_frontlight(100, 0);
@@ -18747,14 +18853,14 @@ mod tests {
         ));
 
         // Minus takes brightness to off, and plus brings it back.
-        let low = hub.set_frontlight(5, 50);
+        let low = hub.set_frontlight(LIGHT_BUTTON_STEP, 50);
         let off = touch_action(low, step(false, false));
         assert_eq!(off.frontlight_brightness, 0);
-        assert_eq!(off.frontlight_saved_brightness, 5);
+        assert_eq!(off.frontlight_saved_brightness, LIGHT_BUTTON_STEP);
         assert_eq!(touch_action(off, step(false, false)), off);
         assert_eq!(
             touch_action(off, step(false, true)).frontlight_brightness,
-            5
+            LIGHT_BUTTON_STEP
         );
 
         // Without a light, or with the Type sheet up, nothing steps.
@@ -18770,14 +18876,14 @@ mod tests {
         assert!(!bare.touch_step_repaint_surface());
 
         for (current, up, expected) in [
-            (0, true, Some(5)),
+            (0, true, Some(10)),
             (0, false, None),
-            (4, false, Some(0)),
-            (5, false, Some(0)),
-            (6, false, Some(5)),
+            (9, false, Some(0)),
+            (10, false, Some(0)),
+            (11, false, Some(10)),
             (96, true, Some(100)),
             (100, true, None),
-            (100, false, Some(95)),
+            (100, false, Some(90)),
             (250, true, None),
         ] {
             assert_eq!(

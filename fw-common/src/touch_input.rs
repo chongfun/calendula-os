@@ -881,7 +881,7 @@ mod tests {
             tap(&mut ctrl, &mut store, 100, &mut |_| {}),
             Some((UiAction::PageNext, page.epoch))
         );
-        assert!(store.fence_for_render(true));
+        assert!(store.fence_for_render(crate::FrameCarry::PageTurn));
         // A tap wholly inside the panel update.
         assert_eq!(
             tap(&mut ctrl, &mut store, 300, &mut |_| {}),
@@ -897,7 +897,7 @@ mod tests {
         // And down across the start of the next page turn.
         assert_eq!(
             tap(&mut ctrl, &mut store, 700, &mut |store| {
-                assert!(store.fence_for_render(true));
+                assert!(store.fence_for_render(crate::FrameCarry::PageTurn));
             }),
             Some((UiAction::PageNext, page.epoch))
         );
@@ -907,7 +907,7 @@ mod tests {
         // that render starts is dropped, and so is one that lands during it.
         assert_eq!(
             tap(&mut ctrl, &mut store, 900, &mut |store| {
-                assert!(!store.fence_for_render(false));
+                assert!(!store.fence_for_render(crate::FrameCarry::None));
             }),
             None
         );

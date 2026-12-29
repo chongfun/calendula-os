@@ -263,7 +263,10 @@ async fn run_inner(
                 }
                 Either4::Third(Either::Second(())) => {
                     step_repaint_deadline = None;
-                    if crate::touch_contact_veto_active() && step_repaint_due(&state, rendering) {
+                    if crate::touch_contact_veto_active()
+                        && !edge_slide_session.track_active()
+                        && step_repaint_due(&state, rendering)
+                    {
                         // A finger is down, likely the next step. A refresh
                         // now would retire the frame under it.
                         step_repaint_deadline = Some(
@@ -2558,6 +2561,7 @@ fn edge_slide_frame_eligible(
     wake_restore_held: bool,
     contact_epoch: u32,
     side: app_core::touch::EdgeSide,
+    track_drag_in_progress: bool,
 ) -> bool {
     // A track slide comes only from a frame that drew the track, and the
     // epoch below ties the contact to that frame.
@@ -2566,12 +2570,15 @@ fn edge_slide_frame_eligible(
     } else {
         meta.edge_slide_enabled
     };
+    // A drag on a track repaints the hub as it goes. Those repaints carry
+    // the frame, so the epoch still vouches for the contact through them.
+    let through_repaint = side.is_track() && (track_drag_in_progress || meta.light_repaint);
+    let settled = through_repaint || (!rendering && !render_pending);
     meta.active
         && !meta.overflowed
         && surface_shown
         && meta.epoch == contact_epoch
-        && !rendering
-        && !render_pending
+        && settled
         && !awaiting_chapter_list
         && opening_book.is_none()
         && !suppress_input_until_open_settled
@@ -2691,12 +2698,23 @@ fn drain_edge_slide_mailbox(
             wake_restore_held,
             batch.contact.frame_epoch,
             batch.side,
+            batch.side.is_track() && session.active_contact() == Some(batch.contact),
         );
+        let on_track = batch.side.is_track();
         let effect = session.apply_batch(state, batch, frame_eligible);
         if let Some((brightness, warmth)) = effect.pwm_changed {
             crate::publish_frontlight_pwm(brightness, warmth);
             let seq = crate::note_power_activity(state.view);
             let _ = POWER_EVENTS.try_send(PowerEvent::Activity(state.view, seq));
+            // The knob follows the finger, the lift included. The hub
+            // repaints now, or as soon as the repaint in flight is done.
+            if on_track && state.touch_step_repaint_surface() {
+                if rendering {
+                    *render_pending = true;
+                } else {
+                    *step_repaint_deadline = Some(Instant::now());
+                }
+            }
         }
         if let Some(save) = effect.finalized_save {
             commit_edge_slide_finalization(
@@ -4369,7 +4387,10 @@ mod frontlight_progress_tests {
         hub.reading_overlay = ReadingOverlay::TouchHub;
 
         let stepped = hub.apply_input(ctx, raise);
-        assert_eq!(stepped.frontlight_brightness, 55);
+        assert_eq!(
+            stepped.frontlight_brightness,
+            50 + app_core::LIGHT_BUTTON_STEP
+        );
         assert!(step_defers_repaint(raise, &hub, &stepped, false));
         assert!(!step_defers_repaint(raise, &hub, &stepped, true));
         assert!(step_repaint_due(&stepped, false));
@@ -4394,11 +4415,29 @@ mod frontlight_progress_tests {
         };
         let eligible = |state: &ReaderState, meta, rendering, epoch, side| {
             edge_slide_frame_eligible(
-                state, meta, rendering, false, false, None, false, false, epoch, side,
+                state, meta, rendering, false, false, None, false, false, epoch, side, false,
             )
         };
         for track in [EdgeSide::BrightnessTrack, EdgeSide::WarmthTrack] {
             assert!(eligible(&hub, hub_frame, false, 7, track));
+            // A drag already in progress keeps going through its own
+            // repaints, and still ends when the frame under it is retired.
+            let dragging = |meta, rendering, pending, epoch| {
+                edge_slide_frame_eligible(
+                    &hub, meta, rendering, pending, false, None, false, false, epoch, track, true,
+                )
+            };
+            assert!(dragging(hub_frame, true, false, 7));
+            assert!(dragging(hub_frame, true, true, 7));
+            assert!(!dragging(hub_frame, true, false, 6));
+            assert!(!dragging(page_frame, true, false, 7));
+            // A new drag may begin while the display repaints the rows.
+            let repainting = crate::PublishedFrameMeta {
+                light_repaint: true,
+                ..hub_frame
+            };
+            assert!(eligible(&hub, repainting, true, 7, track));
+            assert!(!eligible(&hub, repainting, true, 6, track));
             // A refresh in flight, an older frame, a frame with no hub, a
             // frame that overflowed and a closed hub each refuse the slide.
             assert!(!eligible(&hub, hub_frame, true, 7, track));

@@ -1376,7 +1376,10 @@ command was dispatched.
 On a board with a light the hub ends with a brightness row and a warmth row,
 stacked in portrait and side by side in landscape, each 56 px tall. A row is a
 minus, a track and a plus that tile it, so no tap inside the rows reaches the
-outside-tap dismiss. The rows do not wait for the book, so a pending place or
+outside-tap dismiss. Their touch bounds also reach past the card to the frame
+edges the rows lie along (`HubLightRow::reach`), so a tap in the margin under
+or beside a row adjusts the light and does not close the hub. The rows do not
+wait for the book, so a pending place or
 an unreadable book keeps them. A board with no light has no rows and its hub
 is the nine base targets. The renderer registers each track with
 `HitMap::push_light_track`, which swallows taps, holds and swipes on it and
@@ -1393,17 +1396,38 @@ the contact as a slide once it moves sideways past the tap drift. From then on
 the value follows the finger's x wherever the finger goes, stops at both ends,
 and the contact cannot become a swipe or a hold. A tap is one released end
 event with no start, at the place tapped. `EdgeSlideSession` rounds the place
-to the nearest `LIGHT_TRACK_STEP` (5%), drives the light through the same PWM
-signal with no refresh while the finger is down, and saves once when the
-contact ends on a value other than the one it began at. A drag that ends at
-off keeps the level it began at as the remembered brightness. A canceled
-contact, a frame change, Home, Power, or the hub closing ends the slide on the
-last value it accepted. The app task takes a track slide only from a settled
-frame whose modal is the hub (`edge_slide_frame_eligible`) while the hub is
-still open (`ReaderState::touch_light_slide_eligible`), and the page's edge
-slides stay with the bare page. A finished track slide sets the step repaint
-deadline to now, so the hub redraws once with the new value, after the finger
-lifts.
+to the nearest percent (`light_track_target`), drives the light through the
+same PWM signal, and saves once when the contact ends on a value other than
+the one it began at. The finger has to reach the next percent's own mark to
+leave the current one, so a finger resting between two levels does not flip
+the light and repaint the hub. A drag that ends at off keeps the level it began at as the
+remembered brightness. A canceled contact, a frame change, Home, Power, or the
+hub closing ends the slide on the last value it accepted. The app task takes a
+track slide only from a frame whose modal is the hub
+(`edge_slide_frame_eligible`) while the hub is still open
+(`ReaderState::touch_light_slide_eligible`), and the page's edge slides stay
+with the bare page.
+
+The knob follows the finger. Each new level during a track slide repaints the
+hub at once, or as soon as the repaint in flight ends, so on the X4 Pro the
+knob trails the finger by one panel update, about half a second. The contact
+has to outlast those repaints. A render that
+`app_core::render_is_hub_light_repaint` calls a light repaint (the hub over
+itself with nothing changed but the light, the clock and the battery) leaves
+the touch frame standing, as a page turn does (`FrameCarry::HubLight`). The
+new map is published in place when it puts every target and track where the
+old one did (`HitMap::lays_out_like`). A spent minus or plus swallows the tap
+in the same rectangle, so the hub at any level qualifies.
+`PublishedFrameMeta::light_repaint` tells the app task that such a repaint is
+under the frame, and a track slide may then continue or begin while the
+render is in flight. Taps on the hub still wait for the settled frame. The
+display task keeps applying the light's PWM changes while it waits out the
+panel update of a light repaint. That repaint takes
+`RefreshPlanner::mode_for_light_repaint` and is recorded with
+`record_light_repaint`, so it skips the periodic clean and does not count
+toward the next one. A lift whose value the drag already drew sends a frame
+the display skips. Both emulators carry the frame, repaint during the slide
+and pick the mode the same way.
 
 Multi-page Library, Contents, and Settings lists (`page_count > 1`) show the
 current page and total page count in the header and draw vertical dividers on
@@ -1437,10 +1461,11 @@ value change on each step. The label repaints once:
 `TOUCH_STEP_REPAINT_CONTACT_RETRY_MS` more while a finger is down, because a
 refresh would drop the tap in progress. Any other render draws the current
 label and cancels the held one. Both emulators hold the repaint the same way.
-The hub's minus and plus send the same action. With the hub open it moves one
-`LIGHT_TRACK_STEP` (`light_track_neighbor`), and the hub holds the repaint as
-Settings does (`ReaderState::touch_step_repaint_surface`). At the end of its
-range, a minus or plus is dimmed and swallows the tap.
+The hub's minus and plus send the same action. With the hub open it moves to
+the next multiple of `LIGHT_BUTTON_STEP` (10%, `light_track_neighbor`), which
+also rounds off a level a drag left between two steps, and the hub holds the
+repaint as Settings does (`ReaderState::touch_step_repaint_surface`). At the
+end of its range, a minus or plus is dimmed and swallows the tap.
 
 On a board with a clock, Settings ends with a `Clock` row showing the time,
 or `not set`, and a `Set` button (`UiAction::OpenClock`). It is not a
@@ -1535,7 +1560,8 @@ app task, which then takes `PagePrev` and `PageNext` during a render the way
 it takes a page key (`page_turn_tap_rides_render`) and turns again when the
 render ends. Hub taps and edge slides still wait for the settled frame. A
 render that draws anything else, or a frame retired in between, publishes
-normally under a new epoch.
+normally under a new epoch. The hub's light repaint is the other carried
+frame, described with the hub's light rows above.
 
 Both native (`--input-model touch-first`)
 and web (`?model=touch-first`) emulators expose explicit model selection alongside

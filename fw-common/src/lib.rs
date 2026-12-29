@@ -2114,6 +2114,126 @@ mod tests {
             hub_ep
         }
 
+        // 0. A track drag repaints the hub as it goes, one repaint at a time,
+        //    and a second drag may begin while the last repaint is in flight.
+        {
+            let mut task = pin!(app::run_with_input_model(
+                None,
+                true,
+                false,
+                UiInputModel::TouchFirst
+            ));
+            let hub_ep = open_hub(&mut task, &mut cx);
+            let mut hub_map = HitMap::EMPTY;
+            hub_map.reset(
+                DisplayOrientation::PortraitButtonsLeft,
+                AppView::Reading,
+                TouchModal::ReadingSheet,
+            );
+            hub_map.push_light_track(false, Rect::new(88, 600, 304, 56));
+            hub_map.push_light_track(true, Rect::new(88, 656, 304, 56));
+            let slide = |id, total_dy, kind| EdgeSlideEvent {
+                contact: ContactIdentity {
+                    id,
+                    frame_epoch: hub_ep,
+                },
+                side: EdgeSide::BrightnessTrack,
+                total_dy,
+                kind,
+            };
+            let take_render = || match DISPLAY_COMMANDS.try_receive() {
+                Ok(DisplayCommand::Render(req)) => {
+                    assert_eq!(req.reading_overlay, ReadingOverlay::TouchHub);
+                    Some(req.frontlight_brightness)
+                }
+                Ok(other) => panic!("unexpected display command {other:?}"),
+                Err(_) => None,
+            };
+            // The display's two ends of a light repaint.
+            let start_repaint = || assert!(fence_touch_frame_for_render(FrameCarry::HubLight));
+            let end_repaint = || {
+                publish_carried_touch_frame(&hub_map);
+                assert_eq!(published_touch_frame_meta().epoch, hub_ep);
+                DISPLAY_EVENTS
+                    .try_send(DisplayEvent::Settled {
+                        chapter_cursor: None,
+                    })
+                    .unwrap();
+            };
+
+            assert!(publish_edge_slide_event(slide(
+                1,
+                500,
+                EdgeSlideKind::Start
+            )));
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            assert_eq!(take_render(), Some(50));
+
+            // The finger moves on while the panel updates. The light follows
+            // at once, and one repaint waits for the panel.
+            start_repaint();
+            for (permille, level) in [(700, 70), (800, 80)] {
+                assert!(publish_edge_slide_event(slide(
+                    1,
+                    permille,
+                    EdgeSlideKind::Update
+                )));
+                assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+                assert_eq!(latest_frontlight_pwm().brightness, level);
+                assert_eq!(take_render(), None);
+            }
+            end_repaint();
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            assert_eq!(take_render(), Some(80));
+            assert_eq!(take_render(), None);
+
+            // The lift lands one level on, during that repaint. It saves
+            // once, and its level is drawn when the panel is free.
+            start_repaint();
+            assert!(publish_edge_slide_event(slide(
+                1,
+                900,
+                EdgeSlideKind::End(EdgeSlideEndReason::Released)
+            )));
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            assert_eq!(latest_frontlight_pwm().brightness, 90);
+            assert_eq!(
+                STORAGE_COMMANDS.try_receive(),
+                Ok(StorageCommand::StoreFrontlight {
+                    brightness: 90,
+                    warmth: 0,
+                })
+            );
+            assert_eq!(take_render(), None);
+            end_repaint();
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            assert_eq!(take_render(), Some(90));
+            // A new drag begins while that repaint is in flight.
+            start_repaint();
+            assert!(published_touch_frame_meta().light_repaint);
+            assert!(publish_edge_slide_event(slide(
+                2,
+                300,
+                EdgeSlideKind::Start
+            )));
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            assert_eq!(latest_frontlight_pwm().brightness, 30);
+            end_repaint();
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            assert_eq!(take_render(), Some(30));
+
+            // Any other render retires the frame, and the drag with it.
+            invalidate_touch_frame();
+            assert!(publish_edge_slide_event(slide(
+                2,
+                900,
+                EdgeSlideKind::Update
+            )));
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            assert_eq!(latest_frontlight_pwm().brightness, 30);
+        }
+
         // 1. ToggleFrontlight repaints the Reader Hub on both on and off transitions.
         {
             let mut task = pin!(app::run_with_input_model(
@@ -2178,6 +2298,13 @@ mod tests {
                 kind: EdgeSlideKind::Start,
             }));
             assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            // The knob follows the finger, so the drag repaints the hub.
+            let DisplayCommand::Render(req) = DISPLAY_COMMANDS.try_receive().unwrap() else {
+                panic!("expected a hub repaint during the track drag");
+            };
+            assert_eq!(req.reading_overlay, ReadingOverlay::TouchHub);
+            assert_eq!(req.frontlight_brightness, 50);
             assert!(DISPLAY_COMMANDS.try_receive().is_err());
 
             // Mirror input.rs: Power cancels the drag, clears touch veto, then sends Power.
@@ -2235,6 +2362,19 @@ mod tests {
                 total_dy: 500,
                 kind: EdgeSlideKind::Start,
             }));
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            // The knob follows the finger, so the drag repaints the hub. The
+            // display carries the frame through that repaint.
+            let DisplayCommand::Render(live) = DISPLAY_COMMANDS.try_receive().unwrap() else {
+                panic!("expected a hub repaint during the track drag");
+            };
+            assert_eq!(live.reading_overlay, ReadingOverlay::TouchHub);
+            assert_eq!(live.frontlight_brightness, 50);
+            DISPLAY_EVENTS
+                .try_send(DisplayEvent::Settled {
+                    chapter_cursor: None,
+                })
+                .unwrap();
             assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
             while POWER_EVENTS.try_receive().is_ok() {}
             for _ in 0..STORAGE_COMMANDS.capacity() {
@@ -2330,6 +2470,19 @@ mod tests {
                 total_dy: 200,
                 kind: EdgeSlideKind::Start,
             }));
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            // The knob follows the finger, so the drag repaints the hub. The
+            // display carries the frame through that repaint.
+            let DisplayCommand::Render(live) = DISPLAY_COMMANDS.try_receive().unwrap() else {
+                panic!("expected a hub repaint during the track drag");
+            };
+            assert_eq!(live.reading_overlay, ReadingOverlay::TouchHub);
+            assert_eq!(live.frontlight_brightness, 20);
+            DISPLAY_EVENTS
+                .try_send(DisplayEvent::Settled {
+                    chapter_cursor: None,
+                })
+                .unwrap();
             assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
             LIBRARY_EVENTS
                 .try_send(LibraryEvent::FrontlightRestored {
@@ -2500,6 +2653,19 @@ mod tests {
             }));
             assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
             while POWER_EVENTS.try_receive().is_ok() {}
+            // The knob follows the finger, so the drag repaints the hub. The
+            // display carries the frame through that repaint.
+            let DisplayCommand::Render(live) = DISPLAY_COMMANDS.try_receive().unwrap() else {
+                panic!("expected a hub repaint during the track drag");
+            };
+            assert_eq!(live.reading_overlay, ReadingOverlay::TouchHub);
+            assert_eq!(live.frontlight_brightness, 50);
+            DISPLAY_EVENTS
+                .try_send(DisplayEvent::Settled {
+                    chapter_cursor: None,
+                })
+                .unwrap();
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
             for _ in 0..STORAGE_COMMANDS.capacity() {
                 STORAGE_COMMANDS
                     .try_send(StorageCommand::RefreshCatalog)
@@ -2575,6 +2741,19 @@ mod tests {
                 kind: EdgeSlideKind::Start,
             }));
             assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            // The knob follows the finger, so the drag repaints the hub. The
+            // display carries the frame through that repaint.
+            let DisplayCommand::Render(live) = DISPLAY_COMMANDS.try_receive().unwrap() else {
+                panic!("expected a hub repaint during the track drag");
+            };
+            assert_eq!(live.reading_overlay, ReadingOverlay::TouchHub);
+            assert_eq!(live.frontlight_brightness, 50);
+            DISPLAY_EVENTS
+                .try_send(DisplayEvent::Settled {
+                    chapter_cursor: None,
+                })
+                .unwrap();
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
             LIBRARY_EVENTS
                 .try_send(LibraryEvent::FrontlightRestored {
                     brightness: 40,
@@ -2638,12 +2817,38 @@ mod tests {
                 kind: EdgeSlideKind::Start,
             }));
             assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            // The knob follows the finger, so the drag repaints the hub. The
+            // display carries the frame through that repaint.
+            let DisplayCommand::Render(live) = DISPLAY_COMMANDS.try_receive().unwrap() else {
+                panic!("expected a hub repaint during the track drag");
+            };
+            assert_eq!(live.reading_overlay, ReadingOverlay::TouchHub);
+            assert_eq!(live.frontlight_brightness, 20);
+            DISPLAY_EVENTS
+                .try_send(DisplayEvent::Settled {
+                    chapter_cursor: None,
+                })
+                .unwrap();
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
             assert!(publish_edge_slide_event(EdgeSlideEvent {
                 contact: c3,
                 side: EdgeSide::BrightnessTrack,
                 total_dy: 0,
                 kind: EdgeSlideKind::Update,
             }));
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            // The knob follows the finger, so the drag repaints the hub. The
+            // display carries the frame through that repaint.
+            let DisplayCommand::Render(live) = DISPLAY_COMMANDS.try_receive().unwrap() else {
+                panic!("expected a hub repaint during the track drag");
+            };
+            assert_eq!(live.reading_overlay, ReadingOverlay::TouchHub);
+            assert_eq!(live.frontlight_brightness, 0);
+            DISPLAY_EVENTS
+                .try_send(DisplayEvent::Settled {
+                    chapter_cursor: None,
+                })
+                .unwrap();
             assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
             LIBRARY_EVENTS
                 .try_send(LibraryEvent::FrontlightRestored {
@@ -2698,6 +2903,19 @@ mod tests {
                 total_dy: 500,
                 kind: EdgeSlideKind::Start,
             }));
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            // The knob follows the finger, so the drag repaints the hub. The
+            // display carries the frame through that repaint.
+            let DisplayCommand::Render(live) = DISPLAY_COMMANDS.try_receive().unwrap() else {
+                panic!("expected a hub repaint during the track drag");
+            };
+            assert_eq!(live.reading_overlay, ReadingOverlay::TouchHub);
+            assert_eq!(live.frontlight_brightness, 50);
+            DISPLAY_EVENTS
+                .try_send(DisplayEvent::Settled {
+                    chapter_cursor: None,
+                })
+                .unwrap();
             assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
 
             LIBRARY_EVENTS.try_send(loaded_event()).unwrap();

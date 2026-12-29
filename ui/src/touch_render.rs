@@ -3240,6 +3240,35 @@ impl HubLightRow {
         }
     }
 
+    /// Returns the row's touch bounds. A side of the row that lies on the
+    /// card's edge reaches to the frame's edge there, so a finger that lands
+    /// in the margin beside or below the row still works the row.
+    const fn reach(&self, card: Rect, fw: u16, fh: u16) -> Self {
+        let bottom = if self.band.y + self.band.h == card.y + card.h {
+            fh
+        } else {
+            self.band.y + self.band.h
+        };
+        let h = bottom - self.band.y;
+        let left = if self.band.x == card.x {
+            0
+        } else {
+            self.minus.x
+        };
+        let plus_end = self.plus.x + self.plus.w;
+        let right = if plus_end == card.x + card.w {
+            fw
+        } else {
+            plus_end
+        };
+        Self {
+            band: Rect::new(left, self.band.y, right - left, h),
+            minus: Rect::new(left, self.minus.y, self.minus.x + self.minus.w - left, h),
+            plus: Rect::new(self.plus.x, self.plus.y, right - self.plus.x, h),
+            track: Rect::new(self.track.x, self.track.y, self.track.w, h),
+        }
+    }
+
     /// The x of the rule's first pixel and its width, where the touch
     /// recognizer reads positions from.
     const fn rule(&self) -> (i16, i16) {
@@ -4220,11 +4249,13 @@ pub(crate) fn populate_reading_hit_map(
             HitTarget::swallow(hub_layout.actions[2])
         });
         hit_map.push(HitTarget::tap_only(hub_layout.actions[3], UiAction::Home));
-        // The ends and the track of each row tile the light section, so no
-        // tap inside it falls through to the dismiss.
+        // The ends and the track of each row tile the light section and the
+        // margin under and beside it, so no tap there falls through to the
+        // dismiss.
         if let Some((_, rows)) = hub_layout.light {
             let levels = [request.frontlight_brightness, request.frontlight_warmth];
             for (idx, row) in rows.iter().enumerate() {
+                let row = row.reach(hub_layout.card, fw, fh);
                 let warmth = idx == 1;
                 let level = levels[idx].min(100);
                 for (bounds, up, live) in
@@ -6844,6 +6875,30 @@ mod tests {
                 assert_map_invariants(&map, "TouchHub light on");
                 assert!(!map.edge_slide_enabled);
 
+                // The hub at any light level lays its targets out the same
+                // way, spent minus and plus included, so a repaint for the
+                // light keeps the frame a finger is on.
+                assert!(map.is_hub_with_light_tracks());
+                for (brightness, warmth) in [(0, 0), (100, 100), (60, 30)] {
+                    let relit = base
+                        .set_frontlight(brightness, warmth)
+                        .render_request(app_core::RenderKind::Page);
+                    assert!(app_core::render_is_hub_light_repaint(&req_light, &relit));
+                    let mut relit_map = HitMap::EMPTY;
+                    fb_no_light.set_frame(crate::app_render::fb_frame(relit.orientation));
+                    fb_no_light.clear(true);
+                    crate::app_render::render_reading_overlay_with_model_and_hit_map(
+                        &mut fb_no_light,
+                        relit,
+                        &hub_model,
+                        &mut relit_map,
+                    );
+                    assert!(
+                        map.lays_out_like(&relit_map),
+                        "{orientation:?}: {brightness} {warmth}"
+                    );
+                }
+
                 let mut map_no_light = HitMap::EMPTY;
                 fb_no_light.set_frame(crate::app_render::fb_frame(req_no_light.orientation));
                 fb_no_light.clear(true);
@@ -6868,12 +6923,42 @@ mod tests {
                 let layout_light =
                     ReadingHubLayout::for_frame(map.frame_width, map.frame_height, true);
                 let (section, rows) = layout_light.light.expect("light rows present");
+                // The touch bounds reach past the card to the frame's edges.
+                let reach =
+                    rows.map(|row| row.reach(layout_light.card, map.frame_width, map.frame_height));
                 assert_eq!(
                     map.light_tracks(),
                     LightTracks {
-                        brightness: rows[0].track,
-                        warmth: rows[1].track,
+                        brightness: reach[0].track,
+                        warmth: reach[1].track,
                     }
+                );
+                for (row, reach) in rows.iter().zip(reach.iter()) {
+                    assert_eq!((reach.track.x, reach.track.w), (row.track.x, row.track.w));
+                }
+                // The margin under the card and beside the rows works the
+                // rows. Nothing there dismisses the hub.
+                let bottom = map.frame_height - 1;
+                // Landscape sets the rows side by side, brightness on the left.
+                let left_row = usize::from(rows[0].band.y != rows[1].band.y);
+                let under = [(1, false), (map.frame_width - 2, true)];
+                for (x, up) in under {
+                    let pt = TouchPoint::new(x, bottom);
+                    let warmth = up || left_row == 1;
+                    assert_eq!(
+                        map.route_gesture(GestureEvent::Tap {
+                            contact,
+                            start: pt,
+                            end: pt,
+                        }),
+                        Some(UiAction::StepFrontlight { warmth, up }),
+                        "{orientation:?}: {pt:?}"
+                    );
+                }
+                let under_track = TouchPoint::new(rows[1].track.x + 8, bottom);
+                assert_eq!(
+                    map.light_tracks().at(under_track),
+                    Some((EdgeSide::WarmthTrack, reach[1].track))
                 );
 
                 // The nine targets above the rows keep their sizes.
@@ -6956,7 +7041,10 @@ mod tests {
                         } else {
                             EdgeSide::BrightnessTrack
                         };
-                        assert_eq!(map.light_tracks().at(pt), Some((expected, row.track)));
+                        assert_eq!(
+                            map.light_tracks().at(pt),
+                            Some((expected, reach[idx].track))
+                        );
                         assert!(map.swallows_swipe_at(pt));
                         assert_eq!(tap(pt), None);
                         assert_eq!(

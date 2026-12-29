@@ -11,7 +11,7 @@ mod library;
 
 use app_core::{
     touch::{
-        EdgeSide, EdgeSlideEffect, EdgeSlideEvent, EdgeSlideSession, GestureEvent, TouchPoint,
+        EdgeSlideEffect, EdgeSlideEvent, EdgeSlideSession, GestureEvent, TouchPoint,
         TouchRecognizer, UiAction,
     },
     AppView, Button, DisplayOrientation, InputEvent, LibraryEvent, LibraryMenu, ReaderSource,
@@ -116,6 +116,10 @@ struct WebEmulator {
     /// The latest page time any call gave.
     latest_now: f64,
     displayed_hit_map: HitMap,
+    /// The map on the glass when the render in progress began, and whether
+    /// that render repaints the hub with only the light changed.
+    shown_hit_map: HitMap,
+    light_repaint: bool,
     down_hit_map: Option<HitMap>,
     last_gesture: Option<GestureEvent>,
 }
@@ -161,6 +165,8 @@ impl WebEmulator {
             wall_clock_set_at: 0.0,
             latest_now: 0.0,
             displayed_hit_map: HitMap::EMPTY,
+            shown_hit_map: HitMap::EMPTY,
+            light_repaint: false,
             down_hit_map: None,
             last_gesture: None,
         };
@@ -277,8 +283,24 @@ impl WebEmulator {
             self.frontlight_save_count += 1;
             self.last_frontlight_save = Some((brightness, warmth));
         }
-        // The hub drew the old value under the finger, so its repaint is due.
-        if eff.finalized_side.is_some_and(EdgeSide::is_track) {
+        // The knob follows the finger, so a drag repaints the hub as it goes.
+        if eff.pwm_changed.is_some()
+            && self.edge_slide.track_active()
+            && self.state.touch_step_repaint_surface()
+        {
+            self.render(RenderKind::Page);
+        }
+        // A lift can change the value once more, back to where the drag
+        // began included. Its repaint is due unless the hub shows that value.
+        let drawn = self
+            .planner
+            .last_request()
+            .map(|shown| (shown.frontlight_brightness, shown.frontlight_warmth));
+        let current = (
+            self.state.frontlight_brightness,
+            self.state.frontlight_warmth,
+        );
+        if eff.ended && self.state.touch_step_repaint_surface() && drawn != Some(current) {
             self.ops.retain(|(_, op)| !matches!(op, Op::StepRepaint));
             self.ops.push((now, Op::StepRepaint));
         }
@@ -1340,6 +1362,14 @@ impl WebEmulator {
         // The firmware stamps the clock's reading where it sends a render.
         self.state = self.state.with_clock(self.wall_clock_now());
         let request = self.state.render_request(kind);
+        // The firmware keeps the frame through a hub repaint that changes
+        // only the light, so a finger on a light track keeps its drag.
+        self.light_repaint = self
+            .planner
+            .last_request()
+            .is_some_and(|shown| app_core::render_is_hub_light_repaint(&shown, &request))
+            && self.displayed_hit_map.is_hub_with_light_tracks();
+        self.shown_hit_map = self.displayed_hit_map;
         let sd_reading =
             request.view == AppView::Reading && ReaderSource::from_book_id(request.book_id).is_sd();
         if sd_reading {
@@ -1401,13 +1431,27 @@ impl WebEmulator {
     }
 
     fn finish_frame(&mut self, request: app_core::RenderRequest) {
-        self.cancel_active_touch_for_conflict(0.0);
-        let mode = self.planner.mode_for(request);
-        self.planner.record_render(request, mode);
+        let carried = core::mem::take(&mut self.light_repaint)
+            && self.shown_hit_map.lays_out_like(&self.displayed_hit_map);
+        if !carried {
+            self.cancel_active_touch_for_conflict(0.0);
+        }
+        let mode = if carried {
+            self.planner.mode_for_light_repaint(request)
+        } else {
+            self.planner.mode_for(request)
+        };
+        if carried {
+            self.planner.record_light_repaint(request, mode);
+        } else {
+            self.planner.record_render(request, mode);
+        }
         self.last_refresh = mode as u32 + 1;
         self.blit();
         self.refresh_count += 1;
-        self.frame_seq = self.frame_seq.wrapping_add(1);
+        if !carried {
+            self.frame_seq = self.frame_seq.wrapping_add(1);
+        }
     }
 
     fn touch_open_pending(&self) -> bool {
@@ -3962,8 +4006,9 @@ mod tests {
             let page = emu.state.page;
             let warmth = emu.state.frontlight_warmth;
 
-            // A drag: the light follows, the page does not refresh, and the
-            // lift owes one refresh and one save.
+            // A drag: the light follows and the hub redraws its knob under
+            // the finger, on the same frame. The lift owes one save and no
+            // further refresh, the value being drawn already.
             let track = tracks.brightness;
             let cy = u32::from(track.y + track.h / 2);
             let x0 = u32::from(track.x + track.w / 4);
@@ -3973,13 +4018,18 @@ mod tests {
                 emu.frontlight_pwm_count,
                 emu.frontlight_save_count,
             );
+            let frame = emu.frame_seq;
             emu.touch_down(x0, cy, now);
             emu.touch_move(x1, cy, now + 20.0);
             let level = level_at(track, x1);
             assert_eq!(emu.state.frontlight_brightness, level);
             assert_eq!(emu.frontlight_pwm_count, pwm0 + 1);
+            assert_eq!(emu.refresh_count, r0 + 1);
+            assert_eq!(emu.last_refresh, RefreshMode::Fast as u32 + 1);
+            assert_eq!(emu.frame_seq, frame, "the drag keeps its frame");
+            assert!(emu.touch.is_active() && emu.edge_slide.track_active());
             pump(&mut emu, now + 40.0);
-            assert_eq!(emu.refresh_count, r0);
+            assert_eq!(emu.refresh_count, r0 + 1);
             assert_eq!(emu.frontlight_save_count, save0);
             emu.touch_up(x1, cy, now + 60.0);
             now = settle(&mut emu, now + 60.0);
@@ -4003,7 +4053,8 @@ mod tests {
             assert_eq!(emu.refresh_count, r0 + 2);
             assert_eq!(emu.frontlight_save_count, save0 + 2);
 
-            // Plus steps once, and its value is drawn after the quiet window.
+            // Plus moves to the next step up from wherever the drag left the
+            // light, and its value is drawn after the quiet window.
             tap_target(
                 &mut emu,
                 &mut now,
@@ -4012,7 +4063,10 @@ mod tests {
                     up: true,
                 },
             );
-            assert_eq!(emu.state.frontlight_brightness, level + 5);
+            assert_eq!(
+                emu.state.frontlight_brightness,
+                (level / app_core::LIGHT_BUTTON_STEP + 1) * app_core::LIGHT_BUTTON_STEP
+            );
             pump(&mut emu, now);
             assert_eq!(emu.refresh_count, r0 + 2);
             now = settle(&mut emu, now);
