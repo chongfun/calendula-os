@@ -370,8 +370,7 @@ pub const UPLOAD_PAGE: &str = concat!(
     // The one custom font, as `size|name`. A file the reader cannot use has
     // no name, and is shown so that it can be removed. Returns `null` when
     // the card did not answer, `''` when the slot is empty, or the label.
-    r##"async function loadFont(){const text=await read('/fonts');"##,
-    r##"font.textContent='';"##,
+    r##"function showFont(text){font.textContent='';"##,
     r##"if(text===null){font.appendChild(row('the card did not answer'));return null}"##,
     r##"if(!text){font.appendChild(row('none added'));return ''}"##,
     r##"const name=text.slice(text.indexOf('|')+1)||'a file the reader cannot use';"##,
@@ -379,12 +378,16 @@ pub const UPLOAD_PAGE: &str = concat!(
     r##"b.type='button';b.className='del';b.textContent='remove';b.onclick=()=>{"##,
     r##"if(!confirm('Remove '+name+' from the card?'))return;"##,
     r##"b.disabled=true;const token=Math.floor(Math.random()*1e9)+1;"##,
-    r##"later(async()=>{let ok=false;const end=Date.now()+25000;"##,
+    r##"later(async()=>{const cur=await read('/fonts');"##,
+    r##"if(cur===null){if(li.isConnected){b.disabled=false;note(li,dash+'not removed')}else showFont(null);return}"##,
+    r##"if(cur!==text){showFont(cur);if(font.firstChild)note(font.firstChild,dash+'font changed');return}"##,
+    r##"await pause();let ok=false;const end=Date.now()+25000;"##,
     r##"for(let i=0;i<10&&Date.now()<end;i++){try{"##,
     r##"ok=(await fetch(base+'/font-delete?token='+token,{method:'POST'})).ok;break}"##,
     r##"catch(e){if(i<9&&Date.now()<end)await pause()}}"##,
     r##"if(ok)later(loadFont);else{b.disabled=false;note(li,dash+'not removed')}})};"##,
     r##"li.appendChild(b);font.appendChild(li);return name}"##,
+    r##"async function loadFont(){return showFont(await read('/fonts'))}"##,
     r##"async function load(){const text=await read('/list');"##,
     r##"if(text===null){shelf.textContent='';"##,
     r##"shelf.appendChild(row('— the card did not answer —'));return}"##,

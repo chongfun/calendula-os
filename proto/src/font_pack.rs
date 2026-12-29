@@ -14,6 +14,8 @@ pub const FONT_PACK_FILE: &str = "CUSTOM.FNT";
 pub const FONT_PACK_EXTENSION: &str = "FNT";
 /// The most packs the reader lists from one card.
 pub const FONT_PACK_MAX_PACKS: usize = 8;
+/// The most faces a pack carries (sizes × styles; matches `MAX_CUSTOM_FONT_FACES`).
+pub const FONT_PACK_MAX_FACES: u16 = 12;
 pub const FONT_PACK_FACE_REGULAR: u8 = 0;
 pub const FONT_PACK_FACE_ITALIC: u8 = 1;
 pub const FONT_PACK_FACE_BOLD: u8 = 2;
@@ -235,6 +237,7 @@ pub fn check_font_pack(
     let header = FontPackHeader::decode(&bytes)?;
     if header.total_len != len
         || header.face_count == 0
+        || header.face_count > FONT_PACK_MAX_FACES
         || header.codepoint_count != FONT_PACK_CODEPOINT_COUNT
     {
         return Err(FontPackError::BadLength);
@@ -259,12 +262,14 @@ pub fn check_font_pack(
         let at = header.face_table_offset + index * FONT_PACK_FACE_RECORD_BYTES as u32;
         source.read_at(at, &mut bytes).map_err(short)?;
         let face = FontPackFaceRecord::decode(&bytes)?;
-        if !ends_by(
-            face.metrics_offset,
-            face.metric_count,
-            FONT_PACK_METRIC_BYTES,
-            len,
-        ) || !ends_by(face.bitmap_offset, face.bitmap_len, 1, len)
+        if face.metric_count > u32::from(FONT_PACK_CODEPOINT_COUNT)
+            || !ends_by(
+                face.metrics_offset,
+                face.metric_count,
+                FONT_PACK_METRIC_BYTES,
+                len,
+            )
+            || !ends_by(face.bitmap_offset, face.bitmap_len, 1, len)
             || !ends_by(
                 face.kerning_offset,
                 face.kerning_count,
@@ -638,5 +643,131 @@ mod tests {
         big[last + 4..last + 6].copy_from_slice(&1u16.to_le_bytes());
         seal(&mut big);
         assert_eq!(check(&big), Err(FontPackError::BadLength));
+    }
+
+    struct CountingSource<'a> {
+        bytes: &'a [u8],
+        reads: usize,
+    }
+
+    impl FontPackSource for CountingSource<'_> {
+        fn read_at(&mut self, offset: u32, out: &mut [u8]) -> Result<(), ()> {
+            self.reads += 1;
+            let from = self.bytes.get(offset as usize..).ok_or(())?;
+            out.copy_from_slice(from.get(..out.len()).ok_or(())?);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn unsupported_face_or_metric_counts_are_refused_before_reading_metrics() {
+        extern crate std;
+        // Case 1: 13 faces sharing one metric table (> FONT_PACK_MAX_FACES).
+        const TOO_MANY_FACES: usize = FONT_PACK_MAX_FACES as usize + 1;
+        const FACE_TABLE_AT: usize = FONT_PACK_HEADER_BYTES;
+        const CP_AT: usize = FACE_TABLE_AT + TOO_MANY_FACES * FONT_PACK_FACE_RECORD_BYTES;
+        const NAME_AT: usize = CP_AT;
+        const SHARED_METRICS_AT: usize = NAME_AT + 8;
+        const TOTAL_FACES: usize = SHARED_METRICS_AT + 2 * FONT_PACK_METRIC_BYTES;
+        let mut many_faces = [0u8; TOTAL_FACES];
+        let mut header = header_bytes();
+        header[8..12].copy_from_slice(&(TOTAL_FACES as u32).to_le_bytes());
+        header[20..22].copy_from_slice(&(TOO_MANY_FACES as u16).to_le_bytes());
+        for (at, value) in [
+            (28, FACE_TABLE_AT as u32),
+            (32, CP_AT as u32),
+            (36, NAME_AT as u32),
+            (40, SHARED_METRICS_AT as u32),
+        ] {
+            header[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        many_faces[..64].copy_from_slice(&header);
+        for index in 0..TOO_MANY_FACES {
+            let rec = FACE_TABLE_AT + index * FONT_PACK_FACE_RECORD_BYTES;
+            many_faces[rec + 8..rec + 12]
+                .copy_from_slice(&(SHARED_METRICS_AT as u32).to_le_bytes());
+            many_faces[rec + 12..rec + 16].copy_from_slice(&2u32.to_le_bytes());
+            many_faces[rec + 16..rec + 20].copy_from_slice(&(TOTAL_FACES as u32).to_le_bytes());
+            many_faces[rec + 24..rec + 28].copy_from_slice(&(TOTAL_FACES as u32).to_le_bytes());
+        }
+        many_faces[NAME_AT..NAME_AT + 8].copy_from_slice(b"FontName");
+        seal(&mut many_faces);
+        let mut src = CountingSource {
+            bytes: &many_faces,
+            reads: 0,
+        };
+        assert_eq!(
+            check_font_pack(&mut src, many_faces.len() as u32, digest(&many_faces, 256)),
+            Err(FontPackError::BadLength)
+        );
+        assert_eq!(src.reads, 1, "should fail after reading header");
+
+        // Case 2: 1 face with metric_count = FONT_PACK_CODEPOINT_COUNT + 1.
+        const TOO_MANY_METRICS: usize = FONT_PACK_CODEPOINT_COUNT as usize + 1;
+        const ONE_METRICS_AT: usize = 148;
+        const TOTAL_METRICS: usize = ONE_METRICS_AT + TOO_MANY_METRICS * FONT_PACK_METRIC_BYTES;
+        let mut many_metrics = std::vec![0u8; TOTAL_METRICS];
+        let mut header = header_bytes();
+        header[8..12].copy_from_slice(&(TOTAL_METRICS as u32).to_le_bytes());
+        header[20..22].copy_from_slice(&1u16.to_le_bytes());
+        for (at, value) in [(28, 64u32), (32, 128), (36, 140), (40, 148)] {
+            header[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        many_metrics[..64].copy_from_slice(&header);
+        for (at, value) in [
+            (72, ONE_METRICS_AT as u32),
+            (76, TOO_MANY_METRICS as u32),
+            (80, TOTAL_METRICS as u32),
+            (84, 0),
+            (88, TOTAL_METRICS as u32),
+            (92, 0),
+        ] {
+            many_metrics[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        many_metrics[140..148].copy_from_slice(b"FontName");
+        seal(&mut many_metrics);
+        let mut src = CountingSource {
+            bytes: &many_metrics,
+            reads: 0,
+        };
+        assert_eq!(
+            check_font_pack(
+                &mut src,
+                many_metrics.len() as u32,
+                digest(&many_metrics, 256)
+            ),
+            Err(FontPackError::BadLength)
+        );
+        assert_eq!(src.reads, 2, "should fail after header and face record");
+
+        // Case 3: 4 faces sharing one valid metric table pass.
+        const VALID_FACES: usize = 4;
+        const VALID_CP_AT: usize = FACE_TABLE_AT + VALID_FACES * FONT_PACK_FACE_RECORD_BYTES;
+        const VALID_NAME_AT: usize = VALID_CP_AT;
+        const VALID_METRICS_AT: usize = VALID_NAME_AT + 8;
+        const VALID_TOTAL: usize = VALID_METRICS_AT + 2 * FONT_PACK_METRIC_BYTES;
+        let mut shared = [0u8; VALID_TOTAL];
+        let mut header = header_bytes();
+        header[8..12].copy_from_slice(&(VALID_TOTAL as u32).to_le_bytes());
+        header[20..22].copy_from_slice(&(VALID_FACES as u16).to_le_bytes());
+        for (at, value) in [
+            (28, FACE_TABLE_AT as u32),
+            (32, VALID_CP_AT as u32),
+            (36, VALID_NAME_AT as u32),
+            (40, VALID_METRICS_AT as u32),
+        ] {
+            header[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        shared[..64].copy_from_slice(&header);
+        for index in 0..VALID_FACES {
+            let rec = FACE_TABLE_AT + index * FONT_PACK_FACE_RECORD_BYTES;
+            shared[rec + 8..rec + 12].copy_from_slice(&(VALID_METRICS_AT as u32).to_le_bytes());
+            shared[rec + 12..rec + 16].copy_from_slice(&2u32.to_le_bytes());
+            shared[rec + 16..rec + 20].copy_from_slice(&(VALID_TOTAL as u32).to_le_bytes());
+            shared[rec + 24..rec + 28].copy_from_slice(&(VALID_TOTAL as u32).to_le_bytes());
+        }
+        shared[VALID_NAME_AT..VALID_NAME_AT + 8].copy_from_slice(b"FontName");
+        seal(&mut shared);
+        assert_eq!(check(&shared).unwrap().face_count, VALID_FACES as u16);
     }
 }

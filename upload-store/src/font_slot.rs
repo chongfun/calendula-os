@@ -175,9 +175,11 @@ where
             let _ = delete(&fonts, SCRATCH);
             return Err(error);
         }
-        fonts
-            .move_file_in_dir(SCRATCH, &fonts, READY)
-            .map_err(|_| FontError::Card)?;
+        if fonts.move_file_in_dir(SCRATCH, &fonts, READY).is_err()
+            && chain(&fonts, READY)?.is_none()
+        {
+            return Err(FontError::Card);
+        }
         drop(fonts);
         match settle(root) {
             Ok(()) => Ok(InstallStatus::Installed),
@@ -227,7 +229,20 @@ where
     crate::reclaim::settle(root).map_err(|_| FontError::Busy)?;
     settle(root)?;
     match open_fonts(root)? {
-        Some(fonts) => delete(&fonts, FONT_PACK_FILE),
+        Some(fonts) => match delete(&fonts, FONT_PACK_FILE) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // `delete_entry_in_dir` unlinks before freeing clusters; if the
+                // entry is already gone, treat removal as done (accepting leaked
+                // clusters) so the server records the delete token and does not
+                // report a removed font as still present.
+                if matches!(chain(&fonts, FONT_PACK_FILE), Ok(None)) {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+        },
         None => Ok(()),
     }
 }

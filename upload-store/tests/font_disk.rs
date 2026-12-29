@@ -380,6 +380,7 @@ fn a_replacement_survives_a_cut_at_every_write() {
         let mut olds = 0;
         let mut news = 0;
         let mut pending = 0;
+        let mut card_errors = 0;
         for cut in 1.. {
             let disk = new_card();
             disk.0.data.borrow_mut().copy_from_slice(&start);
@@ -389,8 +390,11 @@ fn a_replacement_survives_a_cut_at_every_write() {
                 let (root, _books) = open_dirs(&mgr);
                 install(&root, &new)
             };
-            if outcome == Ok(InstallStatus::Pending) {
-                pending += 1;
+            match outcome {
+                Ok(InstallStatus::Pending) => pending += 1,
+                Ok(InstallStatus::Installed) => {}
+                Err(FontError::Card) => card_errors += 1,
+                Err(other) => panic!("unexpected outcome at {mode:?} cut {cut}: {other:?}"),
             }
             let finished = disk.writes_seen() < cut;
             disk.cut_writes_from(None);
@@ -430,6 +434,10 @@ fn a_replacement_survives_a_cut_at_every_write() {
         assert!(
             pending > 0,
             "{mode:?}: expected at least one pending install"
+        );
+        assert!(
+            card_errors > 0,
+            "{mode:?}: expected at least one Card error"
         );
     }
 }
@@ -694,4 +702,113 @@ fn listing_returns_none_on_card_read_error_but_lists_corrupt_file() {
     file.write(corrupt).expect("write corrupt");
     file.close().expect("close corrupt");
     assert_eq!(listing(&root), format!("{}|", corrupt.len()));
+}
+
+/// If `move_file_in_dir(SCRATCH, READY)` reports an error after `CUSTOM.NEW`
+/// actually landed on disk, `install` reports `Pending` rather than `Card`.
+#[test]
+fn ambiguous_ready_move_reports_pending_when_ready_exists() {
+    let old = pack("Gentium", LEN);
+    let new = pack("Vollkorn", LEN + 700);
+    let start = {
+        let disk = new_card();
+        let mgr = open_mgr(disk.clone());
+        let (root, _books) = open_dirs(&mgr);
+        assert_eq!(install(&root, &old), Ok(InstallStatus::Installed));
+        disk.image()
+    };
+
+    for cut in 1.. {
+        let disk = new_card();
+        disk.0.data.borrow_mut().copy_from_slice(&start);
+        disk.cut_writes_from_mode(Some(cut), CutMode::AfterWrite);
+        let outcome = {
+            let mgr = open_mgr(disk.clone());
+            let (root, _books) = open_dirs(&mgr);
+            install(&root, &new)
+        };
+        let finished = disk.writes_seen() < cut;
+        disk.cut_writes_from(None);
+
+        let mgr = open_mgr(disk.clone());
+        let (root, _books) = open_dirs(&mgr);
+        let ready_exists = names(&root).iter().any(|name| name == "CUSTOM.NEW");
+        if ready_exists {
+            assert_eq!(
+                outcome,
+                Ok(InstallStatus::Pending),
+                "cut {cut} left CUSTOM.NEW on disk but reported {outcome:?}"
+            );
+        }
+        font_slot::settle(&root).expect("settle");
+        if finished {
+            break;
+        }
+    }
+}
+
+/// Once `delete_entry_in_dir` unlinks `CUSTOM.FNT`, a later write error while
+/// freeing clusters must still report `Ok(())` so callers record the delete
+/// token and do not claim an already-removed font is still present.
+#[test]
+fn remove_reports_ok_once_entry_is_unlinked() {
+    let old = pack("Gentium", LEN);
+    let start = {
+        let disk = new_card();
+        let mgr = open_mgr(disk.clone());
+        let (root, _books) = open_dirs(&mgr);
+        assert_eq!(install(&root, &old), Ok(InstallStatus::Installed));
+        disk.image()
+    };
+
+    for mode in [CutMode::BeforeWrite, CutMode::AfterWrite] {
+        let mut saw_pre_unlink_err = false;
+        let mut saw_post_unlink_ok = false;
+        for cut in 1.. {
+            let disk = new_card();
+            disk.0.data.borrow_mut().copy_from_slice(&start);
+            disk.cut_writes_from_mode(Some(cut), mode);
+            let outcome = {
+                let mgr = open_mgr(disk.clone());
+                let (root, _books) = open_dirs(&mgr);
+                font_slot::remove(&root)
+            };
+            let finished = disk.writes_seen() < cut;
+            disk.cut_writes_from(None);
+
+            let mgr = open_mgr(disk.clone());
+            let (root, _books) = open_dirs(&mgr);
+            match installed(&root) {
+                None => {
+                    assert_eq!(
+                        outcome,
+                        Ok(()),
+                        "{mode:?} cut {cut} unlinked CUSTOM.FNT but reported {outcome:?}"
+                    );
+                    if !finished {
+                        saw_post_unlink_ok = true;
+                    }
+                }
+                Some(found) => {
+                    assert_eq!(found, old, "{mode:?} cut {cut}");
+                    assert_eq!(
+                        outcome,
+                        Err(FontError::Card),
+                        "{mode:?} cut {cut} kept CUSTOM.FNT but reported {outcome:?}"
+                    );
+                    saw_pre_unlink_err = true;
+                }
+            }
+            if finished {
+                break;
+            }
+        }
+        assert!(saw_post_unlink_ok, "{mode:?}: expected post-unlink Ok(())");
+        if mode == CutMode::BeforeWrite {
+            assert!(
+                saw_pre_unlink_err,
+                "{mode:?}: expected pre-unlink Err(Card)"
+            );
+        }
+    }
 }
