@@ -916,7 +916,8 @@ with no new report is `NoReport`, an explicit report of zero contacts is a
 `Sample` without a point. A bus error, an impossible contact count or a point far
 outside the coordinate range is `TransportError`, which cancels the contact. A
 report with a new track ID but no lift between counts as two contacts, because one
-finger left and another landed between two reads. While the controller starts, the
+finger left and another landed between two reads. `fw_common::contact_track` makes
+that check for the X4 Pro as well. While the controller starts, the
 result is `Unavailable`. Gestures, hit maps and the sleep veto are the shared
 ones that the X4 Pro uses.
 
@@ -956,7 +957,7 @@ A `serial-log` build writes `s3-touch:` lines after it has sent the action, sinc
 a print blocks. A contact gets one line when it starts and one for its gesture
 with the action. It gets a last line when the controller reports the lift, or when
 a failed read cancels it. A second finger also gets a line. The X4 Pro only logs
-the actions.
+the actions and the second finger.
 
 `tools/build-release.sh sticky` leaves `serial-log` off, so a release image has
 none of these lines and no `bench:` or refresh lines. The Sticky prints on a UART,
@@ -3582,6 +3583,7 @@ storage::image_decode   decoding images into the orientation packs, nearest the 
 storage::image_session  the request and idle image passes, one SD session each
 storage::cover          the cover thumbnail: which image the package names, and drawing it on Home and sleep
 fw_common::sticky_sleep    what each reTerminal Sticky pad does in deep sleep, and why (host-tested)
+fw_common::contact_track   the GT911 track ID check that both S3 boards share (host-tested)
 fw_common::sticky_touch    the reTerminal Sticky's touch mapping and the start steps of its GT911 (host-tested)
 fw_common::sleep_run       the verdict of the Sticky's `deep-sleep` bench run, kept in RTC memory (host-tested)
 storage::shared_spi     card sessions on a bus shared with the panel (reTerminal Sticky, host-tested)
