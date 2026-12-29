@@ -2904,7 +2904,8 @@ version and the cache version, zero for the default. So a card written with
 another pipeline has each book laid out and its pictures decoded again when
 the book is next opened, and stored bits of two pipelines never share a pack.
 `tools/dither-compare.sh` renders pictures through all eight pipelines on the
-host, at the fitted size and with the firmware's decoders, and times them.
+host, sized from image dimensions alone (without EPUB XHTML paragraph layout)
+and decoded with the firmware's decoders, and times them.
 
 Decodes are scheduled by the storage task. An open or a chapter jump decodes
 the images of the page it is about to announce first, giving way to a press

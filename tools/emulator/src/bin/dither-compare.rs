@@ -1,18 +1,21 @@
 //! Renders pictures through every dither pipeline, for a choice made by
 //! eye, and times each pipeline's rows on the host.
 //!
-//! A picture is fitted to the page box as layout fits it, decoded by the
-//! firmware's decoders in the scratch the device lends them, and dithered
-//! by `proto::image::dither` eight ways. A panel holds the bits a build
-//! with that pipeline would store. It does not show the look on the glass,
-//! where ink dots spread.
+//! A picture is sized to the page box from its dimensions alone
+//! (`fits_inline` selects the inline size, otherwise the block size), without
+//! parsing EPUB XHTML paragraph context. A small picture standing alone in an
+//! EPUB paragraph is therefore shown at its inline size here rather than the
+//! block size the device uses. Pictures are decoded by the firmware's decoders
+//! in the scratch the device lends them, and dithered by `proto::image::dither`
+//! eight ways. A panel holds the bits a build with that pipeline would store.
+//! It does not show the look on the glass, where ink dots spread.
 //!
 //! Build with `--features device-x3` for the X3's page boxes. See
 //! `tools/dither-compare.sh`.
 
 use display::fb::Framebuffer;
 use display::font::{draw_text, literata_small, measure_text, FontStyle};
-use proto::epub::{DecompressorOxide, ZipArchive, ZipInflateScratch};
+use proto::epub::{DecompressorOxide, ZipArchive, ZipEntry, ZipError, ZipInflateScratch};
 use proto::image::dither::{DitherPipeline, Ditherer, PipelineDitherer};
 use proto::image::index::is_image_path;
 use proto::image::jpeg::{self, JpegDecodeQuality, JpegError};
@@ -23,6 +26,7 @@ use std::fs;
 use std::hint::black_box;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 use ui::reading::{fit_image, fit_inline_image, fits_inline, PageBox};
 
@@ -32,6 +36,9 @@ use ui::reading::{fit_image, fit_inline_image, fits_inline, PageBox};
 /// buffer, half of `READER_COMPRESSED_SCRATCH`.
 const DEVICE_WINDOW_BYTES: usize = 24_576;
 const DEVICE_INPUT_BYTES: usize = 4_096;
+/// Matches `storage::image_decode::DEFLATED_MAX_BYTES`: the device refuses
+/// deflated EPUB images larger than 4 MiB before spooling them to the card.
+const DEVICE_DEFLATED_MAX_BYTES: u32 = 4 * 1024 * 1024;
 
 /// The pictures the repository holds: four small test markers. None is a
 /// photo or an engraving.
@@ -278,11 +285,7 @@ fn load_path(
             ));
             break;
         }
-        let mut file = vec![0u8; entry.uncompressed_size as usize];
-        let decoded = zip
-            .read_entry(entry, &mut file)
-            .map_err(|error| format!("{error:?}"))
-            .and_then(|len| decode(&file[..len], page_box));
+        let decoded = decode_epub_entry(&zip, entry, bytes.len(), page_box);
         match decoded {
             Ok(picture) => {
                 taken += 1;
@@ -293,6 +296,41 @@ fn load_path(
         }
     }
     Ok(())
+}
+
+/// Reads and decodes one EPUB image entry, applying the device's 4 MiB limit
+/// to deflated entries and rejecting invalid headers before allocating. Stored
+/// entries remain eligible regardless of the deflated limit, matching
+/// `storage::image_decode`.
+fn decode_epub_entry(
+    zip: &ZipArchive<'_>,
+    entry: ZipEntry<'_>,
+    archive_len: usize,
+    page_box: PageBox,
+) -> Result<Picture, String> {
+    match entry.compression_method {
+        0 => {
+            if entry.compressed_size != entry.uncompressed_size
+                || entry.uncompressed_size as usize > archive_len
+            {
+                return Err(format!("{:?}", ZipError::BadLocalHeader));
+            }
+        }
+        8 => {
+            if entry.uncompressed_size > DEVICE_DEFLATED_MAX_BYTES {
+                return Err(format!(
+                    "deflated image is {} bytes, over the device's {} byte limit",
+                    entry.uncompressed_size, DEVICE_DEFLATED_MAX_BYTES
+                ));
+            }
+        }
+        _ => return Err(format!("{:?}", ZipError::UnsupportedCompression)),
+    }
+    let mut file = vec![0u8; entry.uncompressed_size as usize];
+    let len = zip
+        .read_entry(entry, &mut file)
+        .map_err(|error| format!("{error:?}"))?;
+    decode(&file[..len], page_box)
 }
 
 const MAX_FILE_NAME_BYTES: usize = 255;
@@ -335,7 +373,10 @@ fn name_apart(pictures: &mut [Picture]) {
         };
         let stem = picture.name.clone();
         let mut copy: u32 = 1;
-        while before.iter().any(|other| other.name == picture.name) {
+        while before
+            .iter()
+            .any(|other| other.name.eq_ignore_ascii_case(&picture.name))
+        {
             copy += 1;
             picture.name = format!("{stem}-{copy}");
         }
@@ -364,9 +405,12 @@ fn file_stem(path: &str) -> String {
     }
 }
 
-/// The size layout gives a picture of `width` x `height` in `page_box`: the
-/// size inside a line for one small enough to go there, and the block's
-/// otherwise.
+/// The size this tool gives a picture of `width` x `height` in `page_box`,
+/// inferred from dimensions alone: inline when `fits_inline` holds, and block
+/// otherwise. For standalone files there is no paragraph context. For EPUB
+/// entries, XHTML paragraph layout is not parsed, so a small picture standing
+/// alone in an EPUB paragraph is shown at its inline size here rather than the
+/// block size the device uses.
 fn fit(page_box: PageBox, width: u32, height: u32) -> (u32, u32, &'static str) {
     if fits_inline(width, height) {
         let (width, height) = fit_inline_image(page_box, width, height);
@@ -375,6 +419,23 @@ fn fit(page_box: PageBox, width: u32, height: u32) -> (u32, u32, &'static str) {
         let (width, height) = fit_image(page_box, width, height);
         (u32::from(width), u32::from(height), "as a block")
     }
+}
+
+/// Reuses one prepared inflate scratch for the whole process instead of
+/// leaking a `DecompressorOxide` per PNG decode attempt. `PngDecoder` calls
+/// `begin_zlib()` for each stream, resetting the decompressor even after a
+/// previous decode failed.
+fn with_png_inflate<T>(f: impl FnOnce(&mut ZipInflateScratch) -> T) -> T {
+    static INFLATE: OnceLock<Mutex<Box<ZipInflateScratch>>> = OnceLock::new();
+    let mutex = INFLATE.get_or_init(|| {
+        let mut inflate = Box::new(ZipInflateScratch::new());
+        inflate.prepare(Box::leak(Box::new(DecompressorOxide::new())));
+        Mutex::new(inflate)
+    });
+    let mut guard = mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    f(&mut guard)
 }
 
 /// Decodes a PNG or JPEG to gray rows at its fitted size, with the
@@ -410,20 +471,22 @@ fn decode(bytes: &[u8], page_box: PageBox) -> Result<Picture, String> {
         Ok(())
     };
     let kind = if is_png {
-        let mut inflate = Box::new(ZipInflateScratch::new());
-        inflate.prepare(Box::leak(Box::new(DecompressorOxide::new())));
-        let mut decoder = PngDecoder::new(scratch, width, height)
-            .map_err(|error| format!("PNG the device has no room for: {error:?}"))?;
-        for chunk in bytes.chunks(1024) {
+        with_png_inflate(|inflate| {
+            let mut decoder = PngDecoder::new(scratch, width, height)
+                .map_err(|error| format!("PNG the device has no room for: {error:?}"))?;
+            for chunk in bytes.chunks(1024) {
+                decoder
+                    .feed(inflate, chunk, &mut sink)
+                    .map_err(|error| format!("PNG decode: {error:?}"))?;
+            }
             decoder
-                .feed(&mut inflate, chunk, &mut sink)
+                .finish(inflate, &mut sink)
                 .map_err(|error| format!("PNG decode: {error:?}"))?;
-        }
-        decoder
-            .finish(&mut inflate, &mut sink)
-            .map_err(|error| format!("PNG decode: {error:?}"))?;
+            Ok::<_, String>(())
+        })?;
         "PNG"
     } else {
+        let total_len = u32::try_from(bytes.len()).map_err(|_| "JPEG exceeds 4 GiB")?;
         let mut input = vec![0u8; DEVICE_INPUT_BYTES];
         let mut read_at = |offset: u32, into: &mut [u8]| -> Result<(), JpegError> {
             let start = offset as usize;
@@ -437,7 +500,7 @@ fn decode(bytes: &[u8], page_box: PageBox) -> Result<Picture, String> {
         let quality = jpeg::decode_from_reader(
             scratch,
             &mut input,
-            bytes.len() as u32,
+            total_len,
             (width, height),
             &mut read_at,
             &|| false,
@@ -947,5 +1010,139 @@ mod tests {
         assert_eq!(args.out, PathBuf::from("target/dither-compare"));
         assert!(parse(&["--limit"]).is_err());
         assert!(parse(&["--nope"]).is_err());
+    }
+
+    #[test]
+    fn pictures_differing_only_by_case_are_numbered_apart() {
+        let picture = |name: &str| Picture {
+            name: name.to_string(),
+            note: String::new(),
+            width: 1,
+            height: 1,
+            luma: vec![0],
+        };
+        let mut standalone = [picture("A"), picture("a"), picture("A-2"), picture("a")];
+        name_apart(&mut standalone);
+        let names: Vec<&str> = standalone.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["A", "a-2", "A-2-2", "a-3"]);
+        for i in 0..names.len() {
+            for j in (i + 1)..names.len() {
+                assert!(!names[i].eq_ignore_ascii_case(names[j]));
+            }
+        }
+
+        let mut epub = [picture("Book-01-Cover"), picture("book-01-cover")];
+        name_apart(&mut epub);
+        let names: Vec<&str> = epub.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["Book-01-Cover", "book-01-cover-2"]);
+    }
+
+    fn build_single_entry_zip(
+        name: &str,
+        method: u16,
+        compressed_size: u32,
+        uncompressed_size: u32,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        let name_bytes = name.as_bytes();
+        // Local file header.
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&compressed_size.to_le_bytes());
+        out.extend_from_slice(&uncompressed_size.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(payload);
+
+        let central_offset = out.len() as u32;
+        // Central directory header.
+        out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&compressed_size.to_le_bytes());
+        out.extend_from_slice(&uncompressed_size.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        let central_size = out.len() as u32 - central_offset;
+
+        // End of central directory.
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&central_size.to_le_bytes());
+        out.extend_from_slice(&central_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn epub_entries_enforce_deflated_limit_and_guard_allocations() {
+        let over = DEVICE_DEFLATED_MAX_BYTES + 1;
+
+        let deflated = build_single_entry_zip("OEBPS/big.png", 8, 2, over, &[0x03, 0x00]);
+        let zip = ZipArchive::new(&deflated).expect("valid zip");
+        let entry = zip.find("OEBPS/big.png").expect("entry");
+        let err = decode_epub_entry(&zip, entry, deflated.len(), PageBox::LANDSCAPE)
+            .err()
+            .expect("oversized deflated entry refused");
+        assert!(err.contains("limit"), "{err}");
+
+        let mut stored_payload = vec![0u8; over as usize];
+        stored_payload[..6].copy_from_slice(b"GIF89a");
+        let stored = build_single_entry_zip("OEBPS/big.png", 0, over, over, &stored_payload);
+        drop(stored_payload);
+        let zip = ZipArchive::new(&stored).expect("valid zip");
+        let entry = zip.find("OEBPS/big.png").expect("entry");
+        let err = decode_epub_entry(&zip, entry, stored.len(), PageBox::LANDSCAPE)
+            .err()
+            .expect("non-PNG/JPEG stored payload refused by decode");
+        assert!(err.contains("neither"), "{err}");
+
+        let unsupported = build_single_entry_zip("OEBPS/big.png", 99, 0, u32::MAX, &[]);
+        let zip = ZipArchive::new(&unsupported).expect("valid zip");
+        let entry = zip.find("OEBPS/big.png").expect("entry");
+        let err = decode_epub_entry(&zip, entry, unsupported.len(), PageBox::LANDSCAPE)
+            .err()
+            .expect("unsupported method refused");
+        assert!(err.contains("UnsupportedCompression"), "{err}");
+
+        let mismatched = build_single_entry_zip("OEBPS/big.png", 0, 1, u32::MAX, &[0]);
+        let zip = ZipArchive::new(&mismatched).expect("valid zip");
+        let entry = zip.find("OEBPS/big.png").expect("entry");
+        let err = decode_epub_entry(&zip, entry, mismatched.len(), PageBox::LANDSCAPE)
+            .err()
+            .expect("mismatched stored entry refused");
+        assert!(err.contains("BadLocalHeader"), "{err}");
+    }
+
+    #[test]
+    fn reused_png_inflate_recovers_after_failed_decode() {
+        let cut = &FIXTURES[0].1[..200];
+        let err = decode(cut, PageBox::LANDSCAPE)
+            .err()
+            .expect("truncated PNG fails");
+        assert!(err.contains("PNG decode"), "{err}");
+        let symbol = decode(FIXTURES[3].1, PageBox::LANDSCAPE).expect("symbol decodes");
+        assert_eq!((symbol.width, symbol.height), (17, 12));
     }
 }
