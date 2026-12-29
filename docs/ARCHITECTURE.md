@@ -3047,7 +3047,9 @@ is the exception and takes a normal turn (see Gray faces). Images inside lines
 ordinary refresh, though not the X4's shortened quick turn.
 
 The index and packs are carried with the rest of the cache when a move is
-proved: the index header is restamped with the new identity in place
+proved: any staged `IMGREF.TMP` is recovered or discarded under the departed
+identity first (since `IMGREF.TMP` is not carried), the index header is
+restamped with the new identity in place
 (`proto::image::index::restamp_image_index`) and keeps its own page boxes, and
 the packs move untouched, so nothing is decoded again unless the card also
 changed boards. A spool left behind is reclaimed with the donor directory.

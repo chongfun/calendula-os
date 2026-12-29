@@ -15,16 +15,18 @@ use embedded_sdmmc::{Directory, File, Mode, TimeSource};
 use proto::epub::{EpubZipOps, OwnedZipEntry, ZipError, ZipInflateScratch};
 use proto::image::index::{
     find_image, open_image_index, prepare_refit_image_index, read_image, scan_images, search_image,
-    validate_refit_stage, write_image_state, BuildStep, DecodeState, ImageEntry, ImageIndexBuilder,
-    ImageIndexHeader, ImagePlace, ImageProbe, ImageProber, ImageSearch, IndexError, IndexIo,
-    ProbeStatus, IMAGE_ENTRIES_AT, IMAGE_INDEX_FILE, IMAGE_REFIT_BYTES, IMAGE_REFIT_FILE,
+    write_image_state, BuildStep, DecodeState, ImageEntry, ImageIndexBuilder, ImageIndexHeader,
+    ImagePlace, ImageProbe, ImageProber, ImageSearch, IndexError, IndexIo, ProbeStatus,
+    IMAGE_ENTRIES_AT, IMAGE_INDEX_FILE, IMAGE_REFIT_BYTES, IMAGE_REFIT_FILE,
     IMAGE_REFIT_SECTOR_BYTES,
 };
 use proto::image::pack::{pack_file, SPOOL_FILE};
 use proto::image::paragraph::{ImageLookup, Lookup};
 use proto::image::path::{path_hash, resolve_image_path};
 use proto::image::token::ContentImage;
-use reader_cache::files::{image_index_key, read_exact_file, IndexFile};
+use reader_cache::files::{
+    image_index_key, recover_image_refit_stage, IndexFile, RefitStageRecovery,
+};
 use ui::reading::{fit_image, fit_inline_image, fits_inline, PageBox};
 
 /// Bytes a probe reads at a time: a stored image's, or a deflated one's
@@ -495,67 +497,6 @@ pub enum DecodeIndexOpen {
     Unavailable,
 }
 
-/// Applies or discards any staged [`IMAGE_REFIT_FILE`] left by an interrupted
-/// refit. Never returns `Ok(())` while [`IMAGE_REFIT_FILE`] remains on the
-/// card, so a later decode cannot write into a pack the next open would delete.
-#[inline(never)]
-fn recover_refit_stage<D, T, const ND: usize, const NF: usize, const NV: usize>(
-    dir: &Directory<'_, D, T, ND, NF, NV>,
-    index: &File<'_, D, T, ND, NF, NV>,
-    source: (u32, u32),
-    buf: &mut [u8],
-    stop: &dyn Fn() -> bool,
-) -> Result<(), DecodeIndexOpen>
-where
-    D: embedded_sdmmc::BlockDevice,
-    T: TimeSource,
-{
-    let stage_file = match dir.open_file_in_dir(IMAGE_REFIT_FILE, Mode::ReadOnly) {
-        Ok(file) => file,
-        Err(embedded_sdmmc::Error::NotFound) => return Ok(()),
-        Err(_) => return Err(DecodeIndexOpen::Unavailable),
-    };
-    if stop() {
-        return Err(DecodeIndexOpen::Stopped);
-    }
-    let stage_len = stage_file.length();
-    let staged = if stage_len == IMAGE_REFIT_BYTES as u32 {
-        let Some(stage) = buf.get_mut(..IMAGE_REFIT_BYTES) else {
-            return Err(DecodeIndexOpen::Unavailable);
-        };
-        // A transient read failure does not prove the stage is invalid: leave
-        // it for the next open instead of discarding recovery evidence.
-        read_exact_file(&stage_file, stage).map_err(|_| DecodeIndexOpen::Unavailable)?;
-        validate_refit_stage(stage, source, index.length()).ok()
-    } else {
-        None
-    };
-    drop(stage_file);
-    if let Some(staged_header) = staged {
-        let Some(sector) = buf.get(..IMAGE_REFIT_SECTOR_BYTES) else {
-            return Err(DecodeIndexOpen::Unavailable);
-        };
-        IndexFile(index)
-            .write_at(0, sector)
-            .map_err(|_| DecodeIndexOpen::Unavailable)?;
-        open_image_index(&mut IndexFile(index), &staged_header.key)
-            .map_err(|_| DecodeIndexOpen::Unavailable)?;
-        slog!(
-            "images: recovered refitted index, {} image(s)",
-            staged_header.entry_count
-        );
-        for name in [pack_file(false), pack_file(true)] {
-            let _ = upload_store::remove_file_reclaiming_clusters(dir, name);
-        }
-    }
-    if upload_store::remove_file_reclaiming_clusters(dir, IMAGE_REFIT_FILE)
-        == upload_store::RemoveStatus::Failed
-    {
-        return Err(DecodeIndexOpen::Unavailable);
-    }
-    Ok(())
-}
-
 /// [`open_existing_book_images`] for a decode or cover pass. An index a
 /// board with other page boxes left is first refitted to this board's,
 /// through `buf`: a book loaded from its cache or replayed from `CONT.BIN`
@@ -578,7 +519,14 @@ where
     let file = dir
         .open_file_in_dir(IMAGE_INDEX_FILE, Mode::ReadWriteAppend)
         .map_err(|_| DecodeIndexOpen::Unavailable)?;
-    recover_refit_stage(dir, &file, source, buf, stop)?;
+    match recover_image_refit_stage(dir, &file, source, buf, stop) {
+        RefitStageRecovery::Clear => {}
+        RefitStageRecovery::Recovered(count) => {
+            slog!("images: recovered refitted index, {} image(s)", count);
+        }
+        RefitStageRecovery::Stopped => return Err(DecodeIndexOpen::Stopped),
+        RefitStageRecovery::Fault => return Err(DecodeIndexOpen::Unavailable),
+    }
     let key = image_index_key(source);
     let header = match open_image_index(&mut IndexFile(&file), &key) {
         Err(IndexError::Stale) => {
@@ -692,7 +640,11 @@ where
         Err(_) => return Ok(None),
     };
     file.flush().map_err(|_| CardFault)?;
-    let _ = upload_store::remove_file_reclaiming_clusters(dir, IMAGE_REFIT_FILE);
+    if upload_store::remove_file_reclaiming_clusters(dir, IMAGE_REFIT_FILE)
+        == upload_store::RemoveStatus::Failed
+    {
+        return Err(CardFault);
+    }
     for name in [pack_file(false), pack_file(true), SPOOL_FILE] {
         let _ = upload_store::remove_file_reclaiming_clusters(dir, name);
     }

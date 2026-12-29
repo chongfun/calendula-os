@@ -1443,6 +1443,144 @@ where
     }
 }
 
+/// Outcome of applying or discarding a staged `IMGREF.TMP` file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefitStageRecovery {
+    /// No stage stood, or an invalid/foreign stage was discarded and removed.
+    Clear,
+    /// A valid stage was replayed into `IMAGES.BIN`, old packs were
+    /// reclaimed, and `IMGREF.TMP` was removed. Carries the entry count.
+    Recovered(u16),
+    /// Stopped because `stop()` fired before touching the card.
+    Stopped,
+    /// Card I/O failure, undersized buffer, or failed removal of
+    /// `IMGREF.TMP`; `IMGREF.TMP` remains on disk for retry.
+    Fault,
+}
+
+/// Applies or discards any staged `IMGREF.TMP` left by an interrupted refit
+/// inside `dir`. Never returns `Clear` or `Recovered` while `IMGREF.TMP`
+/// remains on the card, so a later decode cannot write into a pack the next
+/// open would delete.
+#[inline(never)]
+pub fn recover_image_refit_stage<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    dir: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    index: &File<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    source: (u32, u32),
+    buf: &mut [u8],
+    stop: &dyn Fn() -> bool,
+) -> RefitStageRecovery
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    use proto::image::index::{
+        open_image_index, validate_refit_stage, IndexIo, IMAGE_REFIT_BYTES, IMAGE_REFIT_FILE,
+        IMAGE_REFIT_SECTOR_BYTES,
+    };
+    let stage_file = match dir.open_file_in_dir(IMAGE_REFIT_FILE, Mode::ReadOnly) {
+        Ok(file) => file,
+        Err(embedded_sdmmc::Error::NotFound) => return RefitStageRecovery::Clear,
+        Err(_) => return RefitStageRecovery::Fault,
+    };
+    if stop() {
+        return RefitStageRecovery::Stopped;
+    }
+    let stage_len = stage_file.length();
+    let staged = if stage_len == IMAGE_REFIT_BYTES as u32 {
+        let Some(stage) = buf.get_mut(..IMAGE_REFIT_BYTES) else {
+            return RefitStageRecovery::Fault;
+        };
+        // A transient read failure does not prove the stage is invalid: leave
+        // it for the next open instead of discarding recovery evidence.
+        if read_exact_file(&stage_file, stage).is_err() {
+            return RefitStageRecovery::Fault;
+        }
+        validate_refit_stage(stage, source, index.length()).ok()
+    } else {
+        None
+    };
+    drop(stage_file);
+    if let Some(staged_header) = staged {
+        let Some(sector) = buf.get(..IMAGE_REFIT_SECTOR_BYTES) else {
+            return RefitStageRecovery::Fault;
+        };
+        if IndexFile(index).write_at(0, sector).is_err() {
+            return RefitStageRecovery::Fault;
+        }
+        if open_image_index(&mut IndexFile(index), &staged_header.key).is_err() {
+            return RefitStageRecovery::Fault;
+        }
+        for name in [
+            proto::image::pack::LANDSCAPE_PACK_FILE,
+            proto::image::pack::PORTRAIT_PACK_FILE,
+        ] {
+            let _ = upload_store::remove_file_reclaiming_clusters(dir, name);
+        }
+    }
+    if upload_store::remove_file_reclaiming_clusters(dir, IMAGE_REFIT_FILE)
+        == upload_store::RemoveStatus::Failed
+    {
+        return RefitStageRecovery::Fault;
+    }
+    match staged {
+        Some(staged_header) => RefitStageRecovery::Recovered(staged_header.entry_count),
+        None => RefitStageRecovery::Clear,
+    }
+}
+
+/// Recovers or discards any staged `IMGREF.TMP` in `from` under
+/// `old_identity` before carrying `IMAGES.BIN` out of `from`.
+#[inline(never)]
+fn recover_refit_stage_for_carry<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    from: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    old_identity: (u32, u32),
+) -> Result<(), ClaimDenied>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    use proto::image::index::{IMAGE_INDEX_FILE, IMAGE_REFIT_BYTES, IMAGE_REFIT_FILE};
+    match from.find_directory_entry(IMAGE_REFIT_FILE) {
+        Ok(_) => {}
+        Err(embedded_sdmmc::Error::NotFound) => return Ok(()),
+        Err(_) => return Err(ClaimDenied::Fault),
+    }
+    let index_file = match from.open_file_in_dir(IMAGE_INDEX_FILE, Mode::ReadWriteAppend) {
+        Ok(file) => file,
+        Err(embedded_sdmmc::Error::NotFound) => {
+            return if upload_store::remove_file_reclaiming_clusters(from, IMAGE_REFIT_FILE)
+                == upload_store::RemoveStatus::Failed
+            {
+                Err(ClaimDenied::Fault)
+            } else {
+                Ok(())
+            };
+        }
+        Err(_) => return Err(ClaimDenied::Fault),
+    };
+    let mut buf = [0u8; IMAGE_REFIT_BYTES];
+    match recover_image_refit_stage(from, &index_file, old_identity, &mut buf, &|| false) {
+        RefitStageRecovery::Clear | RefitStageRecovery::Recovered(_) => {
+            index_file.close().map_err(|_| ClaimDenied::Fault)?;
+            Ok(())
+        }
+        RefitStageRecovery::Stopped | RefitStageRecovery::Fault => Err(ClaimDenied::Fault),
+    }
+}
+
 /// The index slots of the images page `page` of `section` shows, read from
 /// its section file without loading it into the store, which keeps the
 /// page on screen: the header, the page's record, its block records, the
@@ -2222,6 +2360,11 @@ where
             }
         }
         MarkerRead::Fault => return Err(ClaimDenied::Fault),
+    }
+    // Recover or discard any staged image-index refit before moving
+    // `IMAGES.BIN` out of `from`, since `IMGREF.TMP` is not carried.
+    if !resumed {
+        recover_refit_stage_for_carry(&from, old_identity)?;
     }
     let has_sections = match from.open_dir(CACHE_SECTIONS_DIR) {
         Ok(_) => true,

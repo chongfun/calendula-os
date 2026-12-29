@@ -1172,6 +1172,196 @@ fn refitting_gives_way_to_a_press_and_resumes_on_the_next_pass() {
     assert_eq!(entries_after[16..24], entries_before[16..24]);
 }
 
+/// If a refit tore sector 0 of `IMAGES.BIN` after `IMGREF.TMP` landed and the
+/// user then moves the EPUB on a computer, the carry recovers `IMGREF.TMP`
+/// under the departed identity before moving and restamping `IMAGES.BIN`, so
+/// the moved book opens with its pictures intact.
+#[test]
+fn a_torn_refit_header_recovers_across_a_move() {
+    let base = Card::blank();
+    base.put(HOME, &picture_book_with(INITIAL_PNG));
+    let mut setup = Device::wake(&base);
+    open_book(&mut setup);
+    setup.settle();
+    assert!(setup.store.book_images_settled());
+    let pack_name = pack_file(setup.store.portrait());
+    let old_dir = cache_dir(&base);
+    let old_index_path = format!("{old_dir}/IMAGES.BIN");
+    let old_stage_path = format!("{old_dir}/{}", proto::image::index::IMAGE_REFIT_FILE);
+    let entries_before = base.read(&old_index_path).expect("index");
+    setup.sleep();
+
+    fit_index_to_another_board(&base, &old_index_path);
+    let old_header_index = base.read(&old_index_path).expect("old index");
+
+    let try_open = |device: &mut Device| {
+        device.open_library();
+        device.point_at(BOOK);
+        device.press_only(Button::Confirm);
+        device.run_queued();
+    };
+    let mut interrupted = None;
+    for probe in 0..32u32 {
+        let trial = base.duplicate();
+        trial.disk.fail_after_writes(probe);
+        let mut device = Device::wake(&trial);
+        try_open(&mut device);
+        let fired = trial.disk.failed();
+        let clean = trial.duplicate();
+        if clean
+            .read(&old_stage_path)
+            .is_some_and(|stage| stage.len() == proto::image::index::IMAGE_REFIT_BYTES)
+            && clean
+                .read(&old_index_path)
+                .is_some_and(|idx| idx[16..24] != entries_before[16..24])
+        {
+            interrupted = Some(clean);
+            break;
+        }
+        if !fired {
+            break;
+        }
+    }
+    let card = interrupted.expect("no write fault left a complete IMGREF.TMP before commit");
+
+    // Tear sector 0 of `IMAGES.BIN` so only `IMGREF.TMP` can repair it.
+    let mut torn = card.read(&old_index_path).expect("index");
+    torn[..256].copy_from_slice(&old_header_index[..256]);
+    torn[0..4].copy_from_slice(b"X4\xff\x00");
+    torn[16..24].fill(0xaa);
+    card.delete(&old_index_path);
+    card.put_short(&old_index_path, &torn);
+
+    card.rename(HOME, MOVED);
+    let mut device = Device::wake(&card);
+    device.open_library();
+    device.choose("Art");
+    device.choose(BOOK);
+    assert_eq!(device.app.view, AppView::Reading, "{:?}", device.log);
+    device.settle();
+    assert!(device.store.book_images_settled(), "{:?}", device.log);
+
+    assert_eq!(card.read(&old_stage_path), None, "old IMGREF.TMP cleared");
+    let new_dir = format!("READER/CACHE2/{}", device.store.cache_key());
+    assert_ne!(new_dir, old_dir, "move carried to a new cache dir");
+    assert_eq!(
+        card.read(&format!(
+            "{new_dir}/{}",
+            proto::image::index::IMAGE_REFIT_FILE
+        )),
+        None
+    );
+    let entries_after = card.read(&format!("{new_dir}/IMAGES.BIN")).expect("index");
+    assert_eq!(entries_after[16..24], entries_before[16..24]);
+    let pack = card.read(&format!("{new_dir}/{pack_name}")).expect("pack");
+    let records = pack_records(&pack);
+    assert_eq!(records.len(), 2, "{records:?}");
+    assert!(records.contains(&(64, 64)), "{records:?}");
+}
+
+/// A rebuild in `open_book_images` fails closed (`CardFault`) if removing a
+/// stale `IMGREF.TMP` fails, so no rebuilt `IMAGES.BIN` or alt-text-only
+/// `BOOK.BIN` is ever published while `IMGREF.TMP` lingers on the card.
+#[test]
+fn a_rebuild_fails_closed_when_stale_refit_stage_cannot_be_removed() {
+    let base = Card::blank();
+    base.put(HOME, &picture_book_with(INITIAL_PNG));
+    let mut setup = Device::wake(&base);
+    open_book(&mut setup);
+    setup.settle();
+    assert!(setup.store.book_images_settled());
+    let pack_name = pack_file(setup.store.portrait());
+    let dir = cache_dir(&base);
+    let index_path = format!("{dir}/IMAGES.BIN");
+    let stage_path = format!("{dir}/{}", proto::image::index::IMAGE_REFIT_FILE);
+    let book_path = format!("{dir}/BOOK.BIN");
+    let cont_path = format!("{dir}/CONT.BIN");
+    setup.sleep();
+
+    fit_index_to_another_board(&base, &index_path);
+    let try_open = |device: &mut Device| {
+        device.open_library();
+        device.point_at(BOOK);
+        device.press_only(Button::Confirm);
+        device.run_queued();
+    };
+    let mut staged = None;
+    for probe in 0..32u32 {
+        let trial = base.duplicate();
+        trial.disk.fail_after_writes(probe);
+        let mut device = Device::wake(&trial);
+        try_open(&mut device);
+        let fired = trial.disk.failed();
+        let clean = trial.duplicate();
+        if clean
+            .read(&stage_path)
+            .is_some_and(|s| s.len() == proto::image::index::IMAGE_REFIT_BYTES)
+        {
+            staged = Some(clean);
+            break;
+        }
+        if !fired {
+            break;
+        }
+    }
+    let card = staged.expect("no write fault captured a valid IMGREF.TMP");
+
+    // Force a full rebuild with a corrupt `IMAGES.BIN` and no `BOOK.BIN`/`CONT.BIN`.
+    card.delete(&book_path);
+    card.delete(&cont_path);
+    let mut corrupt = card.read(&index_path).expect("index");
+    corrupt[0..4].copy_from_slice(b"BAD!");
+    card.delete(&index_path);
+    card.put_short(&index_path, &corrupt);
+
+    let mut hit_stage_gate = None;
+    for probe in 0..64u32 {
+        let trial = card.duplicate();
+        trial.disk.fail_after_writes(probe);
+        let mut device = Device::wake(&trial);
+        try_open(&mut device);
+        let fired = trial.disk.failed();
+        let clean = trial.duplicate();
+        let stage_present = clean.read(&stage_path).is_some();
+        let index_bytes = clean.read(&index_path);
+        let has_valid_magic = index_bytes
+            .as_deref()
+            .is_some_and(|b| b.starts_with(&proto::image::index::IMAGE_INDEX_MAGIC));
+        assert!(
+            !(stage_present && has_valid_magic),
+            "probe {probe}: rebuilt IMAGES.BIN published while IMGREF.TMP still exists"
+        );
+        if stage_present {
+            assert_eq!(
+                clean.read(&book_path),
+                None,
+                "probe {probe}: must not publish BOOK.BIN while IMGREF.TMP still exists"
+            );
+            if index_bytes.as_deref().is_some_and(|b| b.is_empty()) {
+                hit_stage_gate = Some(clean);
+            }
+        }
+        if !fired {
+            break;
+        }
+    }
+    let gated =
+        hit_stage_gate.expect("sweep did not hit IMGREF.TMP removal failure during rebuild");
+    assert!(gated.read(&stage_path).is_some());
+
+    // A subsequent healthy open removes `IMGREF.TMP`, rebuilds `IMAGES.BIN`,
+    // and decodes all pictures.
+    let mut device = Device::wake(&gated);
+    open_book(&mut device);
+    device.settle();
+    assert!(device.store.book_images_settled(), "{:?}", device.log);
+    assert_eq!(gated.read(&stage_path), None);
+    let pack = gated.read(&format!("{dir}/{pack_name}")).expect("pack");
+    let records = pack_records(&pack);
+    assert_eq!(records.len(), 2, "{records:?}");
+    assert!(records.contains(&(64, 64)), "{records:?}");
+}
+
 /// Whether the book's published index says it has images.
 fn book_index_has_images(card: &Card) -> bool {
     let book = card
