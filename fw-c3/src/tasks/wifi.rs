@@ -549,7 +549,7 @@ async fn run_portal(
     select(
         park_until_exit(reset_now),
         join3(
-            serve_captive_dhcp(stack, dhcp_buffers, async || {}),
+            serve_captive_dhcp(stack, dhcp_buffers, async |_| {}),
             serve_captive_dns(stack, dns_buffers),
             serve_onboarding_http(stack, http_buffers),
         ),

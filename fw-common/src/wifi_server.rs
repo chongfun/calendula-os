@@ -93,13 +93,13 @@ pub struct UploadServerBuffers {
 }
 
 /// What the shelf server says to a request without this session's token.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Strangers {
+#[derive(Clone, Copy)]
+pub enum Strangers<'a> {
     /// Say only that the page does not exist.
     Refuse,
     /// Point to the reader's screen. On the reader's own hotspot, a phone's
     /// sign-in sheet sends this request.
-    Direct,
+    Direct(&'a core::cell::RefCell<captive::SignInCheck>),
 }
 
 /// Caller-supplied static/loaned buffers for the onboarding portal HTTP server.
@@ -506,8 +506,12 @@ pub async fn serve_hotspot(
     token: app_core::ShelfToken,
     hooks: WifiServerHooks,
 ) -> ! {
+    let sign_in = core::cell::RefCell::new(captive::SignInCheck::new());
     let mut waiting = true;
-    let joined = async || {
+    let joined = async |lease: captive::DhcpLease| {
+        if lease.fresh {
+            sign_in.borrow_mut().reset_peer(lease.ip);
+        }
         if waiting {
             note_browser_activity(&mut None);
             let address = app_core::ShelfAddress {
@@ -524,7 +528,7 @@ pub async fn serve_hotspot(
         stack,
         buffers,
         token,
-        Strangers::Direct,
+        Strangers::Direct(&sign_in),
         hooks,
         NoExtraRoutes,
     );
@@ -538,27 +542,36 @@ pub async fn serve_hotspot(
 }
 
 /// Pick the HTTP response for a tokenless request and, if this response is the
-/// hotspot note for a probed Apple sign-in sheet, return the client address to
-/// mark once writing and flushing succeed.
+/// hotspot note for a probed Apple sign-in sheet, return the client address and
+/// generation to mark once writing and flushing succeed with an empty send queue.
 fn plan_stranger_response(
-    sign_in: &mut captive::SignInCheck,
-    strangers: Strangers,
+    strangers: Strangers<'_>,
     peer: Option<[u8; 4]>,
     head: &[u8],
-) -> (&'static str, &'static str, Option<[u8; 4]>) {
+) -> (&'static str, &'static str, Option<([u8; 4], u16)>) {
     match strangers {
         Strangers::Refuse => ("404 Not Found", REFUSED_PAGE, None),
-        Strangers::Direct => {
+        Strangers::Direct(sign_in) => {
             let Some(ip) = peer else {
                 return ("200 OK", JOINED_PAGE, None);
             };
-            match sign_in.classify(ip, head) {
+            match sign_in.borrow_mut().classify(ip, head) {
                 captive::SignInResponse::Online => ("200 OK", captive::APPLE_ONLINE_PAGE, None),
                 captive::SignInResponse::Note => ("200 OK", JOINED_PAGE, None),
-                captive::SignInResponse::SheetNote => ("200 OK", JOINED_PAGE, Some(ip)),
+                captive::SignInResponse::SheetNote(generation) => {
+                    ("200 OK", JOINED_PAGE, Some((ip, generation)))
+                }
             }
         }
     }
+}
+
+/// `embassy-net`'s `TcpSocket::flush` returns `Ok(())` when a peer `RST`
+/// closes the socket with unacknowledged bytes still queued in `smoltcp`'s
+/// `tx_buffer`. Require an empty `send_queue` as well so only peer-ACKed
+/// deliveries advance the captive sign-in check.
+fn note_delivery_confirmed(wrote: bool, flushed: bool, send_queue: usize) -> bool {
+    wrote && flushed && send_queue == 0
 }
 
 /// Serve the browser book-shelf HTTP server on port 80, allowing optional
@@ -568,7 +581,7 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
     stack: Stack<'static>,
     buffers: UploadServerBuffers,
     token: app_core::ShelfToken,
-    strangers: Strangers,
+    strangers: Strangers<'_>,
     hooks: WifiServerHooks,
     mut extra_routes: R,
 ) -> ! {
@@ -583,7 +596,6 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
     let _ = pool.push(staging_b);
     let mut browser_activity = None;
     let mut delete_cache = proto::upload::DeleteTokenCache::new();
-    let mut sign_in = captive::SignInCheck::new();
 
     loop {
         upload::UPLOAD_IN_FLIGHT.store(false, portable_atomic::Ordering::SeqCst);
@@ -663,7 +675,7 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
             .and_then(|path| token.strip_path_prefix(path))
         else {
             let (status, page, record_sheet_for) =
-                plan_stranger_response(&mut sign_in, strangers, peer, &request_buf[..body_start]);
+                plan_stranger_response(strangers, peer, &request_buf[..body_start]);
             let wrote = write_http_response(&mut socket, status, page).await.is_ok();
             let unread = content_length.saturating_sub(filled - body_start);
             let read = async |buf: &mut [u8]| socket.read(buf).await.unwrap_or(0);
@@ -673,9 +685,11 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
                 with_timeout(Duration::from_secs(2), socket.flush()).await,
                 Ok(Ok(()))
             );
-            if wrote && flushed {
-                if let Some(ip) = record_sheet_for {
-                    sign_in.record_note_delivered(ip);
+            if note_delivery_confirmed(wrote, flushed, socket.send_queue()) {
+                if let (Strangers::Direct(sign_in), Some((ip, generation))) =
+                    (strangers, record_sheet_for)
+                {
+                    sign_in.borrow_mut().record_note_delivered(ip, generation);
                 }
             }
             continue;
@@ -1162,7 +1176,7 @@ const SAVED_PAGE: &str = concat!(
 pub async fn serve_captive_dhcp(
     stack: Stack<'static>,
     udp_buffers: SyncUdpBuffers,
-    mut on_lease: impl AsyncFnMut(),
+    mut on_lease: impl AsyncFnMut(captive::DhcpLease),
 ) -> ! {
     let mut rx_meta = [PacketMetadata::EMPTY; 4];
     let mut tx_meta = [PacketMetadata::EMPTY; 4];
@@ -1181,19 +1195,22 @@ pub async fn serve_captive_dhcp(
     }
     let mut server = captive::DhcpServer::new(PORTAL_IP);
     loop {
-        let reply_len = socket
-            .recv_from_with(|packet, _meta| server.handle(packet, udp_buffers.reply))
+        let reply = socket
+            .recv_from_with(|packet, _meta| server.handle_reply(packet, udp_buffers.reply))
             .await;
-        if let Some(reply_len) = reply_len {
+        if let Some(reply) = reply {
             let sent = socket
                 .send_to(
-                    &udp_buffers.reply[..reply_len],
+                    &udp_buffers.reply[..reply.len],
                     (IpAddress::v4(255, 255, 255, 255), DHCP_CLIENT_PORT),
                 )
                 .await
                 .is_ok();
-            if sent && captive::DhcpServer::grants_lease(&udp_buffers.reply[..reply_len]) {
-                on_lease().await;
+            if sent {
+                if let Some(lease) = reply.granted {
+                    server.confirm_lease(lease);
+                    on_lease(lease).await;
+                }
             }
         }
     }
@@ -1610,51 +1627,63 @@ mod tests {
             b"GET /hotspot-detect.html HTTP/1.1\r\nUser-Agent: Mozilla/5.0 (iPhone)\r\n\r\n";
         let phone_a = [192, 168, 4, 2];
         let phone_b = [192, 168, 4, 3];
-        let mut sign_in = captive::SignInCheck::new();
+        let sign_in = core::cell::RefCell::new(captive::SignInCheck::new());
+        let direct = Strangers::Direct(&sign_in);
 
         assert_eq!(
-            plan_stranger_response(&mut sign_in, Strangers::Refuse, Some(phone_a), check),
+            plan_stranger_response(Strangers::Refuse, Some(phone_a), check),
             ("404 Not Found", REFUSED_PAGE, None)
         );
         assert_eq!(
-            plan_stranger_response(&mut sign_in, Strangers::Direct, None, check),
+            plan_stranger_response(direct, None, check),
             ("200 OK", JOINED_PAGE, None)
         );
 
         assert_eq!(
-            plan_stranger_response(&mut sign_in, Strangers::Direct, Some(phone_a), check),
+            plan_stranger_response(direct, Some(phone_a), check),
             ("200 OK", JOINED_PAGE, None)
         );
+        let (status, page, pending_a) = plan_stranger_response(direct, Some(phone_a), sheet);
+        assert_eq!((status, page), ("200 OK", JOINED_PAGE));
+        let (ip_a, gen_a) = pending_a.expect("expected SheetNote token for phone A");
+        assert_eq!(ip_a, phone_a);
+        // Simulate failed write/flush or reset with unacknowledged bytes queued.
+        assert!(!note_delivery_confirmed(true, true, 1));
+        assert!(!note_delivery_confirmed(false, true, 0));
+        assert!(!note_delivery_confirmed(true, false, 0));
+        assert!(note_delivery_confirmed(true, true, 0));
         assert_eq!(
-            plan_stranger_response(&mut sign_in, Strangers::Direct, Some(phone_a), sheet),
-            ("200 OK", JOINED_PAGE, Some(phone_a))
-        );
-        // Simulate failed write/flush: caller does not call record_note_delivered.
-        assert_eq!(
-            plan_stranger_response(&mut sign_in, Strangers::Direct, Some(phone_a), check),
+            plan_stranger_response(direct, Some(phone_a), check),
             ("200 OK", JOINED_PAGE, None)
         );
 
         // Retry succeeds: phone A now receives online success, phone B does not.
-        let (_, _, pending) =
-            plan_stranger_response(&mut sign_in, Strangers::Direct, Some(phone_a), sheet);
-        assert_eq!(pending, Some(phone_a));
-        sign_in.record_note_delivered(phone_a);
+        sign_in.borrow_mut().record_note_delivered(ip_a, gen_a);
         assert_eq!(
-            plan_stranger_response(&mut sign_in, Strangers::Direct, Some(phone_a), check),
+            plan_stranger_response(direct, Some(phone_a), check),
             ("200 OK", captive::APPLE_ONLINE_PAGE, None)
         );
         assert_eq!(
-            plan_stranger_response(&mut sign_in, Strangers::Direct, Some(phone_b), check),
+            plan_stranger_response(direct, Some(phone_b), check),
+            ("200 OK", JOINED_PAGE, None)
+        );
+        let (_, _, pending_b) = plan_stranger_response(direct, Some(phone_b), sheet);
+        let (ip_b, gen_b) = pending_b.expect("expected SheetNote token for phone B");
+        assert_eq!(ip_b, phone_b);
+        sign_in.borrow_mut().record_note_delivered(ip_b, gen_b);
+        assert_eq!(
+            plan_stranger_response(direct, Some(phone_b), check),
+            ("200 OK", captive::APPLE_ONLINE_PAGE, None)
+        );
+
+        // Reassigning phone A's IP resets only phone A's state.
+        sign_in.borrow_mut().reset_peer(phone_a);
+        assert_eq!(
+            plan_stranger_response(direct, Some(phone_a), check),
             ("200 OK", JOINED_PAGE, None)
         );
         assert_eq!(
-            plan_stranger_response(&mut sign_in, Strangers::Direct, Some(phone_b), sheet),
-            ("200 OK", JOINED_PAGE, Some(phone_b))
-        );
-        sign_in.record_note_delivered(phone_b);
-        assert_eq!(
-            plan_stranger_response(&mut sign_in, Strangers::Direct, Some(phone_b), check),
+            plan_stranger_response(direct, Some(phone_b), check),
             ("200 OK", captive::APPLE_ONLINE_PAGE, None)
         );
     }

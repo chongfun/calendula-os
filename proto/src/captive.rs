@@ -24,12 +24,30 @@ pub const DHCP_REPLY_LEN: usize = 300;
 const LEASE_SECS: u32 = 3600;
 const MAX_LEASES: usize = 4;
 
+/// A DHCP lease confirmed by [`DhcpServer::handle_reply`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DhcpLease {
+    pub ip: [u8; 4],
+    /// True until [`DhcpServer::confirm_lease`] runs for a newly assigned or
+    /// reassigned slot, so callers can drop any prior client state for `ip`.
+    pub fresh: bool,
+    slot: u8,
+}
+
+/// Encoded DHCP reply length plus any confirmed lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DhcpReply {
+    pub len: usize,
+    pub granted: Option<DhcpLease>,
+}
+
 /// Hands out addresses from `portal_ip+1` upward on a /24. The pool is
 /// tiny because onboarding serves exactly one phone, but a couple of
 /// slots tolerate a second device wandering in.
 pub struct DhcpServer {
     portal_ip: [u8; 4],
     leases: [Option<[u8; 6]>; MAX_LEASES],
+    fresh_lease: [bool; MAX_LEASES],
 }
 
 impl DhcpServer {
@@ -37,6 +55,7 @@ impl DhcpServer {
         Self {
             portal_ip,
             leases: [None; MAX_LEASES],
+            fresh_lease: [false; MAX_LEASES],
         }
     }
 
@@ -52,12 +71,22 @@ impl DhcpServer {
         }
         if let Some(slot) = self.leases.iter().position(|lease| lease.is_none()) {
             self.leases[slot] = Some(mac);
+            self.fresh_lease[slot] = true;
             return slot;
         }
         // Pool exhausted: recycle slot 0. Onboarding traffic is one phone;
         // a stale lease losing its address is acceptable.
         self.leases[0] = Some(mac);
+        self.fresh_lease[0] = true;
         0
+    }
+
+    /// Mark `lease` as no longer fresh after its ACK has been sent and any
+    /// per-address state from a prior occupant has been invalidated.
+    pub fn confirm_lease(&mut self, lease: DhcpLease) {
+        if let Some(flag) = self.fresh_lease.get_mut(usize::from(lease.slot)) {
+            *flag = false;
+        }
     }
 
     /// Whether `reply`, encoded by [`Self::handle`], gives a device its
@@ -69,6 +98,12 @@ impl DhcpServer {
     /// Handles one received UDP payload from port 67. Returns the reply
     /// length when the packet warrants a broadcast reply from `out`.
     pub fn handle(&mut self, request: &[u8], out: &mut [u8]) -> Option<usize> {
+        self.handle_reply(request, out).map(|reply| reply.len)
+    }
+
+    /// Handles one received UDP payload from port 67, returning both the reply
+    /// length and any ACKed lease metadata.
+    pub fn handle_reply(&mut self, request: &[u8], out: &mut [u8]) -> Option<DhcpReply> {
         if request.len() < DHCP_OPTIONS_AT
             || request[0] != BOOTREQUEST
             || request[236..240] != DHCP_MAGIC
@@ -134,7 +169,15 @@ impl DhcpServer {
             push(&self.portal_ip); // dns -> the captive responder
         }
         push(&[255]);
-        Some(DHCP_REPLY_LEN)
+        let granted = (reply_type == DHCP_ACK).then_some(DhcpLease {
+            ip: your_ip,
+            fresh: self.fresh_lease[slot],
+            slot: slot as u8,
+        });
+        Some(DhcpReply {
+            len: DHCP_REPLY_LEN,
+            granted,
+        })
     }
 }
 
@@ -240,14 +283,17 @@ pub enum SignInResponse {
     /// Apple sign-in check on its own.
     Note,
     /// Answer with the reader's note for this client's Apple sign-in sheet.
-    /// Call [`SignInCheck::record_note_delivered`] only after writing and
-    /// flushing the response succeed.
-    SheetNote,
+    /// The `u16` generation guards against marking a reassigned address after
+    /// an earlier occupant's response finishes. Call
+    /// [`SignInCheck::record_note_delivered`] only after writing and flushing
+    /// the response succeed with an empty send queue.
+    SheetNote(u16),
 }
 
 #[derive(Clone, Copy)]
 struct ClientSignIn {
     peer: [u8; 4],
+    generation: u16,
     note_shown: bool,
 }
 
@@ -257,6 +303,7 @@ struct ClientSignIn {
 pub struct SignInCheck {
     clients: [Option<ClientSignIn>; MAX_LEASES],
     next_evict: u8,
+    next_generation: u16,
 }
 
 impl Default for SignInCheck {
@@ -270,12 +317,14 @@ impl SignInCheck {
         Self {
             clients: [None; MAX_LEASES],
             next_evict: 0,
+            next_generation: 1,
         }
     }
 
     /// Classify how to answer this tokenless request for `peer`. `head` is the
     /// raw request line and headers. Does not record sheet delivery; call
-    /// [`Self::record_note_delivered`] after writing and flushing succeed.
+    /// [`Self::record_note_delivered`] after writing and flushing succeed with
+    /// an empty send queue.
     pub fn classify(&mut self, peer: [u8; 4], head: &[u8]) -> SignInResponse {
         const APPLE_CHECK: &[u8] = b"CaptiveNetworkSupport";
         if head
@@ -289,18 +338,31 @@ impl SignInCheck {
                 SignInResponse::Note
             };
         }
-        if is_apple_captive_request(head)
-            && self.find(peer).is_some_and(|client| !client.note_shown)
-        {
-            return SignInResponse::SheetNote;
+        if is_apple_captive_request(head) {
+            if let Some(client) = self.find(peer).filter(|client| !client.note_shown) {
+                return SignInResponse::SheetNote(client.generation);
+            }
         }
         SignInResponse::Note
     }
 
-    /// Record that `peer`'s sign-in sheet actually received the reader's note.
-    pub fn record_note_delivered(&mut self, peer: [u8; 4]) {
+    /// Record that `peer`'s sign-in sheet actually received the reader's note,
+    /// provided its slot still matches `generation`.
+    pub fn record_note_delivered(&mut self, peer: [u8; 4], generation: u16) {
         if let Some(client) = self.find_mut(peer) {
-            client.note_shown = true;
+            if client.generation == generation {
+                client.note_shown = true;
+            }
+        }
+    }
+
+    /// Clear any sign-in history held for `peer` when DHCP assigns or
+    /// reassigns that address to a new device.
+    pub fn reset_peer(&mut self, peer: [u8; 4]) {
+        for slot in &mut self.clients {
+            if slot.is_some_and(|client| client.peer == peer) {
+                *slot = None;
+            }
         }
     }
 
@@ -337,8 +399,11 @@ impl SignInCheck {
                 self.next_evict = self.next_evict.wrapping_add(1) % (MAX_LEASES as u8);
                 evicted
             });
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
         self.clients[index].insert(ClientSignIn {
             peer,
+            generation,
             note_shown: false,
         })
     }
@@ -517,14 +582,19 @@ mod tests {
             SignInResponse::Note,
             "asked again before the sheet opens"
         );
-        assert_eq!(sign_in.classify(phone, sheet), SignInResponse::SheetNote);
+        let SignInResponse::SheetNote(generation) = sign_in.classify(phone, sheet) else {
+            panic!("expected SheetNote");
+        };
         assert_eq!(
             sign_in.classify(phone, check),
             SignInResponse::Note,
             "delivery was not yet recorded"
         );
-        assert_eq!(sign_in.classify(phone, sheet), SignInResponse::SheetNote);
-        sign_in.record_note_delivered(phone);
+        assert_eq!(
+            sign_in.classify(phone, sheet),
+            SignInResponse::SheetNote(generation)
+        );
+        sign_in.record_note_delivered(phone, generation);
         assert_eq!(sign_in.classify(phone, check), SignInResponse::Online);
         assert_eq!(
             sign_in.classify(phone, sheet),
@@ -544,16 +614,20 @@ mod tests {
 
         let mut sign_in = SignInCheck::new();
         assert_eq!(sign_in.classify(phone_a, check), SignInResponse::Note);
-        assert_eq!(sign_in.classify(phone_a, sheet), SignInResponse::SheetNote);
-        sign_in.record_note_delivered(phone_a);
+        let SignInResponse::SheetNote(gen_a) = sign_in.classify(phone_a, sheet) else {
+            panic!("expected SheetNote for phone A");
+        };
+        sign_in.record_note_delivered(phone_a, gen_a);
         assert_eq!(sign_in.classify(phone_a, check), SignInResponse::Online);
 
         // Phone B has not received the instructions yet.
         assert_eq!(sign_in.classify(phone_b, check), SignInResponse::Note);
-        assert_eq!(sign_in.classify(phone_b, sheet), SignInResponse::SheetNote);
+        let SignInResponse::SheetNote(gen_b) = sign_in.classify(phone_b, sheet) else {
+            panic!("expected SheetNote for phone B");
+        };
         assert_eq!(sign_in.classify(phone_b, check), SignInResponse::Note);
         assert_eq!(sign_in.classify(phone_a, check), SignInResponse::Online);
-        sign_in.record_note_delivered(phone_b);
+        sign_in.record_note_delivered(phone_b, gen_b);
         assert_eq!(sign_in.classify(phone_b, check), SignInResponse::Online);
 
         // Background HTTP from unrelated addresses must not evict probed phones.
@@ -575,6 +649,61 @@ mod tests {
         assert_eq!(sign_in.classify(phone_e, check), SignInResponse::Note);
         assert_eq!(sign_in.classify(phone_b, check), SignInResponse::Online);
         assert_eq!(sign_in.classify(phone_a, check), SignInResponse::Note);
+    }
+
+    #[test]
+    fn reassigning_a_dhcp_address_invalidates_prior_sign_in_history() {
+        let check = b"GET /hotspot-detect.html HTTP/1.0\r\nUser-Agent: CaptiveNetworkSupport-481 wispr\r\n\r\n";
+        let sheet =
+            b"GET /hotspot-detect.html HTTP/1.1\r\nUser-Agent: Mozilla/5.0 (iPhone)\r\n\r\n";
+        let mut dhcp = DhcpServer::new(PORTAL);
+        let mut out = [0u8; DHCP_REPLY_LEN];
+        let mut sign_in = SignInCheck::new();
+
+        // Fill all four lease slots.
+        for slot in 0..MAX_LEASES {
+            let mac = [2, 0, 0, 0, 0, slot as u8 + 1];
+            let req = dhcp_request(DHCP_REQUEST, mac, &[50, 4, 192, 168, 4, (slot + 2) as u8]);
+            let reply = dhcp.handle_reply(&req, &mut out).unwrap();
+            let lease = reply.granted.unwrap();
+            assert!(lease.fresh);
+            dhcp.confirm_lease(lease);
+        }
+
+        // First device completes its captive sheet and remembers Online.
+        let recycled_ip = [192, 168, 4, 2];
+        assert_eq!(sign_in.classify(recycled_ip, check), SignInResponse::Note);
+        let SignInResponse::SheetNote(old_gen) = sign_in.classify(recycled_ip, sheet) else {
+            panic!("expected SheetNote for first occupant");
+        };
+        sign_in.record_note_delivered(recycled_ip, old_gen);
+        assert_eq!(sign_in.classify(recycled_ip, check), SignInResponse::Online);
+
+        // Fifth MAC recycles 192.168.4.2; the fresh lease clears prior history.
+        let fifth_mac = [2, 0, 0, 0, 0, 9];
+        let req5 = dhcp_request(DHCP_REQUEST, fifth_mac, &[50, 4, 192, 168, 4, 2]);
+        let lease5 = dhcp.handle_reply(&req5, &mut out).unwrap().granted.unwrap();
+        assert_eq!(lease5.ip, recycled_ip);
+        assert!(lease5.fresh);
+        dhcp.confirm_lease(lease5);
+        sign_in.reset_peer(lease5.ip);
+        assert_eq!(sign_in.classify(recycled_ip, check), SignInResponse::Note);
+
+        // A stale delivery token from the prior occupant cannot mark the new one.
+        sign_in.record_note_delivered(recycled_ip, old_gen);
+        assert_eq!(sign_in.classify(recycled_ip, check), SignInResponse::Note);
+
+        // The new device completes its sheet; renewing the same MAC stays Online.
+        let SignInResponse::SheetNote(new_gen) = sign_in.classify(recycled_ip, sheet) else {
+            panic!("expected SheetNote for fifth device");
+        };
+        assert_ne!(new_gen, old_gen);
+        sign_in.record_note_delivered(recycled_ip, new_gen);
+        assert_eq!(sign_in.classify(recycled_ip, check), SignInResponse::Online);
+
+        let renew5 = dhcp.handle_reply(&req5, &mut out).unwrap().granted.unwrap();
+        assert!(!renew5.fresh);
+        assert_eq!(sign_in.classify(recycled_ip, check), SignInResponse::Online);
     }
 
     #[test]
@@ -600,20 +729,18 @@ mod tests {
             assert_eq!(sign_in.classify(phone, req), SignInResponse::Note);
             assert_eq!(sign_in.classify(phone, check), SignInResponse::Note);
         }
-        assert_eq!(
-            sign_in.classify(phone, legacy_sheet),
-            SignInResponse::SheetNote
-        );
-        sign_in.record_note_delivered(phone);
+        let SignInResponse::SheetNote(legacy_gen) = sign_in.classify(phone, legacy_sheet) else {
+            panic!("expected SheetNote for legacy path");
+        };
+        sign_in.record_note_delivered(phone, legacy_gen);
         assert_eq!(sign_in.classify(phone, check), SignInResponse::Online);
 
         let mut by_host = SignInCheck::new();
         assert_eq!(by_host.classify(phone, check), SignInResponse::Note);
-        assert_eq!(
-            by_host.classify(phone, host_sheet),
-            SignInResponse::SheetNote
-        );
-        by_host.record_note_delivered(phone);
+        let SignInResponse::SheetNote(host_gen) = by_host.classify(phone, host_sheet) else {
+            panic!("expected SheetNote for captive.apple.com host");
+        };
+        by_host.record_note_delivered(phone, host_gen);
         assert_eq!(by_host.classify(phone, check), SignInResponse::Online);
     }
 
