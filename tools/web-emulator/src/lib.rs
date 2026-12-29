@@ -2135,6 +2135,14 @@ pub extern "C" fn x4_present_seq() -> u32 {
     with_emulator(|emu| emu.present_seq)
 }
 
+/// The touch epoch of the frame to present. A frame that keeps it has the
+/// layout of the one before, so a finger on the glass stays live through it.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn x4_frame_seq() -> u32 {
+    with_emulator(|emu| emu.frame_seq)
+}
+
 /// Refresh mode of the most recent panel write: 0 none, 1 full, 2 fast,
 /// 3 fast-clean (RefreshMode discriminant + 1).
 // Exported wasm C ABI symbol.
