@@ -2051,6 +2051,41 @@ pub fn leave_library_folder(
     listed
 }
 
+/// List the folder that holds the loaded book, with the cursor on the book.
+/// `None` when no book is loaded or the folder would not list, and browsing
+/// then stays where it was.
+#[inline(never)]
+pub fn show_loaded_book_folder(
+    card: &mut impl Card,
+    library: &mut ReaderStore,
+    portrait: bool,
+) -> Option<Listing> {
+    let started = Instant::now();
+    let (at, locator, size) = {
+        let book = library.loaded_book_snapshot()?;
+        let locator = proto::library_path::LibraryPath::parse(book.path).ok()?;
+        (book.root, locator, book.identity.1)
+    };
+    #[cfg(feature = "bench-selftest")]
+    let _ = upload_store::library::walk_probe::take();
+    let listed = card
+        .with_root(|root| {
+            reader_cache::browse::show_book_folder(library, root, portrait, at, &locator, size)
+        })
+        .ok()
+        .flatten();
+    bench_log!(
+        "bench: folder_show_book rows={} depth={} ok={} ms={} t_ms={}",
+        listed.map_or(0, |listing| listing.count),
+        listed.map_or(0, |listing| listing.depth),
+        listed.is_some(),
+        started.elapsed().as_millis(),
+        Instant::now().as_millis(),
+    );
+    log_folder_walks();
+    listed
+}
+
 /// Split the folder operation just logged into its walks, bench builds only.
 ///
 /// `folder_enter` and `folder_leave` report one elapsed time for what is

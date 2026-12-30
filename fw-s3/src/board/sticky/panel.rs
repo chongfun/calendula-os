@@ -9,7 +9,9 @@ use display::epd::ssd2677::{self, FlushStep, FrameSource, PanelState};
 use display::epd::sticky::{
     self, ProbeRefusal, RamFrame, RefreshStep, Ssd1677State, StickyController,
 };
-use display::epd::{ssd1677, RefreshMode, SpiOp};
+use display::epd::uc8279_text::{Glass, TextPass};
+use display::epd::uc8279_x4::RamPlane;
+use display::epd::{ssd1677, ssd1677_text, RefreshMode, SpiOp};
 use display::fb::Framebuffer;
 use display::Rect;
 use embassy_time::{Instant, Timer};
@@ -33,10 +35,13 @@ type Bus = EpdBus<
 /// so they need no room in the SPI's own buffer.
 const SSD1677_CHUNK_ROWS: usize = 20;
 
-/// Rows of an SSD2677 transfer, with both frames packed together. It is static
-/// because some refresh futures run on the stack and would each hold one.
-static SSD2677_CHUNK: ConstStaticCell<[u8; ssd2677::CHUNK_BYTES]> =
-    ConstStaticCell::new([0; ssd2677::CHUNK_BYTES]);
+type Chunk = [u8; ssd2677::CHUNK_BYTES];
+
+/// Rows that are worked out as they are sent: an SSD2677's, with both frames
+/// packed together, or an SSD1677's around a gray page. It is static because
+/// some refresh futures run on the stack and would each hold one.
+static CHUNK: ConstStaticCell<Chunk> = ConstStaticCell::new([0; ssd2677::CHUNK_BYTES]);
+const _: () = assert!(ssd2677::CHUNK_BYTES == SSD1677_CHUNK_ROWS * display::ROW_BYTES);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanelError {
@@ -58,10 +63,7 @@ impl From<BusyError> for PanelError {
 
 enum Backend {
     Ssd1677(Ssd1677State),
-    Ssd2677 {
-        state: PanelState,
-        chunk: &'static mut [u8; ssd2677::CHUNK_BYTES],
-    },
+    Ssd2677(PanelState),
     /// The probe named no controller, so the panel is sent nothing.
     Refused(ProbeRefusal),
 }
@@ -88,6 +90,7 @@ pub struct FirstFlush {
 pub struct StickyPanel {
     bus: Bus,
     backend: Backend,
+    chunk: &'static mut Chunk,
     /// The first [`Self::flush`] of this boot.
     #[cfg(feature = "bench-selftest")]
     first_flush: Option<FirstFlush>,
@@ -107,12 +110,10 @@ impl StickyPanel {
             bus: EpdBus::new(spi, cs, dc, busy, rst),
             backend: match controller {
                 Ok(StickyController::Ssd1677) => Backend::Ssd1677(Ssd1677State::new()),
-                Ok(StickyController::Ssd2677) => Backend::Ssd2677 {
-                    state: PanelState::new(),
-                    chunk: SSD2677_CHUNK.take(),
-                },
+                Ok(StickyController::Ssd2677) => Backend::Ssd2677(PanelState::new()),
                 Err(refusal) => Backend::Refused(refusal),
             },
+            chunk: CHUNK.take(),
             #[cfg(feature = "bench-selftest")]
             first_flush: None,
         }
@@ -121,6 +122,11 @@ impl StickyPanel {
     #[cfg(feature = "bench-selftest")]
     pub fn first_flush(&self) -> Option<FirstFlush> {
         self.first_flush
+    }
+
+    /// Only the SSD1677 has a gray waveform.
+    pub fn can_show_gray(&self) -> bool {
+        matches!(self.backend, Backend::Ssd1677(_))
     }
 
     /// The bus the card shares. The caller deselects the panel first, and puts
@@ -147,7 +153,7 @@ impl StickyPanel {
                 state.initialized();
                 StickyController::Ssd1677
             }
-            Backend::Ssd2677 { state, .. } => {
+            Backend::Ssd2677(state) => {
                 *state = PanelState::new();
                 run_ops(
                     &mut self.bus,
@@ -207,16 +213,20 @@ impl StickyPanel {
         turn_off: bool,
     ) -> Result<Settled, PanelError> {
         let bus = &mut self.bus;
+        let chunk = &mut *self.chunk;
         match &mut self.backend {
             Backend::Ssd1677(state) if mode == RefreshMode::PowerDown => {
                 run_ops(bus, StickyController::Ssd1677, state.begin_power_down()).await?;
                 state.finish_power_down();
                 Ok(Settled { mode, busy_ms: 0 })
             }
-            Backend::Ssd1677(state) => {
-                refresh_ssd1677(bus, state, fb, prev_fb, mode, turn_off).await
+            Backend::Ssd1677(state) if fb.gray_plane().is_some() => {
+                refresh_ssd1677_gray(bus, state, chunk, fb, prev_fb, mode, turn_off).await
             }
-            Backend::Ssd2677 { state, chunk } => {
+            Backend::Ssd1677(state) => {
+                refresh_ssd1677(bus, state, chunk, fb, prev_fb, mode, turn_off).await
+            }
+            Backend::Ssd2677(state) => {
                 refresh_ssd2677(bus, state, chunk, fb, prev_fb, mode, turn_off).await
             }
             Backend::Refused(refusal) => {
@@ -260,7 +270,7 @@ impl StickyPanel {
                 Timer::after_millis(sticky::SSD1677_SLEEP_SETTLE_MS).await;
                 StickyController::Ssd1677
             }
-            Backend::Ssd2677 { state, .. } => {
+            Backend::Ssd2677(state) => {
                 let ops = state.begin_sleep();
                 run_ops(&mut self.bus, StickyController::Ssd2677, ops).await?;
                 state.finish_sleep();
@@ -296,9 +306,136 @@ async fn run_ops(
     Ok(())
 }
 
+/// Show a frame with gray in it.
+///
+/// A full refresh has no gray. When one is due it shows the rest of the page,
+/// and the second pass moves only the gray pixels.
+async fn refresh_ssd1677_gray(
+    bus: &mut Bus,
+    state: &mut Ssd1677State,
+    chunk: &mut Chunk,
+    fb: &Framebuffer,
+    prev_fb: &Framebuffer,
+    requested: RefreshMode,
+    turn_off: bool,
+) -> Result<Settled, PanelError> {
+    let settled = if let Some(pass) = state.gray_pass(requested) {
+        let busy_ms = send_ssd1677_gray(bus, state, chunk, Glass::Frame(prev_fb), fb, pass).await?;
+        Settled {
+            mode: requested,
+            busy_ms,
+        }
+    } else {
+        let full = RefreshMode::Full;
+        let shown = refresh_ssd1677(bus, state, chunk, fb, prev_fb, full, false).await?;
+        let pass = TextPass::Normal;
+        let gray_ms = send_ssd1677_gray(bus, state, chunk, Glass::BlackOf(fb), fb, pass).await?;
+        Settled {
+            mode: shown.mode,
+            busy_ms: shown.busy_ms + gray_ms,
+        }
+    };
+    if turn_off {
+        run_ops(bus, StickyController::Ssd1677, state.begin_power_down()).await?;
+        state.finish_power_down();
+    }
+    Ok(settled)
+}
+
+/// Turn the glass from `shown` to the three tones of `next` in one refresh, and
+/// return how long `BUSY` was held for it. An ordinary refresh loads the
+/// panel's own waveform and voltages again.
+async fn send_ssd1677_gray(
+    bus: &mut Bus,
+    state: &mut Ssd1677State,
+    chunk: &mut Chunk,
+    shown: Glass<'_>,
+    next: &Framebuffer,
+    pass: TextPass,
+) -> Result<u64, PanelError> {
+    let start = Instant::now();
+    state.begin_gray();
+    for (cmd, data) in [
+        (
+            ssd1677::CMD_DISPLAY_UPDATE_CTRL2,
+            &ssd1677_text::load_panel_vcom(pass)[..],
+        ),
+        (ssd1677::CMD_MASTER_ACTIVATION, &[]),
+    ] {
+        bus.command(cmd, data).await?;
+    }
+    bus.wait_idle_low_after(StickyController::Ssd1677.busy_grace_ms())
+        .await?;
+    let loaded_ms = start.elapsed().as_millis();
+
+    for plane in [RamPlane::New, RamPlane::Old] {
+        let command = ssd1677_text::ram_command(plane);
+        stream_ssd1677_ram(bus, chunk, command, |row, out| {
+            ssd1677_text::fill_rows(shown, next, pass, plane, row, out);
+        })
+        .await?;
+    }
+    for (cmd, data) in [
+        (ssd1677::CMD_WRITE_LUT, &ssd1677_text::table(pass)[..]),
+        (ssd1677::CMD_GATE_VOLTAGE, &ssd1677_text::GATE_VOLTAGE),
+        (ssd1677::CMD_SOURCE_VOLTAGE, &ssd1677_text::SOURCE_VOLTAGES),
+        (ssd1677::CMD_BORDER_WAVEFORM, &ssd1677_text::BORDER),
+        (
+            ssd1677::CMD_DISPLAY_UPDATE_CTRL1,
+            &ssd1677::update_control_1(RefreshMode::Fast),
+        ),
+        (
+            ssd1677::CMD_DISPLAY_UPDATE_CTRL2,
+            &ssd1677_text::UPDATE_SEQUENCE,
+        ),
+        (ssd1677::CMD_MASTER_ACTIVATION, &[]),
+    ] {
+        bus.command(cmd, data).await?;
+    }
+    let sent_ms = start.elapsed().as_millis();
+    let activated = Instant::now();
+    bus.wait_ready().await?;
+    let busy_ms = activated.elapsed().as_millis();
+    state.finish_gray();
+    bench_log!(
+        "bench: refresh mode={:?} gray=true busy_ms={} send_ms={} load_ms={} elapsed_ms={} screen_on=true t_ms={}",
+        match pass {
+            TextPass::Normal => RefreshMode::Fast,
+            TextPass::Clean => RefreshMode::FastClean,
+        },
+        busy_ms,
+        sent_ms,
+        loaded_ms,
+        start.elapsed().as_millis(),
+        Instant::now().as_millis(),
+    );
+    Ok(busy_ms)
+}
+
+/// Send one plane of the SSD1677, each run of rows worked out by `fill`.
+async fn stream_ssd1677_ram(
+    bus: &mut Bus,
+    chunk: &mut Chunk,
+    ram_command: u8,
+    fill: impl Fn(u16, &mut Chunk),
+) -> Result<(), PanelError> {
+    begin_ssd1677_ram(bus, ram_command).await?;
+    let mut result = Ok(());
+    for row in (0..display::HEIGHT).step_by(SSD1677_CHUNK_ROWS) {
+        fill(row as u16, chunk);
+        result = bus.ram_chunk(chunk).await;
+        if result.is_err() {
+            break;
+        }
+    }
+    bus.end_ram_write();
+    Ok(result?)
+}
+
 async fn refresh_ssd1677(
     bus: &mut Bus,
     state: &mut Ssd1677State,
+    chunk: &mut Chunk,
     fb: &Framebuffer,
     prev_fb: &Framebuffer,
     requested: RefreshMode,
@@ -312,13 +449,16 @@ async fn refresh_ssd1677(
             RefreshStep::Init => {
                 run_ops(bus, StickyController::Ssd1677, ssd1677::INIT_SEQUENCE).await?;
             }
-            RefreshStep::WriteRam { cmd, frame } => {
-                let frame = match frame {
-                    RamFrame::Current => fb,
-                    RamFrame::Previous => prev_fb,
-                };
-                write_ssd1677_ram(bus, cmd, frame).await?;
-            }
+            RefreshStep::WriteRam { cmd, frame } => match frame {
+                RamFrame::Current => write_ssd1677_ram(bus, cmd, fb).await?,
+                RamFrame::Previous => write_ssd1677_ram(bus, cmd, prev_fb).await?,
+                RamFrame::LeavingGray => {
+                    stream_ssd1677_ram(bus, chunk, cmd, |row, out| {
+                        ssd1677_text::fill_rows_leaving_gray(prev_fb, fb, row, out);
+                    })
+                    .await?;
+                }
+            },
             RefreshStep::Command { cmd, data } => bus.command(cmd, data).await?,
             RefreshStep::WaitRefresh => {
                 let activated = Instant::now();
@@ -351,6 +491,20 @@ async fn write_ssd1677_ram(
     ram_command: u8,
     fb: &Framebuffer,
 ) -> Result<(), PanelError> {
+    begin_ssd1677_ram(bus, ram_command).await?;
+    let mut result = Ok(());
+    for y in (0..display::HEIGHT).step_by(SSD1677_CHUNK_ROWS) {
+        result = bus.ram_chunk(fb.band(y, SSD1677_CHUNK_ROWS)).await;
+        if result.is_err() {
+            break;
+        }
+    }
+    bus.end_ram_write();
+    Ok(result?)
+}
+
+/// Address the whole panel, and start a write to the plane `ram_command` names.
+async fn begin_ssd1677_ram(bus: &mut Bus, ram_command: u8) -> Result<(), PanelError> {
     let rect = Rect::FULL;
     bus.command(ssd1677::CMD_SET_RAM_X_RANGE, &ssd1677::ram_x_range(rect))
         .await?;
@@ -367,22 +521,13 @@ async fn write_ssd1677_ram(
     )
     .await?;
 
-    bus.begin_ram_write(ram_command).await?;
-    let mut result = Ok(());
-    for y in (0..display::HEIGHT).step_by(SSD1677_CHUNK_ROWS) {
-        result = bus.ram_chunk(fb.band(y, SSD1677_CHUNK_ROWS)).await;
-        if result.is_err() {
-            break;
-        }
-    }
-    bus.end_ram_write();
-    Ok(result?)
+    Ok(bus.begin_ram_write(ram_command).await?)
 }
 
 async fn refresh_ssd2677(
     bus: &mut Bus,
     state: &mut PanelState,
-    chunk: &mut [u8; ssd2677::CHUNK_BYTES],
+    chunk: &mut Chunk,
     fb: &Framebuffer,
     prev_fb: &Framebuffer,
     requested: RefreshMode,
@@ -434,7 +579,7 @@ async fn refresh_ssd2677(
 
 async fn write_ssd2677_frame(
     bus: &mut Bus,
-    chunk: &mut [u8; ssd2677::CHUNK_BYTES],
+    chunk: &mut Chunk,
     source: FrameSource,
     fb: &Framebuffer,
     prev_fb: &Framebuffer,

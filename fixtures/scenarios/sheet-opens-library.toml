@@ -1,0 +1,31 @@
+# With the key sheet up over a portrait page, the front Previous key opens
+# Library on the open book's row, in the folder that holds it. Back there
+# names the book, since it returns to the page.
+
+[[steps]]
+library = "Scanned"
+count = 1
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+library = "Loaded"
+book_id = 2
+pages = 3
+chapters = 1
+
+# Back raises the sheet, and Previous acts on its library icon.
+[[steps]]
+button = "Back"
+
+[[steps]]
+button = "Previous"
+
+[expect]
+view = "Library"
+orientation = "portrait-left"
+selection = 0
+reading_sheet = false
+book_id = 2
+pending_storage = "ShowBookFolder"

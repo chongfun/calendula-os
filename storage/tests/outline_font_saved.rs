@@ -332,10 +332,11 @@ fn damaged_files_are_passed_over() {
             sound[..sound.len() / 2].to_vec(),
             sound[..sound.len() - 1].to_vec(),
             vec![0xFF; sound.len()],
-            // The length, the family, the checksum and the contents.
+            // The length, the family, the copies, the checksum and the contents.
             flipped(17),
             flipped(9),
             flipped(21),
+            flipped(29),
             flipped(40),
             flipped(sound.len() - 1),
         ];
@@ -484,5 +485,52 @@ fn a_font_that_cannot_be_used_is_remembered() {
         open_book(&mut woken);
         assert!(glass(&mut woken) == page);
         assert_eq!(card.disk.watched_reads(), 0, "{font}");
+    }
+}
+
+/// The bytes of a table in a font.
+fn table(font: &[u8], tag: &[u8; 4]) -> core::ops::Range<usize> {
+    let tables = usize::from(u16::from_be_bytes([font[4], font[5]]));
+    let (records, _) = font[12..12 + tables * 16].as_chunks::<16>();
+    let mut records = records.iter();
+    let record = records.find(|record| record.starts_with(tag)).unwrap();
+    let field = |at: usize| u32::from_be_bytes(record[at..at + 4].try_into().unwrap()) as usize;
+    field(8)..field(8) + field(12)
+}
+
+/// Puts a file in another place than the one it replaces, as a computer does.
+fn replace(card: &Card, path: &str, bytes: &[u8]) {
+    let place = card.file_extents(path);
+    card.delete(path);
+    card.put("BOOKS/Filler.txt", b"in its old place");
+    card.put(path, bytes);
+    assert_ne!(card.file_extents(path), place);
+}
+
+/// A bad copy can have the size and the table list of the good one.
+#[test]
+fn a_good_copy_replaces_a_damaged_font() {
+    let bold = "READER/FONTS/Family/Bold.ttf";
+    let mut good = TTF.to_vec();
+    let weight = table(&good, b"OS/2").start + 4;
+    good[weight..weight + 2].copy_from_slice(&700u16.to_be_bytes());
+    let expected = glass(&mut reading(&card_with(&[(FONT, OTF), (bold, &good)])));
+
+    // Without the first it is refused, and without the second it has no ink.
+    for lost in [b"head", b"glyf"] {
+        let mut damaged = good.clone();
+        damaged[table(&good, lost)].fill(0);
+        let card = card_with(&[(FONT, OTF), (bold, &damaged)]);
+        let mut device = reading(&card);
+        assert!(
+            glass(&mut device) != expected,
+            "{lost:?} makes no difference"
+        );
+        device.sleep();
+
+        replace(&card, bold, &good);
+        let mut woken = Device::wake(&card);
+        open_book(&mut woken);
+        assert!(glass(&mut woken) == expected, "{lost:?} is still missing");
     }
 }

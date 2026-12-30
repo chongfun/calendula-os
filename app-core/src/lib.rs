@@ -63,7 +63,7 @@ pub const fn toc_visible_rows(portrait: bool) -> usize {
 /// Number of Settings rows that fit on screen in portrait vs landscape.
 pub const fn settings_visible_rows(portrait: bool, frontlight_available: bool) -> usize {
     if portrait {
-        settings_item_count(frontlight_available) as usize
+        settings_item_count_for_model(frontlight_available, false) as usize
     } else {
         8
     }
@@ -121,7 +121,26 @@ pub const fn touch_settings_visible_rows(portrait: bool, total_rows: usize) -> u
 
 /// Number of settings offered by the selected interaction model.
 pub const fn settings_item_count_for_model(frontlight_available: bool, touch_first: bool) -> u8 {
-    settings_item_count(frontlight_available) - 2 * touch_first as u8
+    if touch_first {
+        settings_item_count(frontlight_available) - 2
+    } else {
+        // The key boards end their list with the Key sheet row.
+        settings_item_count(frontlight_available) + 1
+    }
+}
+
+/// The stable index of the Key sheet setting. Only the key boards list it,
+/// as their last row.
+pub const SETTING_KEY_SHEET: usize = 12;
+
+/// Map a displayed Settings row of a key board to its stable index. The
+/// last row is the Key sheet, whether or not light rows come before it.
+pub const fn bezel_settings_row_index(row: usize, frontlight_available: bool) -> usize {
+    if row == settings_item_count(frontlight_available) as usize {
+        SETTING_KEY_SHEET
+    } else {
+        row
+    }
 }
 
 /// Map a displayed Settings row to its stable legacy/semantic key index.
@@ -467,6 +486,60 @@ enum HomeAction {
 pub enum FrontButtons {
     PagesRight,
     PagesLeft,
+}
+
+/// What Back and Confirm do on a portrait reading page of a key board.
+/// Landscape acts on the first press either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadingKeys {
+    /// The first press raises the key sheet and the second acts.
+    Sheet,
+    /// The first press acts: Back goes Home and Confirm opens Contents.
+    Direct,
+}
+
+/// The two front-key settings in one byte, as a frame carries them and as
+/// they are saved: bit 0 puts the page pair on the left and bit 1 turns the
+/// key sheet off. Firmware from before the Key sheet setting saved 0 or 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrontKeys(u8);
+
+impl FrontKeys {
+    /// The settings a new reader starts with.
+    pub const DEFAULT: Self = Self::new(FrontButtons::PagesRight, ReadingKeys::Sheet);
+
+    pub const fn new(front_buttons: FrontButtons, reading_keys: ReadingKeys) -> Self {
+        Self(front_buttons as u8 | (reading_keys as u8) << 1)
+    }
+
+    /// `None` for a byte no firmware writes.
+    pub const fn from_u8(value: u8) -> Option<Self> {
+        if value < 4 {
+            Some(Self(value))
+        } else {
+            None
+        }
+    }
+
+    pub const fn as_u8(self) -> u8 {
+        self.0
+    }
+
+    pub const fn front_buttons(self) -> FrontButtons {
+        if self.0 & 1 == 0 {
+            FrontButtons::PagesRight
+        } else {
+            FrontButtons::PagesLeft
+        }
+    }
+
+    pub const fn reading_keys(self) -> ReadingKeys {
+        if self.0 & 2 == 0 {
+            ReadingKeys::Sheet
+        } else {
+            ReadingKeys::Direct
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1120,8 +1193,7 @@ pub enum UiInputModel {
     TouchFirst = 1,
 }
 
-/// Screen a `TouchFirst` list/settings view returns to on Back/HomeTap.
-#[cfg(feature = "touch-ui")]
+/// The screen Back returns to from Library or Settings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ReturnOrigin {
@@ -1551,7 +1623,9 @@ pub struct RenderRequest {
     pub selection: u16,
     pub book_id: u32,
     pub orientation: DisplayOrientation,
-    pub front_buttons: FrontButtons,
+    /// The front-key settings. One byte for both, because the struct has
+    /// none spare under `touch-ui`.
+    pub front_keys: FrontKeys,
     /// Reading-surface transient overlay (bezel portrait key sheet or touch hub/type sheet).
     pub reading_overlay: ReadingOverlay,
     /// The Library per-book actions sheet's progress; renderers draw the
@@ -1591,8 +1665,7 @@ pub struct RenderRequest {
     pub chapters_expanded: Option<u16>,
     #[cfg(feature = "touch-ui")]
     pub input_model: UiInputModel,
-    #[cfg(feature = "touch-ui")]
-    pub touch_return_origin: ReturnOrigin,
+    pub return_origin: ReturnOrigin,
     #[cfg(feature = "touch-ui")]
     pub touch_home_continue: TouchHomeContinue,
     #[cfg(feature = "touch-ui")]
@@ -1966,6 +2039,12 @@ pub enum StorageCommand {
         request_id: u32,
         browse_epoch: u32,
         selection: Option<u16>,
+    },
+    /// Take browsing to the folder that holds the loaded book and list it
+    /// with the cursor on that book. Storage knows where the book is, so
+    /// this carries no row. A refusal leaves browsing where it was.
+    ShowBookFolder {
+        request_id: u32,
     },
 }
 
@@ -2784,34 +2863,30 @@ impl BookOpenOutcome {
 /// `request_id` is supplied by the caller because the firmware's counter is a
 /// task-owned atomic; the value only has to be the one the storage task will
 /// compare against `LATEST_READER_REQUEST_ID`.
-#[cfg(feature = "touch-ui")]
 fn library_return_without_open(previous: &ReaderState, next: &ReaderState) -> bool {
+    #[cfg(feature = "touch-ui")]
+    let touch_return = previous.input_model == UiInputModel::TouchFirst
+        && previous.library_return_origin == ReturnOrigin::Reading;
+    #[cfg(not(feature = "touch-ui"))]
+    let touch_return = false;
     previous.view == AppView::Library
         && next.view == AppView::Reading
-        && previous.input_model == UiInputModel::TouchFirst
-        && previous.library_return_origin == ReturnOrigin::Reading
+        && (touch_return || previous.page_return)
         && previous.book_id == next.book_id
         && previous.library_browse.is_idle()
         && next.library_browse.is_idle()
 }
 
-#[cfg(not(feature = "touch-ui"))]
-const fn library_return_without_open(_previous: &ReaderState, _next: &ReaderState) -> bool {
-    false
-}
-
-#[cfg(feature = "touch-ui")]
 fn settings_return_to_reading(previous: &ReaderState, next: &ReaderState) -> bool {
+    #[cfg(feature = "touch-ui")]
+    let touch_return = previous.input_model == UiInputModel::TouchFirst
+        && previous.settings_return_origin == ReturnOrigin::Reading;
+    #[cfg(not(feature = "touch-ui"))]
+    let touch_return = false;
     previous.view == AppView::Settings
         && next.view == AppView::Reading
-        && previous.input_model == UiInputModel::TouchFirst
-        && previous.settings_return_origin == ReturnOrigin::Reading
+        && (touch_return || previous.page_return)
         && previous.book_id == next.book_id
-}
-
-#[cfg(not(feature = "touch-ui"))]
-const fn settings_return_to_reading(_previous: &ReaderState, _next: &ReaderState) -> bool {
-    false
 }
 
 /// Active-book catalog fence for `TouchFirst` SD reader commands so any index
@@ -3091,7 +3166,7 @@ pub fn library_action_command_for_transition(
 }
 
 /// Moving through the folder tree owes storage one command: the transition
-/// out of `Idle` is the press.
+/// into a new wait is the press.
 ///
 /// Same shape as [`library_action_command_for_transition`], and for the same
 /// reason: a wait the app enters is a promise that some command is on its way
@@ -3101,7 +3176,9 @@ pub fn library_browse_command_for_transition(
     previous: &ReaderState,
     next: &ReaderState,
 ) -> Option<StorageCommand> {
-    if !previous.library_browse.is_idle() {
+    // A wait keeps its id for as long as it lasts, so a new id is a new
+    // wait, whether it began from `Idle` or took the place of an older one.
+    if next.library_browse.request_id() == previous.library_browse.request_id() {
         return None;
     }
     // Exhaustive on purpose, like the actions sheet's: a wait added without a
@@ -3134,6 +3211,9 @@ pub fn library_browse_command_for_transition(
             browse_epoch,
             selection,
         }),
+        LibraryBrowse::Locating { request_id, .. } => {
+            Some(StorageCommand::ShowBookFolder { request_id })
+        }
     }
 }
 
@@ -4423,6 +4503,9 @@ pub enum LibraryBrowse {
         browse_epoch: u32,
         selection: Option<u16>,
     },
+    /// The key sheet opened Library, and storage is listing the folder that
+    /// holds the open book.
+    Locating { request_id: u32, browse_epoch: u32 },
 }
 
 impl LibraryBrowse {
@@ -4432,7 +4515,8 @@ impl LibraryBrowse {
             Self::Idle => None,
             Self::Choosing { request_id, .. }
             | Self::Leaving { request_id, .. }
-            | Self::Relisting { request_id, .. } => Some(request_id),
+            | Self::Relisting { request_id, .. }
+            | Self::Locating { request_id, .. } => Some(request_id),
         }
     }
 
@@ -4442,7 +4526,8 @@ impl LibraryBrowse {
             Self::Idle => None,
             Self::Choosing { browse_epoch, .. }
             | Self::Leaving { browse_epoch, .. }
-            | Self::Relisting { browse_epoch, .. } => Some(browse_epoch),
+            | Self::Relisting { browse_epoch, .. }
+            | Self::Locating { browse_epoch, .. } => Some(browse_epoch),
         }
     }
 
@@ -4785,6 +4870,7 @@ pub struct PersistedAppState {
     pub line_spacing: u8,
     pub font_weight: u8,
     pub font_family: u8,
+    /// A [`FrontKeys`] byte: the page pair's side and the Key sheet setting.
     pub front_buttons: u8,
     pub alignment: u8,
     pub image_mode: u8,
@@ -4875,6 +4961,14 @@ pub struct ReaderState {
     pub book_id: u32,
     pub orientation: DisplayOrientation,
     pub front_buttons: FrontButtons,
+    pub reading_keys: ReadingKeys,
+    /// The key whose press or repeat last changed the screen, or asked
+    /// storage for a change. Its later repeats do nothing, because the same
+    /// key can mean something else on the screen it opened.
+    pub held_key_spent: Option<Button>,
+    /// The key sheet opened this Library or Settings, so Back there returns
+    /// to the page. Only the key boards set it.
+    pub page_return: bool,
     pub refresh_policy: RefreshPolicy,
     pub font_size: FontSize,
     pub line_spacing: LineSpacing,
@@ -5069,6 +5163,9 @@ impl ReaderState {
             // leaves for landscape and the cycle can return here.
             orientation: DisplayOrientation::PortraitButtonsLeft,
             front_buttons: FrontButtons::PagesRight,
+            reading_keys: ReadingKeys::Sheet,
+            held_key_spent: None,
+            page_return: false,
             refresh_policy: RefreshPolicy::FullOnWake,
             font_size: FontSize::Medium,
             line_spacing: LineSpacing::Normal,
@@ -5242,6 +5339,21 @@ impl ReaderState {
             #[cfg(feature = "touch-ui")]
             InputEvent::IdleTimeout { .. } => self,
         };
+        match event {
+            InputEvent::Sample {
+                button: Some(button),
+                ..
+            } => {
+                // A pick changes the screen when storage answers, so the
+                // press that starts a move through the Library counts too.
+                let moved = self.library_browse.is_idle() && !next.library_browse.is_idle();
+                next.held_key_spent = (next.view != self.view || moved).then_some(button);
+            }
+            InputEvent::ButtonRepeat { button, .. } if next.view != self.view => {
+                next.held_key_spent = Some(button);
+            }
+            _ => {}
+        }
         #[cfg(feature = "touch-ui")]
         {
             if next.view != AppView::Reading {
@@ -5582,6 +5694,10 @@ impl ReaderState {
             return self;
         }
 
+        if self.held_key_spent == Some(raw) {
+            return self;
+        }
+
         let button = orient_button(
             self.orientation,
             swap_front_pairs(self.front_buttons, Some(raw)),
@@ -5666,17 +5782,27 @@ impl ReaderState {
         next.last_button = button;
         next.battery_percent = battery_percent;
 
-        // Portrait reading is full-bleed: the first named-key press summons
-        // the key sheet above the buttons (the margin appears when called
-        // for); the second press acts on the label it revealed. Page turns
-        // never wait on the sheet -- reading momentum would make a turn a
-        // second press -- so the browse pair acts at once, dismissing it.
-        // Landscape keeps its direct mapping.
-        if self.view == AppView::Reading && is_portrait(self.orientation) {
+        // A portrait page shows no keys, so the first Back or Confirm raises
+        // the key sheet and the next press acts on an icon it shows. With the
+        // sheet up, the front pair opens Library and Settings. Without it
+        // that pair turns pages, as the side pair does either way.
+        if self.view == AppView::Reading
+            && is_portrait(self.orientation)
+            && self.reading_keys == ReadingKeys::Sheet
+        {
+            let sheet_up = self.reading_overlay.is_bezel_sheet();
             match button {
                 Some(Button::Confirm | Button::Back) if self.reading_overlay.is_none() => {
                     next.reading_overlay = ReadingOverlay::BezelSheet;
                     return next;
+                }
+                Some(Button::Previous) if sheet_up => {
+                    return apply_home_action(next, HomeAction::Files)
+                        .returning_to_page()
+                        .locating_open_book();
+                }
+                Some(Button::Next) if sheet_up => {
+                    return apply_home_action(next, HomeAction::Settings).returning_to_page();
                 }
                 Some(Button::Power) | None => {}
                 Some(_) => next.reading_overlay = ReadingOverlay::None,
@@ -5767,6 +5893,7 @@ impl ReaderState {
                         next.view = AppView::Home;
                         next.selection = 0;
                         next.read_request_pending = false;
+                        next.page_return = false;
                         return next;
                     }
                     Some(Button::Power) | None => {}
@@ -5825,9 +5952,10 @@ impl ReaderState {
                     };
                 } else {
                     next.library_return_selection = Some(self.selection);
-                    next.view = AppView::Home;
-                    next.selection = 0;
                     next.read_request_pending = false;
+                    // The way out of a wait is Home, as its one key says.
+                    next.page_return &= !held;
+                    next = next.leave_to_origin();
                 }
             }
             (AppView::Reading, Some(Button::Next | Button::PageNext)) => {
@@ -5918,30 +6046,29 @@ impl ReaderState {
             (AppView::Settings, Some(Button::Next)) => {
                 next.selection = wrap_next(
                     self.selection,
-                    settings_item_count(self.frontlight_available) as u16,
+                    settings_item_count_for_model(self.frontlight_available, false) as u16,
                 );
             }
             (AppView::Settings, Some(Button::Previous)) => {
                 next.selection = wrap_prev(
                     self.selection,
-                    settings_item_count(self.frontlight_available) as u16,
+                    settings_item_count_for_model(self.frontlight_available, false) as u16,
                 );
             }
             // The side pair steps the selected value, back and forward, so
             // a value one step behind is one press away. The front pair
             // keeps moving between rows.
             (AppView::Settings, Some(Button::PageNext)) => {
-                next = step_setting_by_row(next, self.selection, true);
+                next = step_setting_by_row(next, self.bezel_setting_row(), true);
             }
             (AppView::Settings, Some(Button::PagePrevious)) => {
-                next = step_setting_by_row(next, self.selection, false);
+                next = step_setting_by_row(next, self.bezel_setting_row(), false);
             }
             (AppView::Settings, Some(Button::Confirm)) => {
                 next = apply_setting(next);
             }
             (AppView::Settings, Some(Button::Back)) => {
-                next.view = AppView::Home;
-                next.selection = 0;
+                next = next.leave_to_origin();
             }
         }
 
@@ -5951,6 +6078,11 @@ impl ReaderState {
             || (next.reading_overlay.is_bezel_sheet() && !is_portrait(next.orientation))
         {
             next.reading_overlay = ReadingOverlay::None;
+        }
+        // The way back to the page belongs to the Library or Settings the
+        // sheet opened, and goes when the reader leaves it.
+        if !matches!(next.view, AppView::Library | AppView::Settings) {
+            next.page_return = false;
         }
         // The actions sheet is a Library-surface state; leaving the screen
         // drops it (an in-flight Busy settles silently — the note only
@@ -6030,8 +6162,9 @@ impl ReaderState {
         if let Some((family, pack)) = display::font::typeface_from_u8(font_family) {
             self.set_typeface(family, pack);
         }
-        if let Some(front) = front_buttons_from_u8(front_buttons) {
-            self.front_buttons = front;
+        if let Some(keys) = FrontKeys::from_u8(front_buttons) {
+            self.front_buttons = keys.front_buttons();
+            self.reading_keys = keys.reading_keys();
         }
         if let Some(align) = Alignment::from_u8(alignment) {
             self.alignment = align;
@@ -6091,6 +6224,7 @@ impl ReaderState {
                             && self.settings_return_origin == ReturnOrigin::Reading));
                 #[cfg(not(feature = "touch-ui"))]
                 let reader_origin = false;
+                let reader_origin = reader_origin || self.return_origin() == ReturnOrigin::Reading;
                 if count > 0
                     && !ReaderSource::from_book_id(self.book_id).is_sd()
                     && !matches!(self.view, AppView::Reading | AppView::Chapters)
@@ -6417,6 +6551,11 @@ impl ReaderState {
                         }
                     }
                 }
+                // Storage finds the open book's folder from wherever browsing
+                // is, so no listing dooms that move. An unasked one brings
+                // its rows, and the wait stays for the folder's own answer.
+                let locating = request_id.is_none()
+                    && matches!(self.library_browse, LibraryBrowse::Locating { .. });
                 let mine = match request_id {
                     Some(id) => self.library_browse.request_id() == Some(id),
                     // Adopted when nothing is in flight, and over a move issued
@@ -6426,11 +6565,13 @@ impl ReaderState {
                     // the storage task is not in.
                     None => match self.library_browse.browse_epoch() {
                         None => true,
-                        Some(issued_in) => issued_in != browse_epoch,
+                        Some(issued_in) => locating || issued_in != browse_epoch,
                     },
                 };
                 if mine {
-                    self.library_browse = LibraryBrowse::Idle;
+                    if !locating {
+                        self.library_browse = LibraryBrowse::Idle;
+                    }
                     #[cfg(feature = "touch-ui")]
                     {
                         self.abandoned_folder_selection = None;
@@ -6878,7 +7019,7 @@ impl ReaderState {
             selection: self.selection,
             book_id: self.book_id,
             orientation: self.orientation,
-            front_buttons: self.front_buttons,
+            front_keys: self.front_keys(),
             reading_overlay: self.reading_overlay,
             library_menu: self.library_menu,
             library_move_pending: !self.library_browse.is_idle(),
@@ -6904,8 +7045,7 @@ impl ReaderState {
             chapters_expanded: self.chapters_expanded,
             #[cfg(feature = "touch-ui")]
             input_model: self.input_model,
-            #[cfg(feature = "touch-ui")]
-            touch_return_origin: self.touch_effective_return_origin(),
+            return_origin: self.return_origin(),
             #[cfg(feature = "touch-ui")]
             touch_home_continue: self.touch_home_continue(),
             #[cfg(feature = "touch-ui")]
@@ -6940,6 +7080,66 @@ impl ReaderState {
         }
     }
 
+    /// The two front-key settings as one byte.
+    pub const fn front_keys(&self) -> FrontKeys {
+        FrontKeys::new(self.front_buttons, self.reading_keys)
+    }
+
+    /// Marks the Library or Settings just opened as one the key sheet
+    /// opened, so Back there returns to the page.
+    fn returning_to_page(mut self) -> Self {
+        self.page_return = true;
+        self.reading_overlay = ReadingOverlay::None;
+        self
+    }
+
+    /// Asks storage to list the folder that holds the open book, for the
+    /// Library the key sheet just opened. A book on the card has a folder.
+    /// This drops the wait for a relist still out, as Back does for a move,
+    /// and the folder's rows replace the ones the relist's answer brings.
+    fn locating_open_book(mut self) -> Self {
+        if self.view == AppView::Library && ReaderSource::from_book_id(self.book_id).is_sd() {
+            self.library_request_seq = self.library_request_seq.wrapping_add(1);
+            self.library_browse = LibraryBrowse::Locating {
+                request_id: self.library_request_seq,
+                browse_epoch: self.library_browse_epoch,
+            };
+        }
+        self
+    }
+
+    /// Leaves Library or Settings for the page the key sheet was raised
+    /// over, or for Home when the reader came from there.
+    fn leave_to_origin(mut self) -> Self {
+        if self.page_return {
+            self.view = AppView::Reading;
+            self.selection = self.chapter;
+        } else {
+            self.view = AppView::Home;
+            self.selection = 0;
+        }
+        self.page_return = false;
+        self
+    }
+
+    /// Where Back leads from the Library or Settings on screen.
+    pub fn return_origin(&self) -> ReturnOrigin {
+        #[cfg(feature = "touch-ui")]
+        if self.input_model == UiInputModel::TouchFirst {
+            return self.touch_effective_return_origin();
+        }
+        if self.page_return && matches!(self.view, AppView::Library | AppView::Settings) {
+            ReturnOrigin::Reading
+        } else {
+            ReturnOrigin::Home
+        }
+    }
+
+    /// The stable index of the Settings row the key boards' cursor is on.
+    fn bezel_setting_row(&self) -> u16 {
+        bezel_settings_row_index(usize::from(self.selection), self.frontlight_available) as u16
+    }
+
     pub fn persisted(self) -> PersistedAppState {
         PersistedAppState {
             book_id: self.book_id,
@@ -6952,7 +7152,7 @@ impl ReaderState {
             line_spacing: self.line_spacing as u8,
             font_weight: self.font_weight as u8,
             font_family: self.type_settings().typeface(),
-            front_buttons: self.front_buttons as u8,
+            front_buttons: self.front_keys().as_u8(),
             alignment: self.alignment as u8,
             image_mode: self.image_mode as u8,
             margins: self.margins as u8,
@@ -9058,14 +9258,6 @@ pub fn display_orientation_from_u8(value: u8) -> Option<DisplayOrientation> {
     }
 }
 
-pub fn front_buttons_from_u8(value: u8) -> Option<FrontButtons> {
-    match value {
-        0 => Some(FrontButtons::PagesRight),
-        1 => Some(FrontButtons::PagesLeft),
-        _ => None,
-    }
-}
-
 pub fn refresh_policy_from_u8(value: u8) -> Option<RefreshPolicy> {
     match value {
         0 => Some(RefreshPolicy::FastOnly),
@@ -9108,6 +9300,7 @@ fn home_action_for_button(button: Button) -> HomeAction {
 fn apply_home_action(mut state: ReaderState, action: HomeAction) -> ReaderState {
     state.selection = 0;
     state.read_request_pending = false;
+    state.page_return = false;
     match action {
         HomeAction::Read => {
             if ReaderSource::from_book_id(state.book_id).is_sd() {
@@ -9344,6 +9537,12 @@ fn step_setting_by_row(mut state: ReaderState, row: u16, forward: bool) -> Reade
             };
             state = state.set_frontlight_warmth(warmth);
         }
+        row if usize::from(row) == SETTING_KEY_SHEET => {
+            state.reading_keys = match state.reading_keys {
+                ReadingKeys::Sheet => ReadingKeys::Direct,
+                ReadingKeys::Direct => ReadingKeys::Sheet,
+            };
+        }
         _ => {}
     }
     state
@@ -9357,7 +9556,7 @@ fn bezel_chapter_selection_follows_load(_state: &ReaderState) -> bool {
 }
 
 fn apply_setting(state: ReaderState) -> ReaderState {
-    let row = state.selection;
+    let row = state.bezel_setting_row();
     apply_setting_by_row(state, row)
 }
 
@@ -13031,11 +13230,11 @@ mod tests {
                 (state.font_family, state.font_pack, state.font_size),
                 (state.font_weight, state.line_spacing, state.alignment),
                 (state.refresh_policy, state.orientation, state.front_buttons),
-                (state.image_mode, state.margins),
+                (state.image_mode, state.margins, state.reading_keys),
                 (state.frontlight_brightness, state.frontlight_warmth),
             )
         };
-        let rows = u16::from(settings_item_count(true));
+        let rows = u16::from(settings_item_count_for_model(true, false));
         for row in 0..rows {
             let start = settings_on_row(row);
             let mut forward = [start; 16];
@@ -14765,6 +14964,13 @@ mod tests {
         let state = press(state, Button::Confirm);
         assert_eq!(state.margins, Margins::Narrow);
         let state = press(state, Button::Next);
+        assert_eq!(state.selection, 10, "the Key sheet row ends the list");
+        assert_eq!(state.reading_keys, ReadingKeys::Sheet);
+        let state = press(state, Button::Confirm);
+        assert_eq!(state.reading_keys, ReadingKeys::Direct);
+        let state = press(state, Button::Confirm);
+        assert_eq!(state.reading_keys, ReadingKeys::Sheet);
+        let state = press(state, Button::Next);
         assert_eq!(state.selection, 0, "selection wraps after the last row");
     }
 
@@ -14798,8 +15004,19 @@ mod tests {
         assert_eq!(persisted.frontlight_brightness, 25);
         assert_eq!(persisted.frontlight_warmth, 50);
 
+        // The Key sheet row comes after the light rows, and steps both ways.
         let state = press(state, Button::Next);
-        assert_eq!(state.selection, 0, "wraps after row 11");
+        assert_eq!(state.selection, 12);
+        let warmth = state.frontlight_warmth;
+        let direct = press(state, Button::PageNext);
+        assert_eq!(direct.reading_keys, ReadingKeys::Direct);
+        assert_eq!(direct.frontlight_warmth, warmth);
+        assert_eq!(
+            press(direct, Button::PagePrevious).reading_keys,
+            ReadingKeys::Sheet
+        );
+        let state = press(state, Button::Next);
+        assert_eq!(state.selection, 0, "wraps after row 12");
 
         let restored = state.apply_library_event(
             CTX,
@@ -14952,12 +15169,553 @@ mod tests {
         assert!(state.reading_overlay.is_none());
         assert_ne!(state.chapter, chapter_before, "next paged immediately");
 
-        // And a page turn dismisses an up sheet.
+        // And a turn on the side pair dismisses an up sheet.
         let state = press(state, Button::Confirm);
         assert!(state.reading_overlay.is_bezel_sheet());
-        let state = press(state, Button::Next);
+        let state = press(state, Button::PageNext);
         assert!(state.reading_overlay.is_none());
         assert_eq!(state.view, AppView::Reading);
+    }
+
+    /// A portrait page with the key sheet raised over it.
+    fn sheet_page(front: FrontButtons) -> (ReaderState, impl Fn(AppView, Button) -> Button) {
+        let mut page = reading(0, 2, 17);
+        page.orientation = DisplayOrientation::PortraitButtonsLeft;
+        page.front_buttons = front;
+        let key = move |view, action| {
+            physical_key_for(view, DisplayOrientation::PortraitButtonsLeft, front, action).unwrap()
+        };
+        let sheet = press(page, key(AppView::Reading, Button::Back));
+        assert!(sheet.reading_overlay.is_bezel_sheet());
+        (sheet, key)
+    }
+
+    /// Storage's answer to the sheet's Library: the open book's folder, at
+    /// `depth`, with the cursor on the book.
+    fn book_folder_listed(library: ReaderState, depth: u8) -> ReaderState {
+        let LibraryBrowse::Locating { request_id, .. } = library.library_browse else {
+            return library;
+        };
+        library.apply_library_event(
+            CTX,
+            LibraryEvent::FolderListed {
+                request_id: Some(request_id),
+                browse_epoch: library.library_browse_epoch,
+                depth,
+                count: 9,
+                books: 9,
+                selection: 4,
+            },
+        )
+    }
+
+    #[test]
+    fn the_sheets_library_asks_storage_for_the_open_books_folder() {
+        let (sheet, key) = sheet_page(FrontButtons::PagesRight);
+        let opened = press(sheet, key(AppView::Reading, Button::Previous));
+        let LibraryBrowse::Locating { request_id, .. } = opened.library_browse else {
+            panic!("no folder asked for: {:?}", opened.library_browse);
+        };
+        assert_eq!(
+            library_browse_command_for_transition(&sheet, &opened),
+            Some(StorageCommand::ShowBookFolder { request_id })
+        );
+        // The rows are about to change, so only Back acts, as on any move.
+        let held = press(opened, Button::Next);
+        assert_eq!(
+            (held.view, held.selection, held.library_browse),
+            (AppView::Library, opened.selection, opened.library_browse)
+        );
+        assert_eq!(press(opened, Button::Back).view, AppView::Home);
+
+        let listed = book_folder_listed(opened, 1);
+        assert!(listed.library_browse.is_idle());
+        assert_eq!((listed.library_depth, listed.selection), (1, 4));
+        assert_eq!(listed.return_origin(), ReturnOrigin::Reading);
+
+        // A refusal ends the wait on the folder browsing was already in.
+        let refused = opened.apply_library_event(CTX, LibraryEvent::RowFailed { request_id });
+        assert!(refused.library_browse.is_idle());
+        assert_eq!(
+            (refused.view, refused.library_depth),
+            (AppView::Library, opened.library_depth)
+        );
+        assert_eq!(refused.return_origin(), ReturnOrigin::Reading);
+
+        // Settings has no folder to find, and neither has a built-in book.
+        let settings = press(sheet, key(AppView::Reading, Button::Next));
+        assert!(settings.library_browse.is_idle());
+        let mut built_in = sheet;
+        built_in.book_id = 0;
+        let library = press(built_in, key(AppView::Reading, Button::Previous));
+        assert_eq!(library.view, AppView::Library);
+        assert!(library.library_browse.is_idle());
+    }
+
+    #[test]
+    fn the_sheets_library_finds_the_book_over_a_relist_still_out() {
+        let (sheet, key) = sheet_page(FrontButtons::PagesRight);
+        let relisting = sheet.apply_library_event(
+            CTX,
+            LibraryEvent::TitleIndexReady {
+                browse_epoch: sheet.library_browse_epoch,
+            },
+        );
+        let Some(relist) = relisting.library_browse.request_id() else {
+            panic!("no relist out: {:?}", relisting.library_browse);
+        };
+
+        let opened = press(relisting, key(AppView::Reading, Button::Previous));
+        let LibraryBrowse::Locating { request_id, .. } = opened.library_browse else {
+            panic!("no folder asked for: {:?}", opened.library_browse);
+        };
+        assert_ne!(request_id, relist);
+        assert_eq!(
+            library_browse_command_for_transition(&relisting, &opened),
+            Some(StorageCommand::ShowBookFolder { request_id })
+        );
+
+        // Storage answers an adoption with an unasked listing under a newer
+        // epoch. One already on its way brings its rows and cursor, and the
+        // wait stays for the folder's own answer.
+        let relisted = opened.apply_library_event(
+            CTX,
+            LibraryEvent::FolderListed {
+                request_id: None,
+                browse_epoch: opened.library_browse_epoch.wrapping_add(1),
+                depth: 0,
+                count: 3,
+                books: 1,
+                selection: 2,
+            },
+        );
+        assert_eq!(relisted.library_browse, opened.library_browse);
+        assert_eq!((relisted.library_count, relisted.selection), (3, 2));
+        assert_eq!(
+            relisted.library_browse_epoch,
+            opened.library_browse_epoch.wrapping_add(1)
+        );
+        assert_eq!(
+            library_browse_command_for_transition(&opened, &relisted),
+            None
+        );
+        let listed = book_folder_listed(relisted, 1);
+        assert!(listed.library_browse.is_idle());
+        assert_eq!((listed.library_depth, listed.selection), (1, 4));
+
+        // An adoption storage had not started is refused, and the index is
+        // announced again once the folder has answered.
+        let refused =
+            opened.apply_library_event(CTX, LibraryEvent::RowFailed { request_id: relist });
+        let waiting = refused.apply_library_event(
+            CTX,
+            LibraryEvent::TitleIndexReady {
+                browse_epoch: refused.library_browse_epoch,
+            },
+        );
+        assert_eq!(waiting.library_browse, opened.library_browse);
+        let listed = book_folder_listed(waiting, 1);
+        assert_eq!((listed.library_depth, listed.selection), (1, 4));
+        let adopting = listed.apply_library_event(
+            CTX,
+            LibraryEvent::TitleIndexReady {
+                browse_epoch: listed.library_browse_epoch,
+            },
+        );
+        assert!(matches!(
+            adopting.library_browse,
+            LibraryBrowse::Relisting {
+                selection: Some(4),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn the_key_sheet_opens_settings_and_library_and_back_returns_to_the_page() {
+        for front in [FrontButtons::PagesRight, FrontButtons::PagesLeft] {
+            let (sheet, key) = sheet_page(front);
+            for (action, view) in [
+                (Button::Next, AppView::Settings),
+                (Button::Previous, AppView::Library),
+            ] {
+                let opened = book_folder_listed(press(sheet, key(AppView::Reading, action)), 0);
+                assert_eq!(opened.view, view, "{front:?}");
+                assert!(opened.reading_overlay.is_none());
+                assert_eq!(opened.return_origin(), ReturnOrigin::Reading);
+                assert_eq!(
+                    opened.render_request(RenderKind::Page).return_origin,
+                    ReturnOrigin::Reading
+                );
+
+                let back = press(opened, key(view, Button::Back));
+                assert_eq!(
+                    (back.view, back.book_id, back.chapter, back.page),
+                    (AppView::Reading, sheet.book_id, 2, 17),
+                    "{front:?} {view:?}"
+                );
+                assert!(back.reading_overlay.is_none());
+                assert!(!back.page_return);
+
+                // The return opens the book in hand and closes nothing out.
+                match storage_command_for_transition(&opened, &back, 9) {
+                    Some(StorageCommand::OpenBook {
+                        book_id,
+                        chapter,
+                        target_pages,
+                        previous,
+                        pointer,
+                        resume_at_start,
+                        ..
+                    }) => {
+                        assert_eq!((book_id, chapter, target_pages), (sheet.book_id, 2, 17));
+                        assert_eq!((previous, pointer), (None, None));
+                        assert!(!resume_at_start);
+                    }
+                    other => panic!("expected an open of the book in hand, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_front_pair_turns_pages_until_the_sheet_is_up() {
+        let (sheet, key) = sheet_page(FrontButtons::PagesRight);
+        let mut page = sheet;
+        page.reading_overlay = ReadingOverlay::None;
+        for (action, to) in [(Button::Next, 18), (Button::Previous, 16)] {
+            let turned = press(page, key(AppView::Reading, action));
+            assert_eq!((turned.view, turned.page), (AppView::Reading, to));
+        }
+        // The side pair still turns with the sheet up, and closes it.
+        for (action, to) in [(Button::PageNext, 18), (Button::PagePrevious, 16)] {
+            let turned = press(sheet, key(AppView::Reading, action));
+            assert_eq!((turned.view, turned.page), (AppView::Reading, to));
+            assert!(turned.reading_overlay.is_none());
+        }
+    }
+
+    #[test]
+    fn the_way_back_to_the_page_ends_with_the_screen_the_sheet_opened() {
+        let (sheet, key) = sheet_page(FrontButtons::PagesRight);
+
+        // Settings opened from Home returns Home, after one the sheet opened.
+        let settings = press(sheet, key(AppView::Reading, Button::Next));
+        let page = press(settings, Button::Back);
+        let mut page = page;
+        page.reading_keys = ReadingKeys::Direct;
+        let home = press(page, Button::Back);
+        assert_eq!(home.view, AppView::Home);
+        for action in [Button::Next, Button::Back] {
+            let opened = press(home, action);
+            assert_eq!(opened.return_origin(), ReturnOrigin::Home);
+            assert_eq!(press(opened, Button::Back).view, AppView::Home);
+        }
+
+        // A refused return leaves a Settings whose Back goes Home.
+        let returned = press(settings, Button::Back);
+        let refused = returned.restore_after_failed_open(settings.open_rollback());
+        assert_eq!(refused.view, AppView::Settings);
+        assert_eq!(refused.return_origin(), ReturnOrigin::Home);
+        assert_eq!(press(refused, Button::Back).view, AppView::Home);
+
+        // Below the library root, Back goes up a folder and keeps the way.
+        let folder = book_folder_listed(press(sheet, key(AppView::Reading, Button::Previous)), 1);
+        let leaving = press(folder, Button::Back);
+        assert_eq!(leaving.view, AppView::Library);
+        assert!(!leaving.library_browse.is_idle());
+        assert!(leaving.page_return);
+    }
+
+    #[test]
+    fn a_book_picked_in_the_sheets_library_is_a_row_open() {
+        let (sheet, key) = sheet_page(FrontButtons::PagesRight);
+        let library = book_folder_listed(press(sheet, key(AppView::Reading, Button::Previous)), 1);
+        assert_eq!(library.view, AppView::Library);
+        let mut choosing = library;
+        choosing.library_browse = LibraryBrowse::Choosing {
+            index: 0,
+            request_id: 4,
+            browse_epoch: library.library_browse_epoch,
+            rescanning: false,
+        };
+        let mut picked = choosing;
+        picked.view = AppView::Reading;
+        picked.library_browse = LibraryBrowse::Idle;
+        // The same book id, picked from its row, still closes the book out.
+        match storage_command_for_transition(&choosing, &picked, 9) {
+            Some(StorageCommand::OpenBook { previous, .. }) => assert!(previous.is_some()),
+            other => panic!("expected a row open, got {other:?}"),
+        }
+    }
+
+    /// A portrait page with the Key sheet off, and the raw key that arrives
+    /// as `action` on `view` under its front-key settings.
+    fn direct_page(front: FrontButtons) -> (ReaderState, impl Fn(AppView, Button) -> Button) {
+        let mut page = reading(0, 2, 17);
+        page.orientation = DisplayOrientation::PortraitButtonsLeft;
+        page.front_buttons = front;
+        page.reading_keys = ReadingKeys::Direct;
+        let key = move |view, action| {
+            physical_key_for(view, DisplayOrientation::PortraitButtonsLeft, front, action).unwrap()
+        };
+        (page, key)
+    }
+
+    #[test]
+    fn direct_reading_keys_act_on_the_first_portrait_press() {
+        for front in [FrontButtons::PagesRight, FrontButtons::PagesLeft] {
+            let (page, key) = direct_page(front);
+
+            let home = press(page, key(AppView::Reading, Button::Back));
+            assert_eq!(home.view, AppView::Home, "{front:?}");
+            assert!(home.reading_overlay.is_none());
+
+            let contents = press(page, key(AppView::Reading, Button::Confirm));
+            assert_eq!(contents.view, AppView::Chapters, "{front:?}");
+            assert!(contents.reading_overlay.is_none());
+
+            // Closing Contents lands on the page it was opened from.
+            let back = press(contents, key(AppView::Chapters, Button::Back));
+            assert_eq!(
+                (back.view, back.chapter, back.page),
+                (AppView::Reading, 2, 17)
+            );
+            assert!(back.reading_overlay.is_none());
+
+            // The front pair and the side pair both turn pages with the sheet off.
+            for (action, to) in [
+                (Button::Next, 18),
+                (Button::Previous, 16),
+                (Button::PageNext, 18),
+                (Button::PagePrevious, 16),
+            ] {
+                let turned = press(page, key(AppView::Reading, action));
+                assert_eq!((turned.view, turned.page), (AppView::Reading, to));
+                assert!(turned.reading_overlay.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_held_direct_key_does_not_act_again_where_it_lands() {
+        let held = |state: ReaderState, button| {
+            state.apply_input(
+                CTX,
+                InputEvent::ButtonRepeat {
+                    button,
+                    battery_percent: CTX_BATTERY,
+                },
+            )
+        };
+        for front in [FrontButtons::PagesRight, FrontButtons::PagesLeft] {
+            let (page, key) = direct_page(front);
+            for action in [Button::Back, Button::Confirm] {
+                let raw = key(AppView::Reading, action);
+                let landed = press(page, raw);
+                assert_ne!(landed.view, AppView::Reading);
+                let mut after = landed;
+                for _ in 0..5 {
+                    after = held(after, raw);
+                }
+                assert_eq!(after, landed, "{front:?} {action:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_held_key_stops_at_the_screen_it_opens() {
+        let held = |state: ReaderState, button| {
+            state.apply_input(
+                CTX,
+                InputEvent::ButtonRepeat {
+                    button,
+                    battery_percent: CTX_BATTERY,
+                },
+            )
+        };
+
+        // Home's Wireless key is the Wireless screen's forget key.
+        let wireless = press(with_saved_network(ReaderState::boot()), Button::Previous);
+        assert_eq!(
+            (wireless.view, wireless.sync_status),
+            (AppView::Wireless, SyncStatus::Idle)
+        );
+        assert_eq!(held(wireless, Button::Previous), wireless);
+        // A new press of the same key acts as usual.
+        assert_eq!(
+            press(wireless, Button::Previous).sync_status,
+            SyncStatus::ForgetPending
+        );
+
+        // With the sheet on and the pairs swapped, a held Back raises the
+        // sheet, goes Home and stops there.
+        let mut page = reading(0, 2, 17);
+        page.orientation = DisplayOrientation::PortraitButtonsLeft;
+        page.front_buttons = FrontButtons::PagesLeft;
+        let back = physical_key_for(
+            AppView::Reading,
+            page.orientation,
+            page.front_buttons,
+            Button::Back,
+        )
+        .unwrap();
+        let mut state = press(page, back);
+        assert!(state.reading_overlay.is_bezel_sheet());
+        for _ in 0..4 {
+            state = held(state, back);
+        }
+        assert_eq!(state.view, AppView::Home);
+
+        // A held page key still turns page after page.
+        let mut state = press(page, Button::PageNext);
+        for _ in 0..3 {
+            state = held(state, Button::PageNext);
+        }
+        assert_eq!((state.view, state.page), (AppView::Reading, 21));
+
+        // Only the key that changed the screen is stopped. Another key held
+        // on the new screen repeats as usual.
+        let mut contents = reading(0, 2, 17);
+        contents.orientation = DisplayOrientation::LandscapeButtonsBottom;
+        let confirm = physical_key_for(
+            AppView::Reading,
+            contents.orientation,
+            contents.front_buttons,
+            Button::Confirm,
+        )
+        .unwrap();
+        let contents = press(contents, confirm);
+        assert_eq!(contents.view, AppView::Chapters);
+        assert_eq!(held(contents, confirm), contents);
+        let next = physical_key_for(
+            AppView::Chapters,
+            contents.orientation,
+            contents.front_buttons,
+            Button::Next,
+        )
+        .unwrap();
+        assert_ne!(held(contents, next).selection, contents.selection);
+    }
+
+    #[test]
+    fn a_key_held_through_a_library_pick_stops_at_the_book() {
+        // With the pairs swapped, the key that picks a row is a repeat key,
+        // and on a page it opens Contents.
+        for keys in [ReadingKeys::Sheet, ReadingKeys::Direct] {
+            let (mut library, key) = direct_page(FrontButtons::PagesLeft);
+            library.reading_keys = keys;
+            library.view = AppView::Library;
+            library.library_books = 4;
+            library.selection = 1;
+            let confirm = key(AppView::Library, Button::Confirm);
+
+            let picking = press(library, confirm);
+            let Some(request_id) = picking.library_browse.request_id() else {
+                panic!("no pick out: {:?}", picking.library_browse);
+            };
+            let opened = picking.apply_library_event(
+                CTX,
+                LibraryEvent::RowIsBook {
+                    request_id,
+                    index: 1,
+                    catalog_epoch: picking.catalog_epoch,
+                },
+            );
+            assert_eq!(opened.view, AppView::Reading);
+
+            let held = opened.apply_input(
+                CTX,
+                InputEvent::ButtonRepeat {
+                    button: confirm,
+                    battery_percent: CTX_BATTERY,
+                },
+            );
+            assert_eq!(held, opened, "{keys:?}");
+            // A new press of the same key acts as usual.
+            assert_ne!(press(opened, confirm), opened, "{keys:?}");
+        }
+    }
+
+    #[test]
+    fn the_key_sheet_setting_leaves_the_other_holds_and_the_default_alone() {
+        assert_eq!(ReaderState::boot().reading_keys, ReadingKeys::Sheet);
+
+        // Landscape acts on the first press under either value.
+        for keys in [ReadingKeys::Sheet, ReadingKeys::Direct] {
+            for orientation in [
+                DisplayOrientation::LandscapeButtonsBottom,
+                DisplayOrientation::LandscapeButtonsTop,
+            ] {
+                let mut page = reading(0, 2, 17);
+                page.orientation = orientation;
+                page.reading_keys = keys;
+                let key = |action| {
+                    physical_key_for(AppView::Reading, orientation, page.front_buttons, action)
+                        .unwrap()
+                };
+                assert_eq!(press(page, key(Button::Back)).view, AppView::Home);
+                assert_eq!(press(page, key(Button::Confirm)).view, AppView::Chapters);
+            }
+        }
+
+        // With the sheet on, portrait still asks first.
+        let mut page = reading(0, 2, 17);
+        page.orientation = DisplayOrientation::PortraitButtonsLeft;
+        let asked = press(page, Button::Back);
+        assert_eq!(asked.view, AppView::Reading);
+        assert!(asked.reading_overlay.is_bezel_sheet());
+    }
+
+    #[test]
+    fn the_key_sheet_setting_is_saved_beside_the_front_pair_side() {
+        let saved = |front_buttons| LibraryEvent::SettingsRestored {
+            reading_orientation: 0,
+            refresh_policy: 0,
+            font_size: FontSize::Medium as u8,
+            line_spacing: LineSpacing::Normal as u8,
+            font_weight: 0,
+            font_family: 0,
+            front_buttons,
+            alignment: 0,
+            image_mode: 0,
+            margins: 0,
+            clock_format: 0,
+        };
+        for front in [FrontButtons::PagesRight, FrontButtons::PagesLeft] {
+            for keys in [ReadingKeys::Sheet, ReadingKeys::Direct] {
+                let mut state = ReaderState::boot();
+                state.front_buttons = front;
+                state.reading_keys = keys;
+                let byte = state.persisted().front_buttons;
+                assert_eq!(byte, front as u8 | (keys as u8) << 1);
+                assert_eq!(
+                    state.render_request(RenderKind::Page).front_keys.as_u8(),
+                    byte
+                );
+                assert_eq!(
+                    PointerSettings::from_persisted(state.persisted()).front_buttons,
+                    byte
+                );
+
+                let restored = ReaderState::boot().apply_library_event(CTX, saved(byte));
+                assert_eq!(
+                    (restored.front_buttons, restored.reading_keys),
+                    (front, keys)
+                );
+                // A byte no firmware writes changes neither setting.
+                let kept = restored.apply_library_event(CTX, saved(8));
+                assert_eq!((kept.front_buttons, kept.reading_keys), (front, keys));
+            }
+        }
+        // Firmware from before the setting saved 0 or 1, which keep the sheet.
+        for byte in [0, 1] {
+            let old = ReaderState::boot().apply_library_event(CTX, saved(byte));
+            assert_eq!(old.reading_keys, ReadingKeys::Sheet);
+            assert_eq!(old.front_buttons as u8, byte);
+        }
+        assert_eq!(FrontKeys::DEFAULT.as_u8(), 0);
+        assert_eq!(FrontKeys::from_u8(4), None);
     }
 
     #[test]
@@ -17244,7 +18002,7 @@ mod tests {
         pressed.last_button = Some(Button::PageNext);
         pressed.battery_percent = 12;
         pressed.refresh_policy = RefreshPolicy::FullEveryTen;
-        pressed.front_buttons = FrontButtons::PagesLeft;
+        pressed.front_keys = FrontKeys::new(FrontButtons::PagesLeft, ReadingKeys::Direct);
         assert_eq!(pressed.reading_page_key(), Some(key));
         let mut other_page = request;
         other_page.page = 5;
@@ -18143,13 +18901,14 @@ mod tests {
 
     #[test]
     fn settings_visible_rows_covers_all_items_in_portrait() {
+        // The key boards' list ends with the Key sheet row.
         assert_eq!(
             settings_visible_rows(true, false),
-            usize::from(SETTINGS_ITEMS)
+            usize::from(SETTINGS_ITEMS) + 1
         );
         assert_eq!(
             settings_visible_rows(true, true),
-            usize::from(SETTINGS_ITEMS_WITH_FRONTLIGHT)
+            usize::from(SETTINGS_ITEMS_WITH_FRONTLIGHT) + 1
         );
         assert_eq!(settings_visible_rows(false, false), 8);
         assert_eq!(settings_visible_rows(false, true), 8);
@@ -21762,7 +22521,7 @@ mod tests {
         let mut reading_sd = reading(0, 1, 10).with_input_model(UiInputModel::TouchFirst);
         let lib_from_reading = reading_sd.open_touch_view(CTX, AppView::Library);
         let lib_req = lib_from_reading.render_request(RenderKind::Page);
-        assert_eq!(lib_req.touch_return_origin, ReturnOrigin::Reading);
+        assert_eq!(lib_req.return_origin, ReturnOrigin::Reading);
         assert!(!lib_req.touch_library_in_folder);
         let mut in_folder = lib_from_reading;
         in_folder.library_depth = 1;
@@ -21773,9 +22532,7 @@ mod tests {
         );
         in_folder.catalog_epoch = in_folder.catalog_epoch.wrapping_add(1);
         assert_eq!(
-            in_folder
-                .render_request(RenderKind::Page)
-                .touch_return_origin,
+            in_folder.render_request(RenderKind::Page).return_origin,
             ReturnOrigin::Home
         );
 

@@ -1969,8 +1969,7 @@ fn write_shell_preview(
         library_rescan_percent: None,
         #[cfg(feature = "touch-ui")]
         input_model: ui::UiInputModel::BezelKeys,
-        #[cfg(feature = "touch-ui")]
-        touch_return_origin: Default::default(),
+        return_origin: Default::default(),
         #[cfg(feature = "touch-ui")]
         touch_home_continue: Default::default(),
         #[cfg(feature = "touch-ui")]
@@ -1989,6 +1988,7 @@ fn write_shell_preview(
         clock_draft: None,
         #[cfg(feature = "touch-ui")]
         clock_format: ui::ClockFormat::TwentyFourHour,
+        key_sheet: true,
         library_window_start: 0,
         library_total: entries.len() as u16,
         chapters: &chapters,

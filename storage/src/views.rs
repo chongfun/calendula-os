@@ -1617,8 +1617,8 @@ pub fn sleep_request_from_saved_state(
         book_id: ReaderSource::sd(index).book_id(),
         orientation: display_orientation_from_u8(record.reading_orientation)
             .unwrap_or(DisplayOrientation::PortraitButtonsLeft),
-        front_buttons: app_core::front_buttons_from_u8(record.front_buttons)
-            .unwrap_or(app_core::FrontButtons::PagesRight),
+        front_keys: app_core::FrontKeys::from_u8(record.front_buttons)
+            .unwrap_or(app_core::FrontKeys::DEFAULT),
         reading_overlay: app_core::ReadingOverlay::None,
         library_menu: app_core::LibraryMenu::None,
         library_move_pending: false,
@@ -1653,8 +1653,7 @@ pub fn sleep_request_from_saved_state(
         chapters_expanded: None,
         #[cfg(feature = "touch-ui")]
         input_model: app_core::UiInputModel::BezelKeys,
-        #[cfg(feature = "touch-ui")]
-        touch_return_origin: app_core::ReturnOrigin::Home,
+        return_origin: app_core::ReturnOrigin::Home,
         #[cfg(feature = "touch-ui")]
         touch_home_continue: app_core::TouchHomeContinue::OpenGuide,
         #[cfg(feature = "touch-ui")]

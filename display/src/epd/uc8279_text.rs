@@ -212,17 +212,31 @@ pub fn fill_gate(
     gate: u16,
     out: &mut [u8; ROW_BYTES],
 ) {
-    let pick = |(old, new): (u8, u8)| match plane {
+    match gate_row(gate) {
+        Some(GateRow::Visible(row)) => fill_row(shown, next, pass, plane, row, out),
+        _ => out.fill(pick_plane(plane, PADDING_CODES)),
+    }
+}
+
+const fn pick_plane(plane: RamPlane, (old, new): (u8, u8)) -> u8 {
+    match plane {
         RamPlane::Old => old,
         RamPlane::New => new,
-    };
-    let Some(GateRow::Visible(row)) = gate_row(gate) else {
-        out.fill(pick(PADDING_CODES));
-        return;
-    };
+    }
+}
+
+/// [`fill_gate`] for a row of the frame.
+pub(super) fn fill_row(
+    shown: Glass<'_>,
+    next: &Framebuffer,
+    pass: TextPass,
+    plane: RamPlane,
+    row: u16,
+    out: &mut [u8],
+) {
     let next = row_tones(Glass::Frame(next), row);
     for (out, (shown, next)) in out.iter_mut().zip(row_tones(shown, row).zip(next)) {
-        *out = pick(text_codes(pass, shown, next));
+        *out = pick_plane(plane, text_codes(pass, shown, next));
     }
 }
 
@@ -236,10 +250,19 @@ pub fn fill_gate_leaving_gray(
     gate: u16,
     out: &mut [u8; ROW_BYTES],
 ) {
-    let Some(GateRow::Visible(row)) = gate_row(gate) else {
-        out.fill(0xFF);
-        return;
-    };
+    match gate_row(gate) {
+        Some(GateRow::Visible(row)) => fill_row_leaving_gray(shown, next, row, out),
+        _ => out.fill(0xFF),
+    }
+}
+
+/// [`fill_gate_leaving_gray`] for a row of the frame.
+pub(super) fn fill_row_leaving_gray(
+    shown: &Framebuffer,
+    next: &Framebuffer,
+    row: u16,
+    out: &mut [u8],
+) {
     let next = row_tones(Glass::BlackOf(next), row);
     for (out, (shown, next)) in out
         .iter_mut()
@@ -316,7 +339,7 @@ mod tests {
     }
 
     // X4 geometry, on frames with a gray layer.
-    #[cfg(not(any(feature = "device-x3", feature = "one-bit")))]
+    #[cfg(not(feature = "device-x3"))]
     mod frames {
         extern crate std;
         use super::super::super::uc8279_x4::{fill_gate_row_from_framebuffer, TRES_HEIGHT};

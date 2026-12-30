@@ -874,6 +874,42 @@ where
     }
 }
 
+/// Go to the folder that holds the book at `locator` under `at` and list it
+/// with the cursor on that book. A failure puts browsing back where it was.
+pub fn show_book_folder<D, T, const MD: usize, const MF: usize, const MV: usize>(
+    store: &mut ReaderStore,
+    card_root: &Directory<'_, D, T, MD, MF, MV>,
+    portrait: bool,
+    at: BookRoot,
+    locator: &LibraryPath,
+    size: u32,
+) -> Option<Listing>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    if store.title_fallback_pending() {
+        return None;
+    }
+    let folder = locator.parent()?;
+    let point = store.browse_checkpoint();
+    let prior_epoch = store.browse_epoch();
+    let moved = store.browse().path() != &folder;
+    if moved {
+        store.browse_mut().go_to(&folder);
+        store.clear_folder_page();
+    }
+    let listed = relist_on_book_sized(store, card_root, portrait, at, locator, size);
+    match listed {
+        // The app may still show the folder left behind. A row picked there
+        // names another row here, so every row number from before is retired.
+        Some(_) if moved => store.retire_browse_addresses_after_relist(),
+        Some(_) => {}
+        None => store.restore_browse_after_failed_move(point, prior_epoch),
+    }
+    listed
+}
+
 /// Go up one folder and list the parent, landing back on the folder just
 /// left: by name where the parent still holds it, else on the row it was
 /// entered from.

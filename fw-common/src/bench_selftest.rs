@@ -856,8 +856,9 @@ async fn wait_for_view(target: AppView, timeout_ms: u64) -> bool {
 ///
 /// Portrait reading is full-bleed, so the first Confirm or Back summons the
 /// key sheet and acts on nothing; the second press acts on the label it
-/// revealed. Landscape maps directly and acts on the first press. Page
-/// turns are exempt in both, so `turn_pages` needs none of this.
+/// revealed. Landscape maps directly and acts on the first press, and so
+/// does portrait with the Key sheet setting off. Page turns are exempt in
+/// all of them, so `turn_pages` needs none of this.
 ///
 /// So this presses, and presses again only if the view has not moved. That
 /// is right in both orientations: in landscape the first press already

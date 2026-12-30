@@ -1,0 +1,30 @@
+# Back from the Settings the key sheet opened returns to the page, not to
+# Home, and the sheet is down.
+
+[[steps]]
+library = "Scanned"
+count = 1
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+library = "Loaded"
+book_id = 2
+pages = 3
+chapters = 1
+
+[[steps]]
+button = "Back"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Back"
+
+[expect]
+view = "Reading"
+orientation = "portrait-left"
+reading_sheet = false
+book_id = 2

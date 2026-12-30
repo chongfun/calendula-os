@@ -1530,7 +1530,7 @@ fn moved_active_book_restores_section_and_falls_back_when_cache_missing() {
     assert!(!storage::views::reader_shows_plate(req, &device.store));
 
     device.press(Button::Confirm);
-    device.press(Button::Previous);
+    device.press(Button::PagePrevious);
     assert_eq!(device.app.view, AppView::Reading);
     assert_eq!(device.app.reading_overlay, app_core::ReadingOverlay::None);
     assert_eq!(device.app.page, 0);
@@ -1574,7 +1574,7 @@ fn moved_active_book_restores_section_and_falls_back_when_cache_missing() {
     );
 
     device.press(Button::Confirm);
-    device.press(Button::Previous);
+    device.press(Button::PagePrevious);
     assert_eq!(device.app.view, AppView::Reading);
     assert_eq!(device.app.reading_overlay, app_core::ReadingOverlay::None);
     assert_eq!(device.app.page, 0);

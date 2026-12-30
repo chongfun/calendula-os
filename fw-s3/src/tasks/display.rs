@@ -92,10 +92,7 @@ pub async fn run(
     #[cfg(any(feature = "x4-pro", feature = "font-selftest"))]
     let has_psram = gray_planes.is_some();
     #[cfg(all(feature = "sticky", feature = "bench-selftest"))]
-    let gray_planes: Option<[&'static mut Framebuffer; 2]> = {
-        media.lend_bench_frames(gray_planes);
-        None
-    };
+    let gray_planes = media.lend_bench_frames(gray_planes);
     // Reading pages come out in gray only when the frames can hold it.
     if let Some([drawn, shown]) = gray_planes.filter(|_| media.can_show_gray()) {
         fb.attach_gray(drawn);
