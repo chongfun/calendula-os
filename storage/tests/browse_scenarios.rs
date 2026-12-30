@@ -253,3 +253,48 @@ fn a_refused_listing_leaves_the_sheets_library_where_browsing_was() {
     device.press(Button::Back);
     assert_eq!(device.app.view, AppView::Reading, "{:?}", device.log);
 }
+
+/// The reader leaves the sheet's Library before storage lists its folder,
+/// then picks a row from the root rows still on screen. Storage has moved
+/// to the book's folder by then, so it refuses the pick instead of opening
+/// the row with that number there.
+#[test]
+fn a_pick_on_the_rows_the_sheets_library_replaced_is_refused() {
+    let card = series_shelf();
+    let mut device = Device::wake(&card);
+    device.open_library();
+    device.choose("Shelf");
+    device.choose("Set");
+    device.choose("Deep.epub");
+    let deep = device.app.book_id;
+    library_from_the_sheet(&mut device);
+    device.press(Button::Back);
+    device.press(Button::Back);
+    let root = device.rows();
+    device.press(Button::Back);
+    assert_eq!(device.app.view, AppView::Reading);
+    assert!(device.store.browse().is_root());
+
+    device.press(Button::Back);
+    device.press_only(Button::Previous);
+    assert_eq!(device.app.view, AppView::Library);
+    device.press_only(Button::Back);
+    assert_eq!(device.app.view, AppView::Home);
+    device.press_only(Button::Back);
+    assert_eq!(device.app.view, AppView::Library);
+    while device.app.selection > 0 {
+        device.press_only(Button::Previous);
+    }
+    assert_ne!(root[0], "Deep.epub");
+    device.press_only(Button::Confirm);
+    device.settle();
+
+    assert_eq!(device.app.view, AppView::Library, "{:?}", device.log);
+    assert_eq!(device.app.book_id, deep);
+    assert_eq!(device.store.browse().path().as_str(), "Shelf/Set");
+    assert_eq!(device.app.library_depth, 2);
+    assert_in_step(&device);
+    // The rows on screen are the folder's now, and a pick on them opens.
+    device.choose("Deep.epub");
+    assert_eq!(device.app.view, AppView::Reading, "{:?}", device.log);
+}

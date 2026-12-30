@@ -3166,7 +3166,7 @@ pub fn library_action_command_for_transition(
 }
 
 /// Moving through the folder tree owes storage one command: the transition
-/// out of `Idle` is the press.
+/// into a new wait is the press.
 ///
 /// Same shape as [`library_action_command_for_transition`], and for the same
 /// reason: a wait the app enters is a promise that some command is on its way
@@ -3176,7 +3176,9 @@ pub fn library_browse_command_for_transition(
     previous: &ReaderState,
     next: &ReaderState,
 ) -> Option<StorageCommand> {
-    if !previous.library_browse.is_idle() {
+    // A wait keeps its id for as long as it lasts, so a new id is a new
+    // wait, whether it began from `Idle` or took the place of an older one.
+    if next.library_browse.request_id() == previous.library_browse.request_id() {
         return None;
     }
     // Exhaustive on purpose, like the actions sheet's: a wait added without a
@@ -4960,9 +4962,9 @@ pub struct ReaderState {
     pub orientation: DisplayOrientation,
     pub front_buttons: FrontButtons,
     pub reading_keys: ReadingKeys,
-    /// The key whose press or repeat last changed the screen. Its later
-    /// repeats do nothing, because the same key can mean something else on
-    /// the screen it opened.
+    /// The key whose press or repeat last changed the screen, or asked
+    /// storage for a change. Its later repeats do nothing, because the same
+    /// key can mean something else on the screen it opened.
     pub held_key_spent: Option<Button>,
     /// The key sheet opened this Library or Settings, so Back there returns
     /// to the page. Only the key boards set it.
@@ -5341,7 +5343,12 @@ impl ReaderState {
             InputEvent::Sample {
                 button: Some(button),
                 ..
-            } => next.held_key_spent = (next.view != self.view).then_some(button),
+            } => {
+                // A pick changes the screen when storage answers, so the
+                // press that starts a move through the Library counts too.
+                let moved = self.library_browse.is_idle() && !next.library_browse.is_idle();
+                next.held_key_spent = (next.view != self.view || moved).then_some(button);
+            }
             InputEvent::ButtonRepeat { button, .. } if next.view != self.view => {
                 next.held_key_spent = Some(button);
             }
@@ -7081,12 +7088,10 @@ impl ReaderState {
 
     /// Asks storage to list the folder that holds the open book, for the
     /// Library the key sheet just opened. A book on the card has a folder.
-    /// A move already out keeps its wait, since one command answers one wait.
+    /// This drops the wait for a relist still out, as Back does for a move,
+    /// and the folder's rows replace the ones the relist's answer brings.
     fn locating_open_book(mut self) -> Self {
-        if self.view == AppView::Library
-            && self.library_browse.is_idle()
-            && ReaderSource::from_book_id(self.book_id).is_sd()
-        {
+        if self.view == AppView::Library && ReaderSource::from_book_id(self.book_id).is_sd() {
             self.library_request_seq = self.library_request_seq.wrapping_add(1);
             self.library_browse = LibraryBrowse::Locating {
                 request_id: self.library_request_seq,
@@ -15238,21 +15243,56 @@ mod tests {
         let library = press(built_in, key(AppView::Reading, Button::Previous));
         assert_eq!(library.view, AppView::Library);
         assert!(library.library_browse.is_idle());
+    }
 
-        // A relist still out keeps its wait, and no second command goes.
-        let mut relisting = sheet;
-        relisting.library_browse = LibraryBrowse::Relisting {
-            request_id: 7,
-            browse_epoch: sheet.library_browse_epoch,
-            selection: None,
+    #[test]
+    fn the_sheets_library_finds_the_book_over_a_relist_still_out() {
+        let (sheet, key) = sheet_page(FrontButtons::PagesRight);
+        let relisting = sheet.apply_library_event(
+            CTX,
+            LibraryEvent::TitleIndexReady {
+                browse_epoch: sheet.library_browse_epoch,
+            },
+        );
+        let Some(relist) = relisting.library_browse.request_id() else {
+            panic!("no relist out: {:?}", relisting.library_browse);
         };
-        let library = press(relisting, key(AppView::Reading, Button::Previous));
-        assert_eq!(library.view, AppView::Library);
-        assert_eq!(library.library_browse, relisting.library_browse);
+
+        let opened = press(relisting, key(AppView::Reading, Button::Previous));
+        let LibraryBrowse::Locating { request_id, .. } = opened.library_browse else {
+            panic!("no folder asked for: {:?}", opened.library_browse);
+        };
+        assert_ne!(request_id, relist);
         assert_eq!(
-            library_browse_command_for_transition(&relisting, &library),
+            library_browse_command_for_transition(&relisting, &opened),
+            Some(StorageCommand::ShowBookFolder { request_id })
+        );
+
+        // The relist's answer brings its rows and leaves the wait alone.
+        let relisted = opened.apply_library_event(
+            CTX,
+            LibraryEvent::FolderListed {
+                request_id: Some(relist),
+                browse_epoch: opened.library_browse_epoch,
+                depth: 0,
+                count: 3,
+                books: 1,
+                selection: 2,
+            },
+        );
+        assert_eq!(relisted.library_browse, opened.library_browse);
+        assert_eq!(
+            (relisted.library_count, relisted.selection),
+            (3, opened.selection)
+        );
+        assert_eq!(
+            library_browse_command_for_transition(&opened, &relisted),
             None
         );
+
+        let listed = book_folder_listed(relisted, 1);
+        assert!(listed.library_browse.is_idle());
+        assert_eq!((listed.library_depth, listed.selection), (1, 4));
     }
 
     #[test]
@@ -15460,11 +15500,17 @@ mod tests {
         };
 
         // Home's Wireless key is the Wireless screen's forget key.
-        let wireless = press(ReaderState::boot(), Button::Previous);
-        assert_eq!(wireless.view, AppView::Wireless);
+        let wireless = press(with_saved_network(ReaderState::boot()), Button::Previous);
+        assert_eq!(
+            (wireless.view, wireless.sync_status),
+            (AppView::Wireless, SyncStatus::Idle)
+        );
         assert_eq!(held(wireless, Button::Previous), wireless);
         // A new press of the same key acts as usual.
-        assert_ne!(press(wireless, Button::Previous), wireless);
+        assert_eq!(
+            press(wireless, Button::Previous).sync_status,
+            SyncStatus::ForgetPending
+        );
 
         // With the sheet on and the pairs swapped, a held Back raises the
         // sheet, goes Home and stops there.
@@ -15514,6 +15560,45 @@ mod tests {
         )
         .unwrap();
         assert_ne!(held(contents, next).selection, contents.selection);
+    }
+
+    #[test]
+    fn a_key_held_through_a_library_pick_stops_at_the_book() {
+        // With the pairs swapped, the key that picks a row is a repeat key,
+        // and on a page it opens Contents.
+        for keys in [ReadingKeys::Sheet, ReadingKeys::Direct] {
+            let (mut library, key) = direct_page(FrontButtons::PagesLeft);
+            library.reading_keys = keys;
+            library.view = AppView::Library;
+            library.library_books = 4;
+            library.selection = 1;
+            let confirm = key(AppView::Library, Button::Confirm);
+
+            let picking = press(library, confirm);
+            let Some(request_id) = picking.library_browse.request_id() else {
+                panic!("no pick out: {:?}", picking.library_browse);
+            };
+            let opened = picking.apply_library_event(
+                CTX,
+                LibraryEvent::RowIsBook {
+                    request_id,
+                    index: 1,
+                    catalog_epoch: picking.catalog_epoch,
+                },
+            );
+            assert_eq!(opened.view, AppView::Reading);
+
+            let held = opened.apply_input(
+                CTX,
+                InputEvent::ButtonRepeat {
+                    button: confirm,
+                    battery_percent: CTX_BATTERY,
+                },
+            );
+            assert_eq!(held, opened, "{keys:?}");
+            // A new press of the same key acts as usual.
+            assert_ne!(press(opened, confirm), opened, "{keys:?}");
+        }
     }
 
     #[test]

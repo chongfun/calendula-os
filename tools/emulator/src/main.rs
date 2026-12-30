@@ -1726,6 +1726,7 @@ impl Emulator {
             self.library_entries.clear();
             self.library_folder.clear();
             self.library_parent.clear();
+            self.open_book_listing = (0, Vec::new());
             self.library_root_counts = (count, count);
             self.library_entries
                 .extend((0..count).map(|index| (format!("SD Book {}", index + 1), false)));
@@ -6471,6 +6472,22 @@ mod tests {
         });
         assert_eq!(emu.state.view, app_core::AppView::Reading);
         assert_eq!(emu.open_book_listing.0, 1);
+        assert_eq!(emu.open_library_row(), Some(0));
+
+        // A scan leaves a card with no folders, so the sheet's Library
+        // lists the root and not the folder the book was picked from.
+        emu.set_hold_storage(false);
+        emu.library_event(LibraryEvent::Scanned {
+            count: 3,
+            catalog_epoch: emu.state.catalog_epoch.wrapping_add(1),
+        });
+        assert_eq!(emu.state.view, app_core::AppView::Reading);
+        emu.input(Button::Back);
+        assert!(emu.state.reading_overlay.is_bezel_sheet());
+        emu.input(Button::Previous);
+        assert_eq!(emu.state.view, app_core::AppView::Library);
+        assert!(emu.state.library_browse.is_idle());
+        assert_eq!((emu.state.library_depth, emu.state.library_count), (0, 3));
         assert_eq!(emu.open_library_row(), Some(0));
     }
 

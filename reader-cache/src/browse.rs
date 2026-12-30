@@ -894,13 +894,18 @@ where
     let folder = locator.parent()?;
     let point = store.browse_checkpoint();
     let prior_epoch = store.browse_epoch();
-    if store.browse().path() != &folder {
+    let moved = store.browse().path() != &folder;
+    if moved {
         store.browse_mut().go_to(&folder);
         store.clear_folder_page();
     }
     let listed = relist_on_book_sized(store, card_root, portrait, at, locator, size);
-    if listed.is_none() {
-        store.restore_browse_after_failed_move(point, prior_epoch);
+    match listed {
+        // The app may still show the folder left behind. A row picked there
+        // names another row here, so every row number from before is retired.
+        Some(_) if moved => store.retire_browse_addresses_after_relist(),
+        Some(_) => {}
+        None => store.restore_browse_after_failed_move(point, prior_epoch),
     }
     listed
 }

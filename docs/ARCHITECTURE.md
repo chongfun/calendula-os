@@ -3490,7 +3490,9 @@ A held navigation key moves one screen per repeat, keeping the cursor row
 when it fits and stopping at the terminal page. A held key that changes the
 screen stops there: `ReaderState::held_key_spent` names it and drops its later repeats,
 because the same key can mean something else on the screen it opened. Home's
-Wireless key, for one, is the Wireless screen's forget key. Repeat ticks that arrive
+Wireless key, for one, is the Wireless screen's forget key. A press that starts a
+Library move spends its key the same way, since storage's answer can open a book.
+Repeat ticks that arrive
 during a list repaint are dropped so a slow SD read cannot queue extra
 jumps. The SD listing and TOC windows use the same viewport start as the
 renderer. Contents counts visible chapters, including subsections of the
@@ -3551,11 +3553,16 @@ The sheet's Library opens in the folder that holds the open book, with the
 cursor on its row, wherever browsing was left. The press enters
 `LibraryBrowse::Locating` and sends `StorageCommand::ShowBookFolder`. Storage
 reads the loaded book's place, moves `Browse` there with `Browse::go_to`,
-lists the folder, and answers `FolderListed`. A folder that will not list
+lists the folder, and answers `FolderListed`. A move that changed folder
+advances the browse epoch, so a row picked from the rows it replaced is
+refused. A folder that will not list
 puts browsing back and answers `RowFailed`, and the Library then shows the
-folder it was in. The app holds the paint until the answer, so the panel
-refreshes once. Inside a folder Back still goes up one level, so the short
-way back to the page is Confirm on the row the cursor starts on.
+folder it was in. The app holds the paint for as long as `Locating` lasts, so
+the panel refreshes once. A relist still out when the press arrives is walked
+away from. `library_browse_command_for_transition` sends a command for every
+new request id, and the relist's late answer brings rows without ending the
+wait. Inside a folder Back still goes up one level, so the short way back to
+the page is Confirm on the row the cursor starts on.
 
 In Settings the hint line under the heading describes the `Key sheet` row
 while the cursor is on it. Portrait says what the current value does, and

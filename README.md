@@ -110,8 +110,9 @@ click away.
   you are, the chapter, and the battery
 - **Library and Settings from the key sheet**: with the sheet up, the two
   front keys that turn pages open Library and Settings. Library opens in
-  the folder of the book you are reading, on that book. Back from either
-  returns to your page
+  the folder of the book you are reading, on that book. Back from Settings
+  returns to your page. In Library, Back first goes up a folder at a time,
+  and from the top folder it returns to your page
 - **One press to Home or Contents**: turn `Key sheet` off in Settings on the
   X4 or X3 and a portrait page skips the key sheet. Back goes Home and
   Confirm opens Contents on the first press. This is a trial, and the sheet

@@ -873,7 +873,7 @@ async fn run_inner(
                 chapter_touch_fence.on_transition(state.view, dispatched.pending_chapters_request);
                 // The book's folder lists in a beat too, so the Library the
                 // key sheet opened paints once, with that folder's rows.
-                let awaiting_book_folder = awaiting_book_folder(&previous, &state);
+                let awaiting_book_folder = awaiting_book_folder(&state);
                 #[cfg(feature = "touch-ui")]
                 if dispatched.pending_chapters_request.is_some()
                     || awaiting_jump_result
@@ -1400,16 +1400,13 @@ fn app_nothing_in_flight(
         && !chapter_fence_active
 }
 
-/// Whether this transition asked storage for the open book's folder. A
-/// command storage never took has already settled the wait, so it paints.
-fn awaiting_book_folder(previous: &ReaderState, state: &ReaderState) -> bool {
-    let locating = |state: &ReaderState| {
-        matches!(
-            state.library_browse,
-            app_core::LibraryBrowse::Locating { .. }
-        )
-    };
-    locating(state) && !locating(previous)
+/// Whether storage still owes the open book's folder. Its answer paints the
+/// Library, and a command storage never took has already settled the wait.
+fn awaiting_book_folder(state: &ReaderState) -> bool {
+    matches!(
+        state.library_browse,
+        app_core::LibraryBrowse::Locating { .. }
+    )
 }
 
 #[cfg(any(test, feature = "bench-selftest"))]
@@ -1516,6 +1513,60 @@ impl ChapterTouchFence {
             self.pending_request = None;
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn the_sheets_library_paints_when_the_book_folder_answers() {
+    use app_core::{DisplayOrientation, LibraryEvent, ReaderSource};
+
+    let ctx = ReducerContext::new(1, 3);
+    let press = |state: ReaderState, button| {
+        state.apply_input(
+            ctx,
+            InputEvent::Sample {
+                button: Some(button),
+                battery_percent: 80,
+            },
+        )
+    };
+    let mut page = ReaderState::boot();
+    page.view = AppView::Reading;
+    page.book_id = ReaderSource::sd(0).book_id();
+    page.orientation = DisplayOrientation::PortraitButtonsLeft;
+    let opened = press(press(page, Button::Back), Button::Previous);
+    let Some(request_id) = opened.library_browse.request_id() else {
+        panic!("no folder asked for: {:?}", opened.library_browse);
+    };
+    assert_eq!(opened.view, AppView::Library);
+    assert!(awaiting_book_folder(&opened));
+
+    // A press the wait ignores leaves the folder owed, and so do rows from
+    // a move walked away from.
+    for button in [Button::Next, Button::Confirm] {
+        assert!(awaiting_book_folder(&press(opened, button)));
+    }
+    let listing = |request_id| LibraryEvent::FolderListed {
+        request_id: Some(request_id),
+        browse_epoch: opened.library_browse_epoch,
+        depth: 1,
+        count: 5,
+        books: 5,
+        selection: 2,
+    };
+    let stale = opened.apply_library_event(ctx, listing(request_id.wrapping_sub(1)));
+    assert!(awaiting_book_folder(&stale));
+
+    // Every way the wait ends lets the next frame through.
+    assert!(!awaiting_book_folder(
+        &opened.apply_library_event(ctx, listing(request_id))
+    ));
+    assert!(!awaiting_book_folder(&opened.apply_library_event(
+        ctx,
+        LibraryEvent::RowFailed { request_id }
+    )));
+    assert!(!awaiting_book_folder(&opened.library_browse_rejected()));
+    assert!(!awaiting_book_folder(&press(opened, Button::Back)));
 }
 
 #[cfg(test)]
@@ -2356,6 +2407,10 @@ async fn handle_library_event(
         && (opening_book.is_some() || wake_restore_pending(wake_into_reading, state))
     {
         *boot_render_deadline = None;
+        return false;
+    }
+    // Rows from a move walked away from can land before the book's folder.
+    if awaiting_book_folder(state) {
         return false;
     }
     if *rendering {
