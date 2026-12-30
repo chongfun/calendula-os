@@ -3,8 +3,8 @@
 CalendulaOS supports up to eight optional custom reader typefaces. There are two
 ways to add one:
 
-- **On the X4 Pro**, copy the TTF or OTF files to the card. Text is drawn in gray,
-  as it is in the built-in typefaces.
+- **On the X4 Pro and the Sticky**, copy the TTF or OTF files to the card. Text is
+  drawn in gray, as it is in the built-in typefaces.
 - **On any reader**, convert the font into a font pack, a `.FNT` file. Text is
   drawn in black and white. The X3 and X4 do not have the memory to open TTF and
   OTF files, so this is the only way there.
@@ -13,7 +13,7 @@ Settings shows each one as another Typeface choice, after the built-in typefaces
 Font packs come first and use the name stored in the pack. If the card has no
 custom fonts, Settings stays unchanged.
 
-## TTF and OTF files (X4 Pro)
+## TTF and OTF files (X4 Pro and Sticky)
 
 1. Make a folder for the typeface inside `/READER/FONTS/`. The folder's name is
    the name Settings shows:

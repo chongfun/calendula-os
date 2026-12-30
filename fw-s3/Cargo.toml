@@ -11,7 +11,7 @@ resolver = "2"
 default = ["x4-pro", "serial-log"]
 # Xteink X4 Pro (ESP32-S3, 800x480 UC8279-x4, native 1-bit SDMMC, LEDC frontlight).
 # Its USB port is the chip's own USB Serial/JTAG.
-x4-pro = ["touch-ui", "storage/outline-fonts", "esp-println/jtag-serial"]
+x4-pro = ["touch-ui", "esp-println/jtag-serial"]
 # Seeed reTerminal Sticky (ESP32-S3, 800x480 SSD1677 or SSD2677, microSD on the
 # panel's SPI bus). Its USB port is a UART bridge on UART0. Build it with
 # --no-default-features.
@@ -28,7 +28,7 @@ bench-selftest = ["serial-log", "fw-common/bench-selftest", "upload-store/bench-
 ota-selftest = []
 # Loads every TTF and OTF family on the card at boot and logs time, stack and
 # memory. Never enabled in a release build.
-font-selftest = ["storage/outline-fonts"]
+font-selftest = []
 
 [dependencies]
 fw-common = { path = "../fw-common" }
@@ -39,7 +39,7 @@ proto = { path = "../proto" }
 ui = { path = "../ui" }
 upload-store = { path = "../upload-store" }
 reader-cache = { path = "../reader-cache", features = ["esp-log"] }
-storage = { path = "../storage", features = ["esp-log"] }
+storage = { path = "../storage", features = ["esp-log", "outline-fonts"] }
 # Same upstream-v0.10 fork pin as the root workspace manifest.
 embedded-sdmmc = { git = "https://github.com/chongfun/embedded-sdmmc-rs.git", rev = "a88c4a39fc41df5d5515d798f4598c8a506152e5", default-features = false }
 heapless = "0.9.0"

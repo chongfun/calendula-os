@@ -13,9 +13,11 @@ const GRAY_FB_BYTES: usize = ONE_BIT_FB_BYTES + 3 + 8;
 
 /// Size of an app slot in `partitions-sticky.csv`.
 const STICKY_SLOT_BYTES: usize = 0x60_0000;
-/// Room for the image header, the segment headers, the padding that aligns the
-/// two mapped segments to 64 KiB, and the checksum.
-const IMAGE_OVERHEAD_BYTES: usize = 0x2_1000;
+/// The most that aligning the two mapped segments to 64 KiB can take. espflash
+/// fills those gaps with RAM data, and with zeros once that runs out.
+const IMAGE_GAP_BYTES: usize = 0x2_0000;
+/// Room for the image header, the segment headers and the checksum.
+const IMAGE_OVERHEAD_BYTES: usize = 0x1000;
 
 /// Minimum main-stack headroom (`_stack_start - _stack_end`). An EPUB open peaks
 /// at about 27 KiB. Measuring an OTF from the card peaks at about 34 KiB.
@@ -34,9 +36,10 @@ fn main() {
     let slot_check = if sticky {
         format!(
             r#"
-ASSERT(SIZEOF(.text) + SIZEOF(.rodata) + SIZEOF(.rodata.wifi) + SIZEOF(.data)
-       + SIZEOF(.data.wifi) + SIZEOF(.rwtext) + SIZEOF(.rwtext.wifi)
-       + SIZEOF(.vectors) + {IMAGE_OVERHEAD_BYTES} <= {STICKY_SLOT_BYTES},
+ASSERT(SIZEOF(.text) + SIZEOF(.rodata) + SIZEOF(.rodata.wifi)
+       + MAX(SIZEOF(.data) + SIZEOF(.data.wifi) + SIZEOF(.rwtext)
+             + SIZEOF(.rwtext.wifi) + SIZEOF(.vectors), {IMAGE_GAP_BYTES})
+       + {IMAGE_OVERHEAD_BYTES} <= {STICKY_SLOT_BYTES},
        "image does not fit an app slot of partitions-sticky.csv");
 "#
         )

@@ -3229,7 +3229,7 @@ turn, and the normal turn showed no ghost of the picture on the X4 Pro.
 `outline-font` draws letters from a TTF or OTF file in the same three tones and
 the same packed format as the gray faces. `storage::outline_fonts` finds the
 files on the card and loads them, on boards with PSRAM (#538). Font packs stay
-1-bit.
+1-bit. The library behind it takes about 440 KB of the Sticky's 6 MB app slot.
 
 - The outlines and the auto-hinter come from `skrifa`. The crate's own rasterizer
   counts coverage in whole numbers as FreeType does, because hinted stems often
