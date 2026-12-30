@@ -23,6 +23,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod font_slot;
 pub mod install;
 pub mod ledger;
 pub mod library;

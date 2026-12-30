@@ -2571,8 +2571,14 @@ pub fn scan_font_packs(
                 staged_families = None;
             }
             card.with_root(|root| {
-                #[cfg_attr(not(feature = "outline-fonts"), allow(unused_mut))]
+                // Finish a font swap that lost power part way. Until it is done
+                // its pack may have no name to list, which is not a removal.
+                let settled = upload_store::font_slot::settle(root);
+                if let Err(error) = settled {
+                    slog!("font: swap not finished: {:?}", error);
+                }
                 let mut scan = files::scan_font_packs(root, &mut packs)?;
+                scan.unread |= settled.is_err();
                 // When the old list is going to stay, so must the families in it.
                 #[cfg(feature = "outline-fonts")]
                 if let Some(fonts) = fonts.outline_fonts().filter(|_| !scan.unread || !listed) {
