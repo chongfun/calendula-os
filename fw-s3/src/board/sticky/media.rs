@@ -147,7 +147,8 @@ impl StickyMedia {
     #[cfg(feature = "bench-selftest")]
     pub fn lend_bench_frames(&mut self, frames: Option<[&'static mut Framebuffer; 2]>) {
         self.sleep_bench_due = super::sleep_bench::selected().then_some(frames.is_some());
-        self.bench_frames = frames.filter(|_| super::panel_bench::selected());
+        self.bench_frames =
+            frames.filter(|_| super::panel_bench::selected() || super::gray_bench::selected());
     }
 
     /// The panel for a plate, which the display task paints without `flush`.
@@ -198,6 +199,10 @@ impl StickyMedia {
         let ran = ran?;
         #[cfg(feature = "bench-selftest")]
         if let Some(frames) = self.bench_frames.take() {
+            if super::gray_bench::selected() {
+                super::gray_bench::run(self.panel(), fb, frames).await?;
+                return Ok(ran);
+            }
             let timed = super::panel_bench::time_refreshes(self.panel(), fb, frames).await;
             fw_common::bench_selftest::note_panel_timing(matches!(timed, Ok(true)));
             timed?;

@@ -35,6 +35,8 @@ use super::clock::BoardClock;
 
 #[cfg(feature = "bench-selftest")]
 mod card_bench;
+#[cfg(feature = "bench-selftest")]
+pub mod gray_bench;
 mod media;
 mod pads;
 mod panel;

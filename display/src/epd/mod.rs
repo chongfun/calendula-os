@@ -33,6 +33,8 @@ pub mod uc8179;
 pub mod uc8279_text;
 pub mod uc8279_x4;
 
+/// Seeed reTerminal Sticky: gray text waveforms under test.
+pub mod ssd1677_text;
 /// Seeed reTerminal Sticky: SSD2677 controller. Not verified on hardware.
 pub mod ssd2677;
 /// Seeed reTerminal Sticky: controller identification and SSD1677 settings.

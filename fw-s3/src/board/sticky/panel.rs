@@ -5,6 +5,8 @@
 //! [`display::epd::sticky`] and [`display::epd::ssd2677`]. This file runs them.
 //! No SSD2677 unit has run its half.
 
+#[cfg(feature = "bench-selftest")]
+use display::epd::ssd1677_text::{self, Hold, Plane, TextWaveform};
 use display::epd::ssd2677::{self, FlushStep, FrameSource, PanelState};
 use display::epd::sticky::{
     self, ProbeRefusal, RamFrame, RefreshStep, Ssd1677State, StickyController,
@@ -230,6 +232,69 @@ impl StickyPanel {
         }
     }
 
+    /// Turn the glass from the first frame to the second, and return how long
+    /// `BUSY` was held. The booster must already be on. Both planes then hold
+    /// drive codes, so the next ordinary refresh must be a full one.
+    #[cfg(feature = "bench-selftest")]
+    pub async fn refresh_text(
+        &mut self,
+        frames: [&Framebuffer; 2],
+        waveform: &TextWaveform,
+        hold: Hold,
+        columns: &core::ops::Range<usize>,
+    ) -> Result<u64, PanelError> {
+        const ROWS: usize = 10;
+        static CHUNK: embassy_sync::mutex::Mutex<
+            embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+            [u8; ROWS * display::ROW_BYTES],
+        > = embassy_sync::mutex::Mutex::new([0; ROWS * display::ROW_BYTES]);
+
+        let powered = matches!(&self.backend, Backend::Ssd1677(state) if state.is_powered());
+        if !powered {
+            esp_println::println!("bench: gray refused, no SSD1677 with its booster on");
+            return Err(PanelError::Busy(BusyError::NeverAsserted));
+        }
+        let bus = &mut self.bus;
+        let mut chunk = CHUNK.lock().await;
+        for (plane, command) in [
+            (Plane::Bw, ssd1677::CMD_WRITE_RAM_BW),
+            (Plane::Red, ssd1677::CMD_WRITE_RAM_RED),
+        ] {
+            begin_ssd1677_ram(bus, command).await?;
+            let mut result = Ok(());
+            for row in (0..display::HEIGHT).step_by(ROWS) {
+                ssd1677_text::fill_rows(frames, hold, columns, plane, row, &mut *chunk);
+                result = bus.ram_chunk(&*chunk).await;
+                if result.is_err() {
+                    break;
+                }
+            }
+            bus.end_ram_write();
+            result?;
+        }
+        bus.command(ssd1677::CMD_WRITE_LUT, &waveform.lut).await?;
+        bus.command(ssd1677::CMD_GATE_VOLTAGE, &[waveform.gate])
+            .await?;
+        bus.command(ssd1677::CMD_SOURCE_VOLTAGE, &waveform.source)
+            .await?;
+        bus.command(ssd1677::CMD_WRITE_VCOM, &[waveform.vcom])
+            .await?;
+        // High impedance, so the border does not follow the table.
+        bus.command(ssd1677::CMD_BORDER_WAVEFORM, &[0xC0]).await?;
+        bus.command(
+            ssd1677::CMD_DISPLAY_UPDATE_CTRL1,
+            &ssd1677::update_control_1(RefreshMode::Fast),
+        )
+        .await?;
+        // Mode 2 without a load from OTP, which would replace the table.
+        bus.command(ssd1677::CMD_DISPLAY_UPDATE_CTRL2, &[0xCC])
+            .await?;
+        bus.command(ssd1677::CMD_MASTER_ACTIVATION, &[]).await?;
+        let activated = Instant::now();
+        bus.wait_ready().await?;
+        Ok(activated.elapsed().as_millis())
+    }
+
     /// Give an SSD1677 the frame on the glass ahead of the next page turn. An
     /// SSD2677 takes both frames with each refresh.
     pub async fn prestage_frame(&mut self, fb: &Framebuffer) -> Result<(), PanelError> {
@@ -351,6 +416,20 @@ async fn write_ssd1677_ram(
     ram_command: u8,
     fb: &Framebuffer,
 ) -> Result<(), PanelError> {
+    begin_ssd1677_ram(bus, ram_command).await?;
+    let mut result = Ok(());
+    for y in (0..display::HEIGHT).step_by(SSD1677_CHUNK_ROWS) {
+        result = bus.ram_chunk(fb.band(y, SSD1677_CHUNK_ROWS)).await;
+        if result.is_err() {
+            break;
+        }
+    }
+    bus.end_ram_write();
+    Ok(result?)
+}
+
+/// Address the whole panel and start a write to the plane `ram_command` names.
+async fn begin_ssd1677_ram(bus: &mut Bus, ram_command: u8) -> Result<(), PanelError> {
     let rect = Rect::FULL;
     bus.command(ssd1677::CMD_SET_RAM_X_RANGE, &ssd1677::ram_x_range(rect))
         .await?;
@@ -367,16 +446,7 @@ async fn write_ssd1677_ram(
     )
     .await?;
 
-    bus.begin_ram_write(ram_command).await?;
-    let mut result = Ok(());
-    for y in (0..display::HEIGHT).step_by(SSD1677_CHUNK_ROWS) {
-        result = bus.ram_chunk(fb.band(y, SSD1677_CHUNK_ROWS)).await;
-        if result.is_err() {
-            break;
-        }
-    }
-    bus.end_ram_write();
-    Ok(result?)
+    Ok(bus.begin_ram_write(ram_command).await?)
 }
 
 async fn refresh_ssd2677(

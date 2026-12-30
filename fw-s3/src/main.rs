@@ -131,6 +131,14 @@ async fn main(spawner: Spawner) {
     let gray_planes = psram::start(early.psram, early.timg1)
         .and_then(psram::gray_planes)
         .map(|(planes, rest)| {
+            #[cfg(all(feature = "sticky", feature = "bench-selftest"))]
+            let rest = if board::gray_bench::selected() {
+                let (more, rest) = psram::gray_planes(rest).expect("PSRAM holds four frames");
+                board::gray_bench::lend_more_frames(Some(more));
+                rest
+            } else {
+                rest
+            };
             heap::start_reading(rest);
             planes
         });
