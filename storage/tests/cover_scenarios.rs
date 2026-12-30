@@ -1153,3 +1153,105 @@ fn large_cover_builds_all_four_distinct_slots_and_blits_each() {
     }
     assert_eq!(COVER_NONE_BYTES, 16);
 }
+
+/// Gives the index at `path` the page boxes of a board with another panel,
+/// as that board would have written them.
+fn fit_index_to_another_board(card: &Card, path: &str) {
+    let mut index = card.read(path).expect("the image index");
+    for at in [16, 18, 20, 22] {
+        let side = u16::from_le_bytes([index[at], index[at + 1]]);
+        index[at..at + 2].copy_from_slice(&(side - 24).to_le_bytes());
+    }
+    let fanout = 64..64 + proto::image::index::IMAGE_FANOUT_BYTES;
+    let checksum = index[..60]
+        .iter()
+        .chain(&index[fanout])
+        .fold(0x811c_9dc5_u32, |hash, &byte| {
+            (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+        });
+    index[60..64].copy_from_slice(&checksum.to_le_bytes());
+    rewrite(card, path, &index);
+}
+
+/// A cross-board `IMAGES.BIN` is refitted by the cover pass itself when it
+/// runs before any decode pass, as well as across wake/settle and a move.
+#[test]
+fn a_picture_book_from_another_board_makes_its_cover() {
+    // Direct cover pass against a stale cross-board index.
+    let card = Card::blank();
+    card.put(HOME, &book(Some(COVER_PNG)));
+    let mut device = read_until_idle(&card);
+    let path = cover_path(&card);
+    let index_path = path.replace(COVER_FILE, IMAGE_INDEX_FILE);
+    let index_before = card.read(&index_path).expect("index");
+    let expected_cover = card.read(&path).expect("cover");
+
+    drop_cover(&card, &path);
+    fit_index_to_another_board(&card, &index_path);
+    let stale_index = card.read(&index_path).expect("stale index");
+    let stage_path = path.replace(COVER_FILE, proto::image::index::IMAGE_REFIT_FILE);
+    assert_eq!(
+        cover_pass(&mut device, &|| true),
+        Some(CoverOutcome::Cancelled)
+    );
+    assert_eq!(card.read(&index_path), Some(stale_index));
+    assert_eq!(card.read(&path), None);
+    assert_eq!(card.read(&stage_path), None);
+    assert_eq!(cover_pass(&mut device, &|| false), Some(CoverOutcome::Made));
+    assert_eq!(card.read(&path).as_ref(), Some(&expected_cover));
+    assert_eq!(card.read(&stage_path), None);
+    let index_after = card.read(&index_path).expect("index");
+    assert_eq!(index_after[16..24], index_before[16..24]);
+
+    // End-to-end wake/settle in place and after a move on a computer.
+    for moved in [false, true] {
+        let card = Card::blank();
+        card.put(HOME, &book(Some(COVER_PNG)));
+        let device = read_until_idle(&card);
+        let path = cover_path(&card);
+        let index_path = path.replace(COVER_FILE, IMAGE_INDEX_FILE);
+        let index_before = card.read(&index_path).expect("index");
+        let expected_cover = card.read(&path).expect("cover");
+        device.sleep();
+
+        drop_cover(&card, &path);
+        fit_index_to_another_board(&card, &index_path);
+        if moved {
+            card.rename(HOME, "BOOKS/Shelf/Covered.epub");
+        }
+        let mut device = Device::wake(&card);
+        if moved {
+            device.open_library();
+            device.choose("Shelf");
+            device.choose(BOOK);
+        } else {
+            device.open_library();
+            device.point_at(BOOK);
+            device.press_only(Button::Confirm);
+            device.run_queued();
+        }
+        assert_eq!(device.app.view, AppView::Reading, "{:?}", device.log);
+        device.settle();
+        assert!(
+            device.store.cover_settled(),
+            "moved={moved}: {:?}",
+            device.log
+        );
+        assert!(
+            device.store.book_images_settled(),
+            "moved={moved}: {:?}",
+            device.log
+        );
+
+        let path = cover_path(&card);
+        let index_path = path.replace(COVER_FILE, IMAGE_INDEX_FILE);
+        let made = card.read(&path).expect("cover");
+        assert_eq!(
+            made[COVER_IDENTITY_BYTES..],
+            expected_cover[COVER_IDENTITY_BYTES..],
+            "moved={moved}"
+        );
+        let index_after = card.read(&index_path).expect("index");
+        assert_eq!(index_after[16..24], index_before[16..24], "moved={moved}");
+    }
+}

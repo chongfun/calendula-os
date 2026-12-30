@@ -3002,6 +3002,20 @@ on the card; a decode that stops part way (a press, a card fault) leaves an
 orphan tail that nothing points at, and a pack filled mostly by orphans is
 started afresh.
 
+The index header names the page boxes its decodes are fitted to, which differ
+between boards. A card from another board keeps its content stream and may keep
+its pagination, so no build runs that would make the index again. The first
+decode or cover pass refits it instead after opening the cache directory as a
+writer (`open_v2_book_dir_for_writer*`, checking its claim and settling any cut
+carry before reclaiming packs; `book_images::open_book_images_to_decode`,
+`proto::image::index::prepare_refit_image_index`): it checks `gives_way` and
+the session budget between block runs, forgets every decode, stages the new
+header and fan-out in `IMGREF.TMP`, overwrites sector 0 of `IMAGES.BIN`,
+reclaims both packs, and removes `IMGREF.TMP`. Probes, inline marks and
+reading places hold on any board and stay, so the EPUB is not read again until
+an image decodes. Stopping early leaves sector 0 untouched, and a torn sector-0
+write recovers from `IMGREF.TMP` on the next open.
+
 Decodes are scheduled by the storage task. An open or a chapter jump decodes
 the images of the page it is about to announce first, giving way to a press
 or a newer request (the page is then announced as it is, placeholders and
@@ -3035,10 +3049,12 @@ is the exception and takes a normal turn (see Gray faces). Images inside lines
 ordinary refresh, though not the X4's shortened quick turn.
 
 The index and packs are carried with the rest of the cache when a move is
-proved: the index header is restamped with the new identity in place
-(`proto::image::index::restamp_image_index`), its page boxes must agree, and
-the packs move untouched, so nothing is decoded again. A spool left behind is
-reclaimed with the donor directory.
+proved: any staged `IMGREF.TMP` is recovered or discarded under the departed
+identity first (since `IMGREF.TMP` is not carried), the index header is
+restamped with the new identity in place
+(`proto::image::index::restamp_image_index`) and keeps its own page boxes, and
+the packs move untouched, so nothing is decoded again unless the card also
+changed boards. A spool left behind is reclaimed with the donor directory.
 
 Reading and chapter navigation typography use generated Literata bitmap assets.
 The host generator downloads OFL Literata TTFs and emits Latin-1 glyph

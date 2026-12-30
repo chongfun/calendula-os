@@ -14,16 +14,19 @@
 use embedded_sdmmc::{Directory, File, Mode, TimeSource};
 use proto::epub::{EpubZipOps, OwnedZipEntry, ZipError, ZipInflateScratch};
 use proto::image::index::{
-    find_image, open_image_index, read_image, scan_images, search_image, write_image_state,
-    BuildStep, DecodeState, ImageEntry, ImageIndexBuilder, ImageIndexHeader, ImagePlace,
-    ImageProbe, ImageProber, ImageSearch, IndexError, ProbeStatus, IMAGE_ENTRIES_AT,
-    IMAGE_INDEX_FILE,
+    find_image, open_image_index, prepare_refit_image_index, read_image, scan_images, search_image,
+    write_image_state, BuildStep, DecodeState, ImageEntry, ImageIndexBuilder, ImageIndexHeader,
+    ImagePlace, ImageProbe, ImageProber, ImageSearch, IndexError, IndexIo, ProbeStatus,
+    IMAGE_ENTRIES_AT, IMAGE_INDEX_FILE, IMAGE_REFIT_BYTES, IMAGE_REFIT_FILE,
+    IMAGE_REFIT_SECTOR_BYTES,
 };
 use proto::image::pack::{pack_file, SPOOL_FILE};
 use proto::image::paragraph::{ImageLookup, Lookup};
 use proto::image::path::{path_hash, resolve_image_path};
 use proto::image::token::ContentImage;
-use reader_cache::files::{image_index_key, IndexFile};
+use reader_cache::files::{
+    image_index_key, recover_image_refit_stage, IndexFile, RefitStageRecovery,
+};
 use ui::reading::{fit_image, fit_inline_image, fits_inline, PageBox};
 
 /// Bytes a probe reads at a time: a stored image's, or a deflated one's
@@ -468,9 +471,9 @@ pub fn zip_has_images<Z: EpubZipOps>(zip: &mut Z, buf: &mut [u8]) -> Result<bool
     }
 }
 
-/// Opens the book's image index in its cache directory `dir` to decode or
-/// draw images, never building it: an index no build has written yet
-/// holds no image a decode could take.
+/// Opens the book's image index in its cache directory `dir` as it stands,
+/// never building it: an index no build has written yet holds no image to
+/// use.
 pub fn open_existing_book_images<'d, D, T, const ND: usize, const NF: usize, const NV: usize>(
     dir: &'d Directory<'_, D, T, ND, NF, NV>,
     source: (u32, u32),
@@ -483,6 +486,85 @@ where
     let file = dir.open_file_in_dir(IMAGE_INDEX_FILE, mode).ok()?;
     let header = open_image_index(&mut IndexFile(&file), &image_index_key(source)).ok()?;
     Some(BookImages { file, header })
+}
+
+/// Why [`open_book_images_to_decode`] did not return an index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeIndexOpen {
+    /// Stopped because the caller asked to give way (a press or budget).
+    Stopped,
+    /// Missing, damaged, wrong book, or card I/O failure.
+    Unavailable,
+}
+
+/// [`open_existing_book_images`] for a decode or cover pass. An index a
+/// board with other page boxes left is first refitted to this board's,
+/// through `buf`: a book loaded from its cache or replayed from `CONT.BIN`
+/// does not run a build. The refit checks `stop` between block runs and
+/// stages the new header and fan-out in [`IMAGE_REFIT_FILE`] before
+/// overwriting sector 0, so a torn write recovers on the next open. The
+/// caller must have opened `dir` as a writer (`open_v2_book_dir_for_writer*`)
+/// so any cut carry is settled before pack clusters are reclaimed.
+#[inline(never)]
+pub fn open_book_images_to_decode<'d, D, T, const ND: usize, const NF: usize, const NV: usize>(
+    dir: &'d Directory<'_, D, T, ND, NF, NV>,
+    source: (u32, u32),
+    buf: &mut [u8],
+    stop: &dyn Fn() -> bool,
+) -> Result<BookImages<'d, D, T, ND, NF, NV>, DecodeIndexOpen>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let file = dir
+        .open_file_in_dir(IMAGE_INDEX_FILE, Mode::ReadWriteAppend)
+        .map_err(|_| DecodeIndexOpen::Unavailable)?;
+    match recover_image_refit_stage(dir, &file, source, buf, stop) {
+        RefitStageRecovery::Clear => {}
+        RefitStageRecovery::Recovered(count) => {
+            slog!("images: recovered refitted index, {} image(s)", count);
+        }
+        RefitStageRecovery::Stopped => return Err(DecodeIndexOpen::Stopped),
+        RefitStageRecovery::Fault => return Err(DecodeIndexOpen::Unavailable),
+    }
+    let key = image_index_key(source);
+    let header = match open_image_index(&mut IndexFile(&file), &key) {
+        Err(IndexError::Stale) => {
+            let header = match prepare_refit_image_index(&mut IndexFile(&file), &key, buf, stop) {
+                Ok(header) => header,
+                Err(IndexError::Cancelled) => return Err(DecodeIndexOpen::Stopped),
+                Err(_) => return Err(DecodeIndexOpen::Unavailable),
+            };
+            let stage_file = dir
+                .open_file_in_dir(IMAGE_REFIT_FILE, Mode::ReadWriteCreateOrTruncate)
+                .map_err(|_| DecodeIndexOpen::Unavailable)?;
+            if stage_file.write(&buf[..IMAGE_REFIT_BYTES]).is_err() || stage_file.close().is_err() {
+                return Err(DecodeIndexOpen::Unavailable);
+            }
+            IndexFile(&file)
+                .write_at(0, &buf[..IMAGE_REFIT_SECTOR_BYTES])
+                .map_err(|_| DecodeIndexOpen::Unavailable)?;
+            open_image_index(&mut IndexFile(&file), &key)
+                .map_err(|_| DecodeIndexOpen::Unavailable)?;
+            slog!(
+                "images: index refitted to this board, {} image(s)",
+                header.entry_count
+            );
+            // No entry points into the packs now. One the card will not
+            // remove takes new records after its orphans.
+            for name in [pack_file(false), pack_file(true)] {
+                let _ = upload_store::remove_file_reclaiming_clusters(dir, name);
+            }
+            if upload_store::remove_file_reclaiming_clusters(dir, IMAGE_REFIT_FILE)
+                == upload_store::RemoveStatus::Failed
+            {
+                return Err(DecodeIndexOpen::Unavailable);
+            }
+            header
+        }
+        opened => opened.map_err(|_| DecodeIndexOpen::Unavailable)?,
+    };
+    Ok(BookImages { file, header })
 }
 
 /// The book's cache directory, which holds its image index and packs:
@@ -558,6 +640,11 @@ where
         Err(_) => return Ok(None),
     };
     file.flush().map_err(|_| CardFault)?;
+    if upload_store::remove_file_reclaiming_clusters(dir, IMAGE_REFIT_FILE)
+        == upload_store::RemoveStatus::Failed
+    {
+        return Err(CardFault);
+    }
     for name in [pack_file(false), pack_file(true), SPOOL_FILE] {
         let _ = upload_store::remove_file_reclaiming_clusters(dir, name);
     }
