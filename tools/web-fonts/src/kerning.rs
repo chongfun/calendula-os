@@ -132,20 +132,21 @@ fn read_kern(kern: Table, glyphs: &Glyphs, out: &mut Adjustments) -> Option<()> 
     }
     let mut table = kern.from(4)?;
     for _ in 0..kern.u16(2)? {
-        let coverage = table.u16(4)?;
-        // Format 0, horizontal.
-        if coverage >> 8 == 0 && coverage & 1 == 1 {
-            for pair in 0..table.size(6)? {
-                let at = 14 + pair * 6;
-                let key = (table.u16(at)?, table.u16(at + 2)?);
-                insert(glyphs, out, key, table.i16(at + 4)?);
-            }
-        }
         let length = table.size(2)?;
         if length < 6 {
             return None;
         }
+        let subtable = Table(table.0.get(..length)?);
         table = table.from(length)?;
+        let coverage = subtable.u16(4)?;
+        // Format 0, horizontal.
+        if coverage >> 8 == 0 && coverage & 1 == 1 {
+            for pair in 0..subtable.size(6)? {
+                let at = 14 + pair * 6;
+                let key = (subtable.u16(at)?, subtable.u16(at + 2)?);
+                insert(glyphs, out, key, subtable.i16(at + 4)?);
+            }
+        }
     }
     Some(())
 }
@@ -157,22 +158,40 @@ fn insert(glyphs: &Glyphs, out: &mut Adjustments, key: (u16, u16), value: i16) {
 }
 
 fn read_gpos(gpos: Table, glyphs: &Glyphs, out: &mut Adjustments) -> Option<()> {
+    const MAX_FEATURE_INDEX_VISITS: usize = 65_536;
     let features = gpos.follow(6)?;
     let lookups = gpos.follow(8)?;
+    let lookup_count = lookups.size(0)?;
+    if lookup_count == 0 {
+        return Some(());
+    }
+    let mut seen_features = std::collections::BTreeSet::new();
     let mut wanted = std::collections::BTreeSet::new();
-    for i in 0..features.size(0)? {
+    let mut visits = 0usize;
+    'features: for i in 0..features.size(0)? {
         let record = 2 + i * 6;
         if features.0.get(record..record + 4)? == b"kern" {
-            let feature = features.follow(record + 4)?;
+            let offset = features.size(record + 4)?;
+            if !seen_features.insert(offset) {
+                continue;
+            }
+            let feature = features.from(offset)?;
             for j in 0..feature.size(2)? {
-                wanted.insert(feature.size(4 + j * 2)?);
+                if visits >= MAX_FEATURE_INDEX_VISITS {
+                    return None;
+                }
+                visits += 1;
+                let index = feature.size(4 + j * 2)?;
+                if index < lookup_count {
+                    wanted.insert(index);
+                    if wanted.len() == lookup_count {
+                        break 'features;
+                    }
+                }
             }
         }
     }
     for index in wanted {
-        if index >= lookups.size(0)? {
-            continue;
-        }
         let lookup = lookups.follow(2 + index * 2)?;
         let kind = lookup.u16(0)?;
         for i in 0..lookup.size(4)? {
@@ -336,6 +355,53 @@ mod tests {
         // classDef2 at 32: format 1, start=2, count=1, class=0xFFFE
         pos.extend_from_slice(&[0, 1, 0, 2, 0, 1, 0xFF, 0xFE]);
         assert_eq!(read_pairs(Table(&pos), &glyphs, &mut out), None);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn kern_subtable_cannot_read_past_declared_length() {
+        let mut glyphs = Glyphs::new();
+        glyphs.insert(1, vec![b'A' as u16]);
+        glyphs.insert(2, vec![b'V' as u16]);
+        let mut out = Adjustments::new();
+
+        // Format-0 subtable declaring length=8 and nPairs=65535 with plenty of trailing padding.
+        let mut kern = vec![0, 0, 0, 1]; // version 0, 1 subtable
+        kern.extend_from_slice(&0u16.to_be_bytes()); // subtable version
+        kern.extend_from_slice(&8u16.to_be_bytes()); // declared length = 8
+        kern.extend_from_slice(&0x0001u16.to_be_bytes()); // format 0, horizontal
+        kern.extend_from_slice(&0xFFFFu16.to_be_bytes()); // nPairs = 65535
+        kern.extend(std::iter::repeat_n(0u8, 128));
+        assert_eq!(read_kern(Table(&kern), &glyphs, &mut out), None);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn gpos_repeated_feature_offsets_are_deduplicated() {
+        let mut glyphs = Glyphs::new();
+        glyphs.insert(1, vec![b'A' as u16]);
+        glyphs.insert(2, vec![b'V' as u16]);
+        let mut out = Adjustments::new();
+
+        // Minimal GPOS header (10 bytes): featureList at 10, lookupList after featureList.
+        let repeats: u16 = 2000;
+        let feature_list_len = 2 + usize::from(repeats) * 6;
+        let lookup_list_at = 10 + feature_list_len;
+        let mut gpos = Vec::new();
+        gpos.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // version 1.0
+        gpos.extend_from_slice(&0u16.to_be_bytes()); // scriptList
+        gpos.extend_from_slice(&10u16.to_be_bytes()); // featureList offset
+        gpos.extend_from_slice(&(lookup_list_at as u16).to_be_bytes()); // lookupList offset
+        gpos.extend_from_slice(&repeats.to_be_bytes());
+        for _ in 0..repeats {
+            // Each record points back to offset 2 in FeatureList ("rn" = 0x726e lookupCount).
+            gpos.extend_from_slice(b"kern\x00\x02");
+        }
+        // LookupList with 1 empty lookup (count = 1, offset = 0xFFFF -> out of bounds).
+        gpos.extend_from_slice(&1u16.to_be_bytes());
+        gpos.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        // Calling read_gpos must deduplicate offset 2 and return promptly.
+        let _ = read_gpos(Table(&gpos), &glyphs, &mut out);
         assert!(out.is_empty());
     }
 }

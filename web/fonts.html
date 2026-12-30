@@ -115,6 +115,9 @@
   const SAMPLE = "\u201cHow quickly daft jumping zebras vex!\u201d It was 9:45, and the fox " +
     "had 1,206 reasons to go home: a caf\u00e9, na\u00efve hope, and an old letter.";
   const MAX_FONT_BYTES = 32 * 1024 * 1024;
+  const MAX_NAME_BYTES = 63;
+  const NAME_TOO_LONG_MESSAGE = "The name is too long. Use 63 UTF-8 bytes or fewer. " +
+    "Accented letters and some symbols take more than one byte.";
   const CHARACTERS = 1631;
   const FONT_ERRORS = {
     1: "This file is damaged, or it is not a TTF or OTF font.",
@@ -272,7 +275,10 @@
       }
     }
     const room = wasm.x4f_name_buffer_len();
-    const name = new TextEncoder().encode(nameField.value.trim()).subarray(0, room);
+    const name = new TextEncoder().encode(nameField.value.trim());
+    if (name.length > MAX_NAME_BYTES || name.length > room) {
+      throw new Error(NAME_TOO_LONG_MESSAGE);
+    }
     put(wasm.x4f_name_buffer(), wasm, name);
     let answer = wasm.x4f_build_start(name.length);
     const steps = wasm.x4f_build_steps();
@@ -286,7 +292,7 @@
       throw new Error({
         1: "Choose a Regular font first.",
         2: "Type a name first.",
-        3: "The name is too long. Use 63 letters or fewer. Accented letters count twice.",
+        3: NAME_TOO_LONG_MESSAGE,
         4: "The letter " + letter(wasm.x4f_problem()) + " is too large for the reader.",
       }[answer] || "The converter stopped with an unexpected error.");
     }
