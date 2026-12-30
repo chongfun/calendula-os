@@ -102,10 +102,11 @@ Produces local images in `target/release-images/`:
 
 Tagged GitHub releases publish only the public app/SD assets:
 `firmware-x4.bin`, `firmware-x3.bin`, `firmware-x4-pro.bin`, `update.bin`,
-`update-x3.bin`, `update-x4-pro.bin`, `FWUPDATE.BIN`, `FWUPDX3.BIN`, and
-`FWUPDX4P.BIN`. `firmware-x4.bin` is the release-time name for the default X4
-`target/release-images/firmware.bin`; `FWUPDATE.BIN` is the same X4 app image
-under Calendula's in-app updater trigger name.
+`update-x3.bin`, `update-x4-pro.bin`, `FWUPDATE.BIN`, `FWUPDX3.BIN`,
+`FWUPDX4P.BIN`, `firmware-sticky.bin`, and `FWUPDSTK.BIN`. `firmware-x4.bin` is
+the release-time name for the default X4 `target/release-images/firmware.bin`;
+`FWUPDATE.BIN` is the same X4 app image under Calendula's in-app updater trigger
+name.
 
 > [!CAUTION]
 > Never put `full-flash*.bin` on an SD card and never write it to `0x10000`. The
@@ -214,11 +215,12 @@ esptool --chip esp32s3 write-flash --flash-mode dio --flash-size 16MB 0x10000 ta
 ```
 
 The web flasher writes the same release image to the same offset from
-`manifest-x4-pro.json`, the page's one ESP32-S3 manifest. It refuses a manifest
-with no build for the chip it finds, so it will not write the X4 or X3 image to
-an X4 Pro, or the X4 Pro image to an X4 or X3. `tools/verify_web_flasher.sh`
-checks that each manifest names its board's chip and image before a Pages
-deploy.
+`manifest-x4-pro.json`. It refuses a manifest with no build for the chip it
+finds, so it will not write the X4 or X3 image to an X4 Pro, or the X4 Pro image
+to an X4 or X3. The Sticky has the X4 Pro's chip, so for those two the page has
+the browser list only ports with the chosen board's USB vendor.
+`tools/verify_web_flasher.sh` checks each manifest's chip, images and offsets,
+and that port filter, before a Pages deploy.
 
 Both write `app0` (`0x10000`). If the unit was previously booted into a non-Calendula
 firmware in `app1`, erase `otadata` (`esptool --chip esp32s3 erase-region 0xe000 0x2000`)
@@ -244,6 +246,14 @@ tools/build-release.sh sticky      # firmware-sticky.bin and FWUPDSTK.BIN
 esptool --chip esp32s3 write-flash --flash-mode dio --flash-size 32MB 0x90000 target/release-images/firmware-sticky.bin
 esptool --chip esp32s3 erase-region 0x86000 0x2000
 ```
+
+The [web flasher](https://chongfun.github.io/calendula-os/) does the same two
+writes from `manifest-sticky.json`: the release image to `0x90000`, then
+`otadata-blank.bin`, 8 KB of `0xFF`, to `0x86000`. It runs at 115200 baud, so
+expect about four minutes. It has not been run on a Sticky yet.
+
+Do not write another board's image to a Sticky. An X4 Pro image goes to `0x10000`,
+which on a Sticky is the stock `nvs`.
 
 With `otadata` erased the bootloader starts `app0`. That replaces the stock
 firmware in `app0`. To keep it, write the image to `0x690000` and select `app1` in

@@ -3,10 +3,10 @@ set -euo pipefail
 
 site_dir=${1:?usage: tools/verify_web_flasher.sh SITE_DIR [--safety-only]}
 
-# Safety contract: these are app-only manifests (one part at the app offset),
-# so the installer must never be able to erase the whole chip — that would
-# wipe the bootloader and partition table with nothing in the manifest to
-# restore them, leaving the device unbootable until a USB reflash.
+# Safety contract: these manifests write the app slot, plus a blank otadata on
+# the Sticky. The installer must never be able to erase the whole chip. Nothing
+# in a manifest restores the bootloader and partition table, so the device
+# could not boot until a USB reflash.
 python3 - "$site_dir" <<'PY'
 import copy
 import hashlib
@@ -30,21 +30,35 @@ ERASE_GATE = (
     ".every((t=>e.parts.some((e=>e.offset===t))))))?"
 )
 
-# The page serves two chip families. The installer refuses a manifest with no
-# build for the connected chip, so each manifest must name its own board's
-# chip and image and nothing else. A new board needs an entry here.
+# Each manifest names its own board's chip, and exactly that board's parts at
+# the offsets in its partition table. A new board needs an entry here. The app
+# comes before the blank otadata, so an install that stops partway leaves the
+# old slot selection alone.
 BOARDS = {
-    "manifest-x4.json": ("ESP32-C3", "firmware-x4.bin"),
-    "manifest-x3.json": ("ESP32-C3", "firmware-x3.bin"),
-    "manifest-x4-pro.json": ("ESP32-S3", "firmware-x4-pro.bin"),
+    "manifest-x4.json": ("ESP32-C3", [("firmware-x4.bin", 0x10000)]),
+    "manifest-x3.json": ("ESP32-C3", [("firmware-x3.bin", 0x10000)]),
+    "manifest-x4-pro.json": ("ESP32-S3", [("firmware-x4-pro.bin", 0x10000)]),
+    "manifest-sticky.json": (
+        "ESP32-S3",
+        [("firmware-sticky.bin", 0x90000), ("otadata-blank.bin", 0x86000)],
+    ),
 }
+
+# The X4 Pro and the Sticky are both an ESP32-S3 with different flash layouts,
+# so the installer's chip check cannot keep their images apart. The page lets
+# the browser offer only ports with the chosen board's USB vendor: Espressif's
+# own port on the X4 Pro, a WCH serial bridge on the Sticky.
+PORT_FILTER = (
+    'const USB_VENDOR={"x4-pro":0x303a, sticky:0x1a86};',
+    "navigator.serial.requestPort=options=>askForPort(options||portFilter());",
+)
 
 
 def check_manifest(name, manifest):
     board = BOARDS.get(pathlib.Path(name).name)
     if board is None:
         raise SystemExit(f"{name}: no chip and image declared for this manifest")
-    chip, image = board
+    chip, expected = board
     if manifest.get("new_install_prompt_erase") is not False:
         raise SystemExit(f"{name}: app-only installs must not prompt for erase")
     if manifest.get("full_erase_allowed") is not False:
@@ -54,12 +68,25 @@ def check_manifest(name, manifest):
         raise SystemExit(f"{name}: no firmware builds")
     for build in builds:
         parts = build.get("parts") or []
-        if not parts or any(part.get("offset") != 0x10000 for part in parts):
-            raise SystemExit(f"{name}: app-only parts must all target 0x10000")
         if build.get("chipFamily") != chip:
             raise SystemExit(f"{name}: every build must be for {chip}")
-        if [part.get("path") for part in parts] != [image]:
-            raise SystemExit(f"{name}: the one part must be {image}")
+        if [(part.get("path"), part.get("offset")) for part in parts] != expected:
+            wanted = ", ".join(f"{path} at {offset:#x}" for path, offset in expected)
+            raise SystemExit(f"{name}: the parts must be exactly {wanted}")
+
+
+def check_blank_otadata(name, data):
+    # Exactly the partition's two sectors, as erased flash. A longer file would
+    # run into the partition after it.
+    if data != b"\xff" * 0x2000:
+        raise SystemExit(f"{name}: must be 0x2000 bytes of 0xFF")
+
+
+def check_port_filter(name, page):
+    if any(page.count(line) != 1 for line in PORT_FILTER):
+        raise SystemExit(
+            f"{name}: the installer must offer only ports of the chosen S3 board"
+        )
 
 
 def check_dialog(name, dialog):
@@ -111,12 +138,19 @@ def check_dialog_hash(name, data):
         )
 
 
-manifests = sorted(site.glob("manifest-x*.json"))
+manifests = sorted(site.glob("manifest-*.json"))
 missing = sorted(set(BOARDS) - {path.name for path in manifests})
 if missing:
     raise SystemExit(f"{site}: flasher manifests missing: {', '.join(missing)}")
 for manifest_path in manifests:
     check_manifest(manifest_path, json.loads(manifest_path.read_text()))
+
+blank_path = site / "otadata-blank.bin"
+blank = blank_path.read_bytes()
+check_blank_otadata(blank_path, blank)
+page_path = site / "index.html"
+page = page_path.read_text(encoding="utf-8")
+check_port_filter(page_path, page)
 
 dialog_path = site / "vendor/esp-web-tools/web/install-dialog-C5LjR_e6.js"
 dialog_bytes = dialog_path.read_bytes()
@@ -189,8 +223,28 @@ expect_rejection(
     dialog_bytes + b" ",
 )
 
+expect_rejection(
+    "blank otadata grown past its partition",
+    check_blank_otadata,
+    blank_path,
+    blank + b"\xff" * 0x1000,
+)
+expect_rejection(
+    "blank otadata holding a slot entry",
+    check_blank_otadata,
+    blank_path,
+    b"\x01" + blank[1:],
+)
+for line in PORT_FILTER:
+    expect_rejection(
+        "port filter dropped from the page",
+        check_port_filter,
+        page_path,
+        page.replace(line, ""),
+    )
+
 CHIPS = sorted({chip for chip, _ in BOARDS.values()})
-IMAGES = sorted({image for _, image in BOARDS.values()})
+IMAGES = sorted({parts[0][0] for _, parts in BOARDS.values()})
 
 
 def other(value, choices):
@@ -210,6 +264,12 @@ for label, mutate in (
     (
         "part moved off the app offset",
         lambda m: m["builds"][0]["parts"][0].update(offset=0),
+    ),
+    (
+        "part added at the partition table",
+        lambda m: m["builds"][0]["parts"].append(
+            dict(path="otadata-blank.bin", offset=0x8000)
+        ),
     ),
     (
         "image swapped for another board's",
@@ -250,7 +310,7 @@ if [[ ${2:-} == --safety-only ]]; then
   exit 0
 fi
 
-for manifest in "$site_dir"/manifest-x*.json; do
+for manifest in "$site_dir"/manifest-*.json; do
   while IFS= read -r path; do
     case "$path" in
       http://*|https://*|/*)
@@ -274,9 +334,12 @@ import sys
 
 CHIP_IDS = {"ESP32-C3": 5, "ESP32-S3": 9}
 site = pathlib.Path(sys.argv[1])
-for manifest_path in sorted(site.glob("manifest-x*.json")):
+for manifest_path in sorted(site.glob("manifest-*.json")):
     for build in json.loads(manifest_path.read_text())["builds"]:
         for part in build["parts"]:
+            # Not an app image. Its bytes are checked above.
+            if part["path"] == "otadata-blank.bin":
+                continue
             header = (site / part["path"]).read_bytes()[:14]
             if len(header) < 14 or header[0] != 0xE9:
                 raise SystemExit(f"{part['path']}: not an ESP app image")

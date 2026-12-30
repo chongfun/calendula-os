@@ -111,6 +111,11 @@ jobs:
             patterns+=(--pattern firmware-x4-pro.bin --pattern FWUPDX4P.BIN)
             required+=(firmware-x4-pro.bin FWUPDX4P.BIN)
           fi
+          # The same for the Sticky, which v0.13.0 and earlier did not ship.
+          if [ -f web/manifest-sticky.json ]; then
+            patterns+=(--pattern firmware-sticky.bin --pattern FWUPDSTK.BIN)
+            required+=(firmware-sticky.bin FWUPDSTK.BIN)
+          fi
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
             "${patterns[@]}" --dir _site
           # Patterns are alternatives: the download succeeds even when one

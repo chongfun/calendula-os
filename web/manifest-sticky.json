@@ -1,0 +1,21 @@
+{
+  "name": "CalendulaOS Sticky",
+  "version": "latest",
+  "new_install_prompt_erase": false,
+  "full_erase_allowed": false,
+  "builds": [
+    {
+      "chipFamily": "ESP32-S3",
+      "parts": [
+        {
+          "path": "firmware-sticky.bin",
+          "offset": 589824
+        },
+        {
+          "path": "otadata-blank.bin",
+          "offset": 548864
+        }
+      ]
+    }
+  ]
+}

@@ -140,9 +140,11 @@ lists what the latest release does.
   shipped with USB flashing disabled in eFuse, or an in-app update from the card
 - **Two ways in on the X4 Pro**: the web flasher or esptool over USB, or an
   in-app update from the card (`FWUPDX4P.BIN`)
+- **Two ways in on the reTerminal Sticky**: the web flasher or esptool over USB,
+  or an in-app update from the card (`FWUPDSTK.BIN`)
 - **A recovery anchor**: updates install to the far OTA slot and slot 0 stays
   pinned as the anchor, so holding **Back + Up** at reset boots back into it
-  (**Right + Power** on the X4 Pro)
+  (**Right + Power** on the X4 Pro, **Down + OK** on the Sticky)
 - **A wrong-board guard** — the X3 and X4 are the same chip, so flashing one
   board's image onto the other used to boot into a blank or scrambled screen
   with no explanation. The device now detects the board at startup, stops, and
@@ -298,7 +300,7 @@ On the X4 Pro, build with `tools/build-release.sh x4-pro` and write
 `tools/cargo-c3.sh run -p fw-c3 --release` flashes over USB. Tagged releases publish app and SD
 images for units without a toolchain or with USB disabled, and the
 [web flasher](https://chongfun.github.io/calendula-os/) installs them on all
-three boards;
+four boards;
 [docs/FLASHING.md](docs/FLASHING.md) covers every path.
 
 ## Documentation

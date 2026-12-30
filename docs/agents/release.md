@@ -1,11 +1,11 @@
 # Cutting a release
 
 Releases are tag-triggered and CI-built. A `v*` tag push runs
-`.github/workflows/release.yml`, which builds the X4, X3, and X4 Pro boards,
-**creates the GitHub release itself**, uploads nine assets
+`.github/workflows/release.yml`, which builds the X4, X3, X4 Pro, and Sticky boards,
+**creates the GitHub release itself**, uploads eleven assets
 (`firmware-x4.bin`, `firmware-x3.bin`, `firmware-x4-pro.bin`, `update.bin`,
 `update-x3.bin`, `update-x4-pro.bin`, `FWUPDATE.BIN`, `FWUPDX3.BIN`,
-`FWUPDX4P.BIN`), and then
+`FWUPDX4P.BIN`, `firmware-sticky.bin`, `FWUPDSTK.BIN`), and then
 dispatches the Pages
 deploy. The Pages build downloads the firmware of the release the site's
 Version label names, not whichever release is Latest. A push that changes the
@@ -36,8 +36,8 @@ fails Pages with "release not found". An empty release fails either way.
    missing.
 2. Run `tools/prepare-release.sh <version>` (e.g. `0.5.0`). It syncs
    `fw-c3/Cargo.toml` and `fw-s3/Cargo.toml`, refreshes `Cargo.lock` and
-   `fw-s3/Cargo.lock`, builds all three boards (X4, X3, and X4 Pro), measures the
-   real size, updates the site's Version/Size/release-notes labels, and
+   `fw-s3/Cargo.lock`, builds all four boards (X4, X3, X4 Pro, and Sticky), measures the
+   real sizes, updates the site's Version/Size/release-notes labels, and
    verifies the descriptor stamps in the built ELF. It changes files only —
    no commit, no push, no tag.
 3. Review the diff, commit as `Prepare v<version> release`. **Stop here and
@@ -55,14 +55,14 @@ blocks Pages. If notes beyond the workflow's generic line are wanted, add them
 ## Verify after CI finishes
 
 ```sh
-# all five assets present, with sizes
+# all eleven assets present, with sizes
 gh release view v<version> --json assets -q '.assets[] | .name + " " + (.size|tostring) + "B"'
 
 # the published binaries really carry the stamps -- descriptor fields read out
 # and compared exactly, the way prepare-release.sh checks the images it builds.
 # A `strings | grep` over the whole binary is not equivalent: the superseded
 # `CalendulaOS X4 u1 (MarigoldOS)` contains a substring that any loose identity
-# pattern accepts, so a stale artifact would pass. Both boards are checked, and
+# pattern accepts, so a stale artifact would pass. Every board is checked, and
 # every mismatch exits non-zero -- this is meant to be chained, not eyeballed.
 # The tag is named explicitly rather than using `latest`, which moves. Both
 # sides of the comparison come from `v<version>`: the expected identity is read
@@ -90,7 +90,7 @@ check_asset() { # <asset> <identity const>
     echo "error: $1 carries identity '$id', expected '$want'" >&2; return 1; }
   echo "==> $1: v$ver, $id"
 }
-check_asset firmware-x4.bin IDENTITY_X4 && check_asset firmware-x3.bin IDENTITY_X3 && check_asset firmware-x4-pro.bin IDENTITY_X4_PRO
+check_asset firmware-x4.bin IDENTITY_X4 && check_asset firmware-x3.bin IDENTITY_X3 && check_asset firmware-x4-pro.bin IDENTITY_X4_PRO && check_asset firmware-sticky.bin IDENTITY_STICKY
 
 # Pages deployed and serves the firmware it embedded
 curl -sI https://chongfun.github.io/calendula-os/firmware-x4.bin | grep -i "HTTP/\|content-length"
