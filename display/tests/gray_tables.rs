@@ -1,6 +1,4 @@
-//! The gray faces against the 1-bit faces they are drawn in place of. A
-//! `one-bit` build has neither the faces nor the layer they are drawn on.
-#![cfg(not(feature = "one-bit"))]
+//! The gray faces against the 1-bit faces they are drawn in place of.
 
 use display::fb::{FbFrame, Framebuffer};
 use display::font::{family_weighted, BitmapFont, FontFamily, FontSize, FontStyle, FontWeight};

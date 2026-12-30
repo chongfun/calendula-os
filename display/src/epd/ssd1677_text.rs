@@ -158,7 +158,7 @@ pub fn fill_rows_leaving_gray(
     }
 }
 
-#[cfg(all(test, not(any(feature = "device-x3", feature = "one-bit"))))]
+#[cfg(all(test, not(feature = "device-x3")))]
 mod tests {
     use super::*;
     use std::boxed::Box;

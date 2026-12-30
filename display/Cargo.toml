@@ -15,9 +15,6 @@ device-x3 = []
 # Compile a generated custom typeface into firmware. Requires
 # display/src/custom_generated.rs, produced by tools/font_pack_to_rust.py.
 builtin-custom-font = []
-# Leave out the gray layer of a frame and the gray font tables (1.6 MB), for a
-# board whose panel shows no gray. The ESP32-C3 boards never have them.
-one-bit = []
 
 [dependencies]
 embedded-graphics-core = "0.4.0"

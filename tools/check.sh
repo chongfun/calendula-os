@@ -159,8 +159,6 @@ case "$COMMAND" in
         echo "Running host clippy (touch-ui)..."
         cargo clippy -p app-core -p ui -p fw-common -p storage \
             --features touch-ui,storage/outline-fonts --target "$HOST_TARGET" --all-targets -- -D warnings
-        echo "Running host clippy (one-bit display)..."
-        cargo clippy -p display --features one-bit --target "$HOST_TARGET" --all-targets -- -D warnings
         echo "Running host clippy (device-x3)..."
         cargo clippy -p display -p ui -p storage -p reader-cache \
             --features device-x3 --target "$HOST_TARGET" --all-targets -- -D warnings
@@ -223,8 +221,6 @@ case "$COMMAND" in
         if [ "$FEATURE_SET" != touch-ui ]; then
             echo "Running host tests..."
             cargo test --target "$HOST_TARGET"
-            echo "Running host tests (one-bit display)..."
-            cargo test -p display --features one-bit --target "$HOST_TARGET"
         fi
         if [ "$FEATURE_SET" != default ]; then
             echo "Running host tests (touch-ui)..."
