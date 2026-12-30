@@ -56,8 +56,10 @@ pub fn icon_for_label(label: &str) -> &'static Icon {
     match label {
         "home" => &HOME,
         "up" => &UP,
-        "library" | "contents" => &LIST,
+        "library" => &SHELF,
+        "contents" => &LIST,
         "continue" | "open" => &BOOK,
+        "to book" => &RETURN,
         "wireless" => &WIFI,
         "settings" => &TUNE,
         "previous" => &CHEVRON_LEFT,
@@ -154,6 +156,64 @@ static LIST: Icon = icon([
     "   ##    ############   ",
     "                        ",
     "                        ",
+    "                        ",
+    "                        ",
+    "                        ",
+]);
+
+/// Library: spines standing on a shelf, the last one leaning.
+#[rustfmt::skip]
+static SHELF: Icon = icon([
+    "                        ",
+    "                        ",
+    "       ###              ",
+    "       ###              ",
+    "  ###  ###              ",
+    "  ###  ###  ### ###     ",
+    "  ###  ###  ### ###     ",
+    "  ###  ###  ###  ###    ",
+    "  ###  ###  ###  ###    ",
+    "  ###  ###  ###  ###    ",
+    "  ###  ###  ###   ###   ",
+    "  ###  ###  ###   ###   ",
+    "  ###  ###  ###   ###   ",
+    "  ###  ###  ###   ###   ",
+    "  ###  ###  ###    ###  ",
+    "  ###  ###  ###    ###  ",
+    "  ###  ###  ###    ###  ",
+    "  ###  ###  ###     ### ",
+    "  ###  ###  ###     ### ",
+    "                        ",
+    " ###################### ",
+    " ###################### ",
+    "                        ",
+    "                        ",
+]);
+
+/// To book: an arrow that turns back, the way out to the page being read.
+#[rustfmt::skip]
+static RETURN: Icon = icon([
+    "                        ",
+    "                        ",
+    "                        ",
+    "       ##               ",
+    "      ###               ",
+    "     ###                ",
+    "    ###                 ",
+    "   ##############       ",
+    "  #################     ",
+    "   #################    ",
+    "    ###          ####   ",
+    "     ###          ####  ",
+    "      ###          ###  ",
+    "       ##          ###  ",
+    "                   ###  ",
+    "                   ###  ",
+    "                  ####  ",
+    "                 ####   ",
+    "       #############    ",
+    "       ############     ",
+    "       ##########       ",
     "                        ",
     "                        ",
     "                        ",
@@ -539,10 +599,24 @@ mod tests {
         for label in [
             "again", "cancel", "change", "close", "connect", "contents", "continue", "done",
             "forget", "home", "hotspot", "library", "next", "open", "previous", "select", "set up",
-            "settings", "up", "wireless",
+            "settings", "to book", "up", "wireless",
         ] {
             assert!(!core::ptr::eq(icon_for_label(label), &HELP), "{label}");
         }
         assert!(core::ptr::eq(icon_for_label("up"), &UP));
+    }
+
+    /// Keys that share a strip must not share a picture.
+    #[test]
+    fn keys_drawn_side_by_side_look_different() {
+        for (one, other) in [
+            ("to book", "open"),
+            ("library", "contents"),
+            ("library", "continue"),
+            ("home", "contents"),
+        ] {
+            let (one, other) = (icon_for_label(one), icon_for_label(other));
+            assert!(!core::ptr::eq(one, other));
+        }
     }
 }

@@ -1,0 +1,42 @@
+# With the Key sheet setting off, Back and Confirm act on the first press of
+# a portrait reading page. The setting is the last Settings row, so Previous
+# from the first row wraps onto it. Portrait is the boot hold.
+
+[[steps]]
+library = "Scanned"
+count = 1
+
+# Home's Next key opens Settings.
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Previous"
+
+# Turn the key sheet off, then go back Home.
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+button = "Back"
+
+# Open the first SD book and let it load.
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+library = "Loaded"
+book_id = 2
+pages = 3
+chapters = 1
+
+# One press of Confirm opens Contents, with no sheet first.
+[[steps]]
+button = "Confirm"
+
+[expect]
+view = "Chapters"
+orientation = "portrait-left"
+key_sheet = false
+reading_sheet = false
+book_id = 2

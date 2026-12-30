@@ -91,7 +91,7 @@ pub fn render_reading_sheet_overlay(
     crate::render::render_reading_sheet(
         fb,
         ui_orientation(request.orientation),
-        request.front_buttons == FrontButtons::PagesLeft,
+        request.front_keys.front_buttons() == FrontButtons::PagesLeft,
         reading_sheet_status(request, chapter_title),
     );
 }
@@ -143,7 +143,7 @@ pub fn populate_reading_hit_map(request: RenderRequest, hit_map: &mut crate::hit
     if request.reading_overlay.is_bezel_sheet() && app_core::is_portrait(request.orientation) {
         crate::render::populate_reading_sheet_hit_map(
             ui_orientation(request.orientation),
-            request.front_buttons == FrontButtons::PagesLeft,
+            request.front_keys.front_buttons() == FrontButtons::PagesLeft,
             hit_map,
         );
         return;
@@ -298,7 +298,7 @@ fn render_reading_overlay_with_model_inner(
         crate::render::render_reading_sheet_with_hit_map(
             fb,
             ui_orientation(request.orientation),
-            request.front_buttons == FrontButtons::PagesLeft,
+            request.front_keys.front_buttons() == FrontButtons::PagesLeft,
             status,
             hit_map,
         );
@@ -306,7 +306,7 @@ fn render_reading_overlay_with_model_inner(
         crate::render::render_reading_sheet(
             fb,
             ui_orientation(request.orientation),
-            request.front_buttons == FrontButtons::PagesLeft,
+            request.front_keys.front_buttons() == FrontButtons::PagesLeft,
             status,
         );
     }
@@ -322,7 +322,7 @@ pub fn rescan_plate_hit_map(request: RenderRequest, hit_map: &mut crate::hit_map
     }
     let orientation = ui_orientation(request.orientation);
     let mut layout = crate::render::ShellLayout::for_orientation(orientation);
-    layout.pages_left = request.front_buttons == FrontButtons::PagesLeft;
+    layout.pages_left = request.front_keys.front_buttons() == FrontButtons::PagesLeft;
     hit_map.reset(
         request.orientation,
         AppView::Library,
@@ -416,7 +416,8 @@ fn render_request_inner(
     let shell = UiShell {
         view: ui_view(request.view),
         orientation: ui_orientation(request.orientation),
-        front_pages_left: request.front_buttons == FrontButtons::PagesLeft,
+        front_pages_left: request.front_keys.front_buttons() == FrontButtons::PagesLeft,
+        key_sheet: request.front_keys.reading_keys() == app_core::ReadingKeys::Sheet,
         refresh_policy: ui_refresh_policy(request.refresh_policy),
         font_size: request.font_size,
         line_spacing: request.line_spacing,
@@ -457,8 +458,7 @@ fn render_request_inner(
         library_rescan_percent: request.footer_percent,
         #[cfg(feature = "touch-ui")]
         input_model: request.input_model,
-        #[cfg(feature = "touch-ui")]
-        touch_return_origin: request.touch_return_origin,
+        return_origin: request.return_origin,
         #[cfg(feature = "touch-ui")]
         touch_home_continue: request.touch_home_continue,
         #[cfg(feature = "touch-ui")]

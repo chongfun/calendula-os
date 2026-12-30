@@ -3569,7 +3569,8 @@ pub fn handle_storage_command(
             }
             StorageCommand::ChooseLibraryRow { request_id, .. }
             | StorageCommand::LeaveLibraryFolder { request_id, .. }
-            | StorageCommand::AdoptTitleIndex { request_id, .. } => {
+            | StorageCommand::AdoptTitleIndex { request_id, .. }
+            | StorageCommand::ShowBookFolder { request_id } => {
                 host.send_required(&LibraryEvent::RowFailed { request_id });
             }
             StorageCommand::ClearBookCache { request_id, .. } => {
@@ -5152,6 +5153,23 @@ pub fn handle_storage_command(
                     });
                     request_stale_catalog_refresh(host, sd_library);
                 }
+                None => host.send_required(&LibraryEvent::RowFailed { request_id }),
+            }
+        }
+        StorageCommand::ShowBookFolder { request_id } => {
+            match crate::library_sd::show_loaded_book_folder(card, sd_library, portrait) {
+                Some(listing) => {
+                    host.send_required(&LibraryEvent::FolderListed {
+                        request_id: Some(request_id),
+                        browse_epoch: sd_library.browse_epoch(),
+                        depth: listing.depth,
+                        count: listing.count,
+                        books: listing.books,
+                        selection: listing.selection,
+                    });
+                    request_stale_catalog_refresh(host, sd_library);
+                }
+                // Nothing moved, so the Library shows the folder it was in.
                 None => host.send_required(&LibraryEvent::RowFailed { request_id }),
             }
         }

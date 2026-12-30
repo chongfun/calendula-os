@@ -1237,7 +1237,7 @@ Under `touch-ui`, `app-core` also carries `UiInputModel::{BezelKeys, TouchFirst}
 (keeping C3 builds on `BezelKeys` with `RenderRequest` at 120 bytes after
 adding `margins` and `font_pack`; `touch-ui` builds pack `input_model`,
 `touch_viewport_start`, and five single-byte shell metadata fields
-`touch_return_origin`, `touch_home_continue`, `custom_font_available`,
+`return_origin`, `touch_home_continue`, `custom_font_available`,
 `touch_library_in_folder`, and `touch_reading_hub` (`TouchReadingHubCaps`)
 inside existing struct padding so `RenderRequest` stays 128 bytes and
 `LibraryEvent` carries `place_pending: bool`, `jump_landing`, and
@@ -3455,7 +3455,8 @@ The firmware now has the e-reader surfaces as explicit app state:
   layout, `Images` (`display` / `placeholder` / `suppress`), and `Margins`
   (`narrow` / `book` / `wide`, bits `3..=4` of `AppStateRecord` byte `31`),
   plus board-gated frontlight brightness and warmth on X4 Pro (`12` total rows
-  on X4 Pro, `10` on X4/X3). Portrait shows all rows and omits the position
+  on X4 Pro). The X4 and X3 end the list with `Key sheet` (`on` / `off`),
+  which makes `11` rows there. Portrait shows all rows and omits the position
   indicator; landscape scrolls an eight-row window and shows the selected
   row position (`– n of m –`) in the footer whenever more rows exist than fit.
   In portrait `BezelKeys` mode, the space between the
@@ -3464,7 +3465,7 @@ The firmware now has the e-reader surfaces as explicit app state:
   (drawing SD `CUSTOM.FNT` when selected and falling back to built-in faces
   if the pack cannot produce a bounded, nonblank preview with nonoverlapping
   lines, without opening the active book). The rows use a 40-pixel step to
-  preserve space for this preview with the additional Margins row.
+  preserve space for this preview with the Margins and Key sheet rows.
   The orientation row offers three of the four holds; the buttons-above
   portrait variant stays in the enum for the persistence format only.
   Under `BezelKeys` the front Previous and Next keys move between rows and
@@ -3486,7 +3487,12 @@ before it if necessary. The displayed page stays fixed while the cursor
 moves within it. Collapsing the branch restores the aligned boundaries. A short navigation press moves one row and wraps at the
 ends.
 A held navigation key moves one screen per repeat, keeping the cursor row
-when it fits and stopping at the terminal page. Repeat ticks that arrive
+when it fits and stopping at the terminal page. A held key that changes the
+screen stops there: `ReaderState::held_key_spent` names it and drops its later repeats,
+because the same key can mean something else on the screen it opened. Home's
+Wireless key, for one, is the Wireless screen's forget key. A press that starts a
+Library move spends its key the same way, since storage's answer can open a book.
+Repeat ticks that arrive
 during a list repaint are dropped so a slow SD read cannot queue extra
 jumps. The SD listing and TOC windows use the same viewport start as the
 renderer. Contents counts visible chapters, including subsections of the
@@ -3520,10 +3526,55 @@ Home draws, and a book whose page count is not known yet shows no rule. Home
 shows a small battery percentage and, once the book is measured, writes the
 progress as a percentage beside its rule.
 
-Portrait `BezelKeys` screens name each key with an icon over its button. A
-short rule above an icon marks the primary key, the one Confirm presses,
-where landscape sets that key's label in bold. Home's four keys are its whole
-menu, so portrait Home also writes each key's name above its icon.
+The `Key sheet` setting (`ReadingKeys`) chooses what Back and Confirm do on a
+portrait reading page. With it on, the default, the first press raises the
+sheet and the second acts. With it off, Back goes Home and Confirm opens
+Contents on the first press, as landscape does under either value, and the
+page shows no sheet and no status line. Page turns are the same both ways.
+The setting is an experiment for comparing the two on a device. It shares
+byte `30` of `AppStateRecord` with the front-button layout as a `FrontKeys`
+value: bit `0` puts the page pair on the left and bit `1` turns the sheet
+off. Firmware from before the setting wrote `0` or `1` there, and reads `2`
+or `3` as no saved choice.
+
+With the sheet up, the front pair stops turning pages and becomes two
+shortcuts. Previous opens Library and Next opens Settings, and the sheet draws
+a shelf and the settings icon over them. The side pair still turns pages and
+dismisses the sheet. Both shortcuts set `ReaderState::page_return`, so Back
+from that Library root or Settings returns to the page in place of Home, the
+strip's first key reads `to book` (a return arrow), and the return sends the
+`OpenBook` of the book in hand that the touch boards' return sends, with
+nothing closed out. `RenderRequest::return_origin` carries the origin on every
+board. A book picked from that Library is an ordinary row open. The flag is
+not part of the open rollback, so a refused return leaves a Settings whose
+Back goes Home.
+
+The sheet's Library opens in the folder that holds the open book, with the
+cursor on its row, wherever browsing was left. The press enters
+`LibraryBrowse::Locating` and sends `StorageCommand::ShowBookFolder`. Storage
+reads the loaded book's place, moves `Browse` there with `Browse::go_to`,
+lists the folder, and answers `FolderListed`. A move that changed folder
+advances the browse epoch, so a row picked from the rows it replaced is
+refused. A folder that will not list
+puts browsing back and answers `RowFailed`, and the Library then shows the
+folder it was in. The app holds the paint for as long as `Locating` lasts, so
+the panel refreshes once. A relist still out when the press arrives is walked
+away from. `library_browse_command_for_transition` sends a command for every
+new request id. Storage answers an adoption with a listing nobody asked for,
+and one that lands during `Locating` brings its rows without ending the wait,
+since `ShowBookFolder` finds the folder from wherever browsing is. Inside a
+folder Back still goes up one level, so the short way back to the page is
+Confirm on the row the cursor starts on.
+
+In Settings the hint line under the heading describes the `Key sheet` row
+while the cursor is on it. Portrait says what the current value does, and
+landscape, which has no sheet, says the row applies to portrait pages.
+
+Portrait `BezelKeys` screens name each key with a bare icon over its button.
+Home's four keys are its whole menu, so portrait Home also writes each key's
+name above its icon, with the primary key's name, the one Confirm presses, in
+bold as landscape sets it. The other portrait screens do not mark a primary
+key.
 
 On the X4, GPIO0 is
 the rough battery source, read through a 2:1 divider assumption. Each sample is

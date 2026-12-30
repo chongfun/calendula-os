@@ -208,6 +208,20 @@ impl Browse {
         true
     }
 
+    /// Go straight to `folder` from wherever browsing was. The trail gets
+    /// the top row for each level, the fallback when a folder left on the
+    /// way back up is no longer found by name.
+    pub fn go_to(&mut self, folder: &LibraryPath) {
+        self.trail.clear();
+        for _ in 0..folder.depth() {
+            let _ = self.trail.push(0);
+        }
+        self.path = folder.clone();
+        self.selection = 0;
+        self.count = 0;
+        self.returning = None;
+    }
+
     /// Go back to the library root, forgetting the trail.
     pub fn reset(&mut self) {
         *self = Self::root();
@@ -268,6 +282,24 @@ mod tests {
     }
 
     const SHELF: [&str; 3] = ["Alice.epub", "History", "Rome.epub"];
+
+    #[test]
+    fn going_straight_to_a_folder_leaves_a_way_back_up() {
+        let mut browse = Browse::root();
+        listed(&mut browse, &SHELF);
+        let folder = LibraryPath::parse("Fiction/Herbert").unwrap();
+        browse.go_to(&folder);
+        assert_eq!(browse.path(), &folder);
+        assert_eq!((browse.selection(), browse.count()), (0, 0));
+
+        // Each level left is named, so its listing lands back on it.
+        assert!(browse.leave());
+        assert_eq!(browse.path().as_str(), "Fiction");
+        assert_eq!(browse.returning(), Some("Herbert"));
+        assert!(browse.leave());
+        assert!(browse.is_root());
+        assert!(!browse.leave());
+    }
 
     #[test]
     fn leaving_returns_to_the_folder_it_came_from() {

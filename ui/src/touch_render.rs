@@ -1078,9 +1078,7 @@ fn library_back_label(shell: &UiShell<'_>, mode: LibraryTouchMode) -> &'static s
         {
             "up"
         }
-        LibraryTouchMode::Live | LibraryTouchMode::HeldBusy => {
-            return_label(shell.touch_return_origin)
-        }
+        LibraryTouchMode::Live | LibraryTouchMode::HeldBusy => return_label(shell.return_origin),
     }
 }
 
@@ -2011,7 +2009,7 @@ fn render_settings(
         layout,
         "Settings",
         shell.battery_percent,
-        (return_label(shell.touch_return_origin), UiAction::Back),
+        (return_label(shell.return_origin), UiAction::Back),
         Some(pages),
         hit_map,
     );
@@ -4698,7 +4696,7 @@ mod tests {
             library_rescanning: false,
             library_rescan_percent: None,
             input_model: UiInputModel::TouchFirst,
-            touch_return_origin: ReturnOrigin::Home,
+            return_origin: ReturnOrigin::Home,
             touch_home_continue: TouchHomeContinue::ResumeBook,
             custom_font_available: false,
             font_pack: 0,
@@ -4708,6 +4706,7 @@ mod tests {
             clock: WallClock::ABSENT,
             clock_draft: None,
             clock_format: ClockFormat::TwentyFourHour,
+            key_sheet: true,
         }
     }
 
@@ -5549,7 +5548,7 @@ mod tests {
                 index: 0,
                 request_id: 1,
             };
-            lib.touch_return_origin = ReturnOrigin::Reading;
+            lib.return_origin = ReturnOrigin::Reading;
             crate::render::render_shell_with_hit_map(&mut fb, &lib, &mut map);
             assert_map_invariants(&map, "Library busy");
             assert_eq!(map.modal, TouchModal::LibraryHeld);

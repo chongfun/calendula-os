@@ -1,0 +1,16 @@
+# The key boards end their Settings list with the Key sheet row. Previous
+# from the first row wraps onto it, and the change key turns the sheet off.
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Previous"
+
+[[steps]]
+button = "Confirm"
+
+[expect]
+view = "Settings"
+selection = 10
+key_sheet = false
