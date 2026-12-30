@@ -71,14 +71,21 @@ pub extern "C" fn x4f_font_buffer(len: usize) -> *mut u8 {
 #[no_mangle]
 pub extern "C" fn x4f_font_set(style: usize) -> u32 {
     with(|studio| {
+        studio.build = None;
+        studio.pack = None;
         let file = std::mem::take(&mut studio.file);
-        match (studio.sources.get_mut(style), Source::new(file)) {
-            (Some(slot), Ok(source)) => {
+        let Some(slot) = studio.sources.get_mut(style) else {
+            return pack::FontError::Damaged as u32;
+        };
+        match Source::new(file) {
+            Ok(source) => {
                 *slot = Some(source);
                 0
             }
-            (_, Err(error)) => error as u32,
-            (None, _) => pack::FontError::Damaged as u32,
+            Err(error) => {
+                *slot = None;
+                error as u32
+            }
         }
     })
 }
@@ -86,6 +93,8 @@ pub extern "C" fn x4f_font_set(style: usize) -> u32 {
 #[no_mangle]
 pub extern "C" fn x4f_font_clear(style: usize) {
     with(|studio| {
+        studio.build = None;
+        studio.pack = None;
         if let Some(slot) = studio.sources.get_mut(style) {
             *slot = None;
         }

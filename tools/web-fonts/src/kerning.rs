@@ -262,13 +262,13 @@ fn coverage_index(coverage: Table, glyph: u16) -> Option<usize> {
     if format != 2 {
         return None;
     }
-    let mut before = 0;
+    let mut before: usize = 0;
     for i in 0..count {
         let (first, last) = (coverage.u16(4 + i * 6)?, coverage.u16(6 + i * 6)?);
         if (first..=last).contains(&glyph) {
-            return Some(before + usize::from(glyph - first));
+            return before.checked_add(usize::from(glyph - first));
         }
-        before += usize::from(last.checked_sub(first)?) + 1;
+        before = before.checked_add(usize::from(last.checked_sub(first)?) + 1)?;
     }
     None
 }

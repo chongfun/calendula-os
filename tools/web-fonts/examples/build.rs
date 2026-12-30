@@ -13,9 +13,24 @@ use x4_web_fonts::pack::{build, codepoints, Source, Sources};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let usage = || {
+        eprintln!(
+            "usage:\n  build OUT.FNT Regular.ttf [Italic.ttf Bold.ttf BoldItalic.ttf]\n  build --compare TOOL.FNT OUT.FNT"
+        );
+        std::process::exit(2);
+    };
     let read = |path: &String| std::fs::read(path).unwrap_or_else(|err| panic!("{path}: {err}"));
+    if args.is_empty() {
+        usage();
+    }
     if args[0] == "--compare" {
+        if args.len() != 3 {
+            usage();
+        }
         return compare(&read(&args[1]), &read(&args[2]));
+    }
+    if args.len() < 2 {
+        usage();
     }
     let mut sources = Sources::default();
     for (slot, path) in sources.iter_mut().zip(&args[1..]) {

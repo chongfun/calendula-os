@@ -33,6 +33,7 @@ pub struct Bounds {
 pub struct Raster {
     bounds: Bounds,
     width: usize,
+    height: usize,
     cells: Vec<Cell>,
     start: Spot,
     at: Spot,
@@ -41,11 +42,12 @@ pub struct Raster {
 impl Raster {
     /// `bounds` has to hold the whole outline. Ink outside it is dropped.
     pub fn new(bounds: Bounds) -> Self {
-        let width = (bounds.x1 - bounds.x0).max(0) as usize;
-        let height = (bounds.y1 - bounds.y0).max(0) as usize;
+        let width = bounds.x1.saturating_sub(bounds.x0).max(0) as usize;
+        let height = bounds.y1.saturating_sub(bounds.y0).max(0) as usize;
         Self {
             bounds,
             width,
+            height,
             cells: vec![Cell::default(); width * height],
             start: Spot::default(),
             at: Spot::default(),
@@ -75,7 +77,7 @@ impl Raster {
     fn stretch(&mut self, cell: (i64, i64), from: (i64, i64), to: (i64, i64)) {
         let column = cell.0 - i64::from(self.bounds.x0);
         let row = cell.1 - i64::from(self.bounds.y0);
-        if column < 0 || row < 0 || column >= self.width as i64 {
+        if column < 0 || row < 0 || column >= self.width as i64 || row >= self.height as i64 {
             return;
         }
         if let Some(cell) = self
@@ -91,6 +93,11 @@ impl Raster {
         let from = std::mem::replace(&mut self.at, to);
         let (dx, dy) = (to.x - from.x, to.y - from.y);
         if dy == 0 {
+            return;
+        }
+        let min_y = i64::from(self.bounds.y0) * ONE;
+        let max_y = i64::from(self.bounds.y1) * ONE;
+        if (from.y <= min_y && to.y <= min_y) || (from.y >= max_y && to.y >= max_y) {
             return;
         }
         let mut cell = (from.x.div_euclid(ONE), from.y.div_euclid(ONE));
@@ -149,7 +156,13 @@ impl Raster {
 /// FreeType's outlines are in 1/64ths of a pixel, and its rasterizer counts
 /// in quarters of those.
 fn spot(x: f32, y: f32) -> Spot {
-    let fixed = |v: f32| ((v * 64.0).round() as i64).saturating_mul(4);
+    const MAX_PIXEL: f32 = 1_048_576.0;
+    let fixed = |v: f32| {
+        if !v.is_finite() {
+            return 0;
+        }
+        ((v.clamp(-MAX_PIXEL, MAX_PIXEL) * 64.0).round() as i64) * 4
+    };
     Spot {
         x: fixed(x),
         y: fixed(y),
@@ -178,9 +191,12 @@ impl OutlinePen for Raster {
             pieces *= 2;
         }
         for i in 1..=pieces {
-            let j = pieces - i;
+            let j = i128::from(pieces - i);
+            let ii = i128::from(i);
+            let denom = i128::from(pieces) * i128::from(pieces);
             let on = |a: i64, b: i64, c: i64| {
-                (j * j * a + 2 * i * j * b + i * i * c).div_euclid(pieces * pieces)
+                let (a, b, c) = (i128::from(a), i128::from(b), i128::from(c));
+                ((j * j * a + 2 * ii * j * b + ii * ii * c).div_euclid(denom)) as i64
             };
             self.line(Spot {
                 x: on(a.x, b.x, c.x),
@@ -197,5 +213,39 @@ impl OutlinePen for Raster {
         if self.at != self.start {
             self.line(self.start);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extreme_and_non_finite_coords_do_not_panic_or_hang() {
+        let mut raster = Raster::new(Bounds {
+            x0: 0,
+            y0: 0,
+            x1: 8,
+            y1: 8,
+        });
+        raster.move_to(f32::NAN, f32::INFINITY);
+        raster.line_to(f32::NEG_INFINITY, 1e12);
+        raster.quad_to(-1e12, 1e12, 1e12, -1e12);
+        raster.curve_to(-1e12, -1e12, 1e12, 1e12, 0.0, 20.0);
+        raster.close();
+        raster.for_each_inked(112, |_, _| {});
+
+        // Out-of-bounds row must be ignored without wrapping.
+        let mut tiny = Raster::new(Bounds {
+            x0: 0,
+            y0: 0,
+            x1: 2,
+            y1: 2,
+        });
+        tiny.stretch((0, i64::MAX), (0, 0), (0, 256));
+        tiny.stretch((0, 5), (0, 0), (0, 256));
+        let mut hits = 0;
+        tiny.for_each_inked(1, |_, _| hits += 1);
+        assert_eq!(hits, 0);
     }
 }

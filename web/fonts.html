@@ -52,9 +52,9 @@
 <nav><a href="./">Back to CalendulaOS</a></nav>
 <main>
   <h1>Convert a font</h1>
-  <p>A CalendulaOS reader can use one font of your own. It needs the font as a
-    file named <code>CUSTOM.FNT</code>. This page makes that file from a TTF or
-    OTF font.</p>
+  <p>A CalendulaOS reader can use up to eight custom fonts. On the X3 and X4,
+    each font needs to be a pack file such as <code>CUSTOM.FNT</code>. This
+    page makes that file from a TTF or OTF font.</p>
   <p>Your font files stay in your browser. They are not uploaded.</p>
 
   <form id="form" novalidate>
@@ -90,11 +90,12 @@
     <div id="previews"></div>
     <h2>Put it on your reader</h2>
     <ol>
-      <li>Put the reader's SD card in your computer.</li>
-      <li>Open the <code>READER</code> folder on the card. Make a folder in it
-        named <code>FONTS</code> if there is none.</li>
-      <li>Copy <code>CUSTOM.FNT</code> into <code>FONTS</code>.</li>
-      <li>Eject the card, put it back and restart the reader.</li>
+      <li>Either open Wireless on the reader, open the shelf page on your phone
+        or computer, and choose <code>CUSTOM.FNT</code> there, or copy
+        <code>CUSTOM.FNT</code> into <code>/READER/FONTS/</code> on the
+        reader's SD card (create those folders if needed).</li>
+      <li>Press done on the reader if you used the shelf page, or eject the
+        card, put it back and restart the reader.</li>
       <li>Open Settings and choose the font under Typeface.</li>
     </ol>
   </section>
@@ -128,20 +129,34 @@
   const nameField = byId("name");
   const chosen = [null, null, null, null];
   let module = null;   // compiled once, when the first font is chosen
+  let modulePromise = null;
+  let checking = 0;    // file checks currently running
   let studio = null;   // the instance that holds the finished pack
   let packUrl = null;
   let nameFrom = "";   // the name this page filled in itself
 
   // Each use starts from a fresh instance, so one bad font cannot spoil the
   // next build.
+  async function compileModule() {
+    const response = await fetch("web_fonts.wasm");
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    try {
+      return await WebAssembly.compileStreaming(response.clone());
+    } catch (_) {
+      return await WebAssembly.compile(await response.arrayBuffer());
+    }
+  }
+
   async function open() {
     if (!module) {
-      try {
-        module = await WebAssembly.compileStreaming(fetch("web_fonts.wasm"));
-      } catch (err) {
-        console.error("converter download failed", err);
-        throw new Error("The converter did not download. Check your connection and try again.");
+      if (!modulePromise) {
+        modulePromise = compileModule().catch((err) => {
+          modulePromise = null;
+          console.error("converter download failed", err);
+          throw new Error("The converter did not download. Check your connection and try again.");
+        });
       }
+      module = await modulePromise;
     }
     return (await WebAssembly.instantiate(module, {})).exports;
   }
@@ -166,6 +181,7 @@
     result.hidden = true;
     status.textContent = "";
     studio = null;
+    byId("download").removeAttribute("href");
     if (packUrl) URL.revokeObjectURL(packUrl);
     packUrl = null;
   }
@@ -202,6 +218,7 @@
       chosen[style] = null;
       note.textContent = "Checking " + file.name + "\u2026";
       let problem = null, covered = 0;
+      checking++;
       try {
         if (file.size > MAX_FONT_BYTES) {
           problem = "This file is larger than 32 MB, which is the most this page takes.";
@@ -212,6 +229,8 @@
         }
       } catch (err) {
         problem = err instanceof WebAssembly.RuntimeError ? FONT_ERRORS[1] : err.message;
+      } finally {
+        checking--;
       }
       // Another file was chosen while this one was read.
       if (mine !== turn) return;
@@ -239,8 +258,9 @@
 
   function letter(problem) {
     const code = problem & 0xffff;
+    const style = STYLES[problem >>> 16] || "this font";
     return "'" + String.fromCodePoint(code) + "' (U+" +
-      code.toString(16).toUpperCase().padStart(4, "0") + ") in " + STYLES[problem >> 16];
+      code.toString(16).toUpperCase().padStart(4, "0") + ") in " + style;
   }
 
   async function build() {
@@ -267,15 +287,17 @@
         2: "Type a name first.",
         3: "The name is too long. Use 63 letters or fewer. Accented letters count twice.",
         4: "The letter " + letter(wasm.x4f_problem()) + " is too large for the reader.",
-      }[answer]);
+      }[answer] || "The converter stopped with an unexpected error.");
     }
     return wasm;
   }
 
   function preview() {
+    if (!studio) return;
     const style = Number(byId("style").value);
     byId("previews").replaceChildren(...SIZES.flatMap((size, index) => {
       const height = studio.x4f_preview_draw(index, style), width = studio.x4f_preview_width();
+      if (!height) return [];
       const canvas = document.createElement("canvas");
       canvas.width = width;
       canvas.height = height;
@@ -296,6 +318,10 @@
     event.preventDefault();
     if (button.disabled) return;
     forget();
+    if (checking > 0) {
+      status.textContent = "Wait a moment while the font finishes checking.";
+      return;
+    }
     // The two mistakes the page can point at.
     if (!chosen[0]) {
       status.textContent = "Choose a Regular font first.";

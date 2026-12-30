@@ -4,11 +4,12 @@
 use std::{rc::Rc, sync::Arc};
 
 use harfrust::font::{Blob, Font};
+pub use proto::font_pack::font_pack_codepoints as codepoints;
 use proto::font_pack::{
-    font_pack_codepoint_index, FONT_PACK_FACE_BOLD, FONT_PACK_FACE_RECORD_BYTES,
-    FONT_PACK_FACE_REGULAR, FONT_PACK_HEADER_BYTES, FONT_PACK_KERNING_BYTES, FONT_PACK_MAGIC,
-    FONT_PACK_MAX_NAME_BYTES, FONT_PACK_METRIC_BYTES, FONT_PACK_SIZE_LARGE, FONT_PACK_SIZE_MEDIUM,
-    FONT_PACK_SIZE_SMALL, FONT_PACK_VERSION,
+    FontPackHasher, FONT_PACK_FACE_BOLD, FONT_PACK_FACE_RECORD_BYTES, FONT_PACK_FACE_REGULAR,
+    FONT_PACK_HEADER_BYTES, FONT_PACK_KERNING_BYTES, FONT_PACK_MAGIC, FONT_PACK_MAX_NAME_BYTES,
+    FONT_PACK_METRIC_BYTES, FONT_PACK_SIZE_LARGE, FONT_PACK_SIZE_MEDIUM, FONT_PACK_SIZE_SMALL,
+    FONT_PACK_VERSION,
 };
 use skrifa::{raw::TableProvider, FontRef, MetadataProvider};
 
@@ -92,10 +93,6 @@ pub struct Pack {
     pub bytes: Vec<u8>,
     /// Glyphs the reader will leave out because they are too big for it.
     pub too_big: u16,
-}
-
-pub fn codepoints() -> impl Iterator<Item = u16> {
-    (0..=u16::MAX).filter(|&codepoint| font_pack_codepoint_index(codepoint).is_some())
 }
 
 #[derive(Default)]
@@ -202,7 +199,9 @@ impl Build {
         out.extend(codepoints.iter().flat_map(|c| c.to_le_bytes()));
         out.extend_from_slice(name);
         out.extend(data);
-        let identity = blake2s_64(&out);
+        let mut hasher = FontPackHasher::default();
+        hasher.update(&out);
+        let identity = hasher.finish().to_le_bytes();
         out[12..20].copy_from_slice(&identity);
         Pack {
             bytes: out,
@@ -269,78 +268,4 @@ impl Source {
             .filter(|&codepoint| charmap.map(u32::from(codepoint)).is_some())
             .count()
     }
-}
-
-/// BLAKE2s with an 8 byte digest and no key (RFC 7693). The one hash a pack
-/// needs is short enough to keep here.
-pub(crate) fn blake2s_64(data: &[u8]) -> [u8; 8] {
-    const IV: [u32; 8] = [
-        0x6A09_E667,
-        0xBB67_AE85,
-        0x3C6E_F372,
-        0xA54F_F53A,
-        0x510E_527F,
-        0x9B05_688C,
-        0x1F83_D9AB,
-        0x5BE0_CD19,
-    ];
-    const ORDER: [[usize; 16]; 10] = [
-        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
-        [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
-        [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
-        [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
-        [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
-        [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
-        [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
-        [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
-        [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
-        [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
-    ];
-    const MIX: [[usize; 4]; 8] = [
-        [0, 4, 8, 12],
-        [1, 5, 9, 13],
-        [2, 6, 10, 14],
-        [3, 7, 11, 15],
-        [0, 5, 10, 15],
-        [1, 6, 11, 12],
-        [2, 7, 8, 13],
-        [3, 4, 9, 14],
-    ];
-    let mut state = IV;
-    state[0] ^= 0x0101_0000 | 8;
-    let blocks = data.len().div_ceil(64).max(1);
-    for index in 0..blocks {
-        let chunk = &data[index * 64..data.len().min(index * 64 + 64)];
-        let mut block = [0u8; 64];
-        block[..chunk.len()].copy_from_slice(chunk);
-        let word = |i: usize| u32::from_le_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
-        let read = (index * 64 + chunk.len()) as u64;
-        let mut v = [0u32; 16];
-        v[..8].copy_from_slice(&state);
-        v[8..].copy_from_slice(&IV);
-        v[12] ^= read as u32;
-        v[13] ^= (read >> 32) as u32;
-        if index + 1 == blocks {
-            v[14] = !v[14];
-        }
-        for order in &ORDER {
-            for (pair, &[a, b, c, d]) in order.chunks(2).zip(&MIX) {
-                v[a] = v[a].wrapping_add(v[b]).wrapping_add(word(pair[0]));
-                v[d] = (v[d] ^ v[a]).rotate_right(16);
-                v[c] = v[c].wrapping_add(v[d]);
-                v[b] = (v[b] ^ v[c]).rotate_right(12);
-                v[a] = v[a].wrapping_add(v[b]).wrapping_add(word(pair[1]));
-                v[d] = (v[d] ^ v[a]).rotate_right(8);
-                v[c] = v[c].wrapping_add(v[d]);
-                v[b] = (v[b] ^ v[c]).rotate_right(7);
-            }
-        }
-        for i in 0..8 {
-            state[i] ^= v[i] ^ v[i + 8];
-        }
-    }
-    let mut digest = [0; 8];
-    digest[..4].copy_from_slice(&state[0].to_le_bytes());
-    digest[4..].copy_from_slice(&state[1].to_le_bytes());
-    digest
 }

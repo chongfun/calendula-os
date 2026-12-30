@@ -4,14 +4,25 @@
 use std::collections::BTreeMap;
 
 use proto::font_pack::{
-    decode_font_pack_name, font_pack_codepoint_index, FontPackFaceRecord, FontPackHeader,
-    FONT_PACK_CODEPOINT_COUNT, FONT_PACK_FACE_RECORD_BYTES,
+    check_font_pack, decode_font_pack_name, font_pack_codepoint_index, FontPackFaceRecord,
+    FontPackHasher, FontPackHeader, FontPackSource, FONT_PACK_CODEPOINT_COUNT,
+    FONT_PACK_FACE_RECORD_BYTES,
 };
 
-use crate::pack::{
-    blake2s_64, build, codepoints, FontError, Pack, PackError, Source, Sources, SIZES,
-};
+use crate::pack::{build, codepoints, FontError, Pack, PackError, Source, Sources, SIZES};
 use crate::*;
+
+struct SliceSource<'a>(&'a [u8]);
+
+impl FontPackSource for SliceSource<'_> {
+    fn read_at(&mut self, offset: u32, out: &mut [u8]) -> Result<(), ()> {
+        let start = offset as usize;
+        let end = start.checked_add(out.len()).ok_or(())?;
+        let slice = self.0.get(start..end).ok_or(())?;
+        out.copy_from_slice(slice);
+        Ok(())
+    }
+}
 
 const HINTED: &[u8] = include_bytes!("../fixtures/hinted.ttf");
 const PLAIN: &[u8] = include_bytes!("../fixtures/plain.ttf");
@@ -67,9 +78,15 @@ fn the_firmware_decoder_reads_a_pack() {
     let name = &bytes[header.name_offset as usize..][..header.name_len.into()];
     let name = decode_font_pack_name::<63>(header, name).unwrap();
     assert_eq!(name, "My Typeface");
-    let mut unsigned = bytes.clone();
-    unsigned[12..20].fill(0);
-    assert_eq!(header.identity.to_le_bytes(), blake2s_64(&unsigned));
+    let mut hasher = FontPackHasher::default();
+    hasher.update(&bytes);
+    let digest = hasher.finish();
+    assert_eq!(header.identity, digest);
+    let mut source = SliceSource(&bytes);
+    assert_eq!(
+        check_font_pack(&mut source, bytes.len() as u32, digest),
+        Ok(header)
+    );
 
     let mut end = header.data_offset;
     for index in 0..12 {
@@ -249,28 +266,6 @@ fn a_pack_needs_a_regular_font_and_a_short_name() {
     assert_eq!(error(&sources, &name[..62]), None);
 }
 
-#[test]
-fn the_hash_is_blake2s() {
-    let bytes: Vec<u8> = (0..200).collect();
-    // From Python's hashlib, with `digest_size=8`.
-    assert_eq!(
-        blake2s_64(b"").map(u32::from),
-        [0xEF, 0x2A, 0x8B, 0x78, 0xDD, 0x80, 0xDA, 0x9C]
-    );
-    assert_eq!(
-        blake2s_64(b"abc").map(u32::from),
-        [0x97, 0x2E, 0x9D, 0x2C, 0xD6, 0xDE, 0x64, 0x02]
-    );
-    assert_eq!(
-        blake2s_64(&bytes[..64]).map(u32::from),
-        [0xCC, 0xA1, 0x6C, 0x7E, 0x0B, 0xA1, 0x55, 0x3D]
-    );
-    assert_eq!(
-        blake2s_64(&bytes).map(u32::from),
-        [0xAE, 0x22, 0xE2, 0xBE, 0x06, 0x04, 0xF6, 0xC2]
-    );
-}
-
 /// The calls the page makes, in its order.
 #[test]
 fn the_page_can_build_a_pack_and_preview_it() {
@@ -310,4 +305,11 @@ fn the_page_can_build_a_pack_and_preview_it() {
     let dark = with(|studio| studio.preview.chunks(4).filter(|px| px[0] < 128).count());
     assert!(dark > 2000, "{dark}");
     assert_eq!(x4f_preview_draw(3, 0), 0);
+    assert_eq!(x4f_preview_draw(12, 0), 0);
+
+    // A damaged replacement clears the previous slot and drops the old pack.
+    assert_eq!(choose(0, b"nonsense"), FontError::Damaged as u32);
+    assert_eq!(x4f_font_covered(0), 0);
+    assert_eq!(x4f_pack_len(), 0);
+    assert_eq!(start("Fixture"), NO_REGULAR);
 }

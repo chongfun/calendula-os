@@ -125,15 +125,15 @@ impl<'a> SizedFace<'a> {
     }
 
     fn place(&self, text: &Buffer) -> Result<Glyph, TooLarge> {
-        let mut pen = 0;
+        let mut pen = 0i32;
         let mut placed = Vec::new();
         for (info, at) in text.glyph_infos().iter().zip(text.glyph_positions()) {
             placed.push(Placed {
                 id: GlyphId::new(info.glyph_id),
-                x: pixel(pen + self.scaled(at.x_offset)),
+                x: pixel(pen.saturating_add(self.scaled(at.x_offset))),
                 y: pixel(self.scaled(at.y_offset)),
             });
-            pen += self.scaled(at.x_advance);
+            pen = pen.saturating_add(self.scaled(at.x_advance));
         }
         let advance = (f64::from(pen) / 4.0).round_ties_even().max(16.0);
         let advance = if advance <= f64::from(u16::MAX) {
@@ -148,16 +148,20 @@ impl<'a> SizedFace<'a> {
             ..Bounds::default()
         };
         for glyph in &placed {
-            if let Some(ink) = self.control_box(&self.boxed, glyph) {
+            if let Some(ink) = self.control_box(&self.boxed, glyph)? {
                 frame = join(frame, ink);
             }
         }
-        let (width, height) = (frame.x1 - frame.x0, frame.y1 - frame.y0);
-        let offsets = (i8::try_from(frame.x0), i8::try_from(-frame.y1));
-        let (Ok(x_offset), Ok(y_offset)) = offsets else {
+        let width = i64::from(frame.x1) - i64::from(frame.x0);
+        let height = i64::from(frame.y1) - i64::from(frame.y0);
+        let offsets = (
+            i8::try_from(frame.x0),
+            frame.y1.checked_neg().and_then(|v| i8::try_from(v).ok()),
+        );
+        let (Ok(x_offset), Some(y_offset)) = offsets else {
             return Err(TooLarge);
         };
-        if width == 0 || height == 0 {
+        if width <= 0 || height <= 0 {
             return Ok(Glyph {
                 x_offset,
                 y_offset,
@@ -165,29 +169,34 @@ impl<'a> SizedFace<'a> {
                 ..Glyph::default()
             });
         }
-        if width > MAX_SIDE || height > MAX_SIDE {
+        if width > i64::from(MAX_SIDE) || height > i64::from(MAX_SIDE) {
             return Err(TooLarge);
         }
 
         let stride = (width as usize).div_ceil(8);
         let mut rows = vec![0u8; stride * height as usize];
         for glyph in &placed {
-            let Some(canvas) = self.control_box(&self.inked, glyph) else {
+            let Some(canvas) = self.control_box(&self.inked, glyph)? else {
                 continue;
             };
-            if canvas.x1 - canvas.x0 > MAX_CANVAS || canvas.y1 - canvas.y0 > MAX_CANVAS {
+            if i64::from(canvas.x1) - i64::from(canvas.x0) > i64::from(MAX_CANVAS)
+                || i64::from(canvas.y1) - i64::from(canvas.y0) > i64::from(MAX_CANVAS)
+            {
                 return Err(TooLarge);
             }
+            let rel = |edge: i32, origin: i32| {
+                i32::try_from(i64::from(edge) - i64::from(origin)).map_err(|_| TooLarge)
+            };
             let mut raster = Raster::new(Bounds {
-                x0: canvas.x0 - glyph.x,
-                x1: canvas.x1 - glyph.x,
-                y0: canvas.y0 - glyph.y,
-                y1: canvas.y1 - glyph.y,
+                x0: rel(canvas.x0, glyph.x)?,
+                x1: rel(canvas.x1, glyph.x)?,
+                y0: rel(canvas.y0, glyph.y)?,
+                y1: rel(canvas.y1, glyph.y)?,
             });
             self.draw(&self.inked, glyph.id, &mut raster);
             raster.for_each_inked(INK_CUT, |x, y| {
-                let column = x + glyph.x - frame.x0;
-                let row = frame.y1 - 1 - (y + glyph.y);
+                let column = i64::from(x) + i64::from(glyph.x) - i64::from(frame.x0);
+                let row = i64::from(frame.y1) - 1 - (i64::from(y) + i64::from(glyph.y));
                 if (0..width).contains(&column) && (0..height).contains(&row) {
                     rows[row as usize * stride + column as usize / 8] |= 0x80 >> (column % 8);
                 }
@@ -222,16 +231,30 @@ impl<'a> SizedFace<'a> {
     }
 
     /// The whole pixels that hold the outline and its control points.
-    fn control_box(&self, hinting: &Option<HintingInstance>, glyph: &Placed) -> Option<Bounds> {
+    fn control_box(
+        &self,
+        hinting: &Option<HintingInstance>,
+        glyph: &Placed,
+    ) -> Result<Option<Bounds>, TooLarge> {
         let mut pen = ControlBoundsPen::new();
         self.draw(hinting, glyph.id, &mut pen);
-        let ink = pen.bounding_box()?;
-        Some(Bounds {
+        let Some(ink) = pen.bounding_box() else {
+            return Ok(None);
+        };
+        const MAX_COORD: f32 = 1_000_000.0;
+        let coords = [ink.x_min, ink.y_min, ink.x_max, ink.y_max];
+        if coords
+            .iter()
+            .any(|v| !v.is_finite() || !(-MAX_COORD..=MAX_COORD).contains(v))
+        {
+            return Err(TooLarge);
+        }
+        Ok(Some(Bounds {
             x0: glyph.x.saturating_add(ink.x_min.floor() as i32),
             y0: glyph.y.saturating_add(ink.y_min.floor() as i32),
             x1: glyph.x.saturating_add(ink.x_max.ceil() as i32),
             y1: glyph.y.saturating_add(ink.y_max.ceil() as i32),
-        })
+        }))
     }
 }
 
