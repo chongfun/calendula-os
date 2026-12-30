@@ -875,8 +875,10 @@ turns the driver on, and only then lifts the hold. A `bench-selftest` build
 checks this on every power-on. It holds the pads, resets once, and logs what the
 next boot inherited.
 
-This board builds with `display/one-bit`, which drops the gray layer and the gray
-faces, and logs over UART0 because its USB port is a UART bridge.
+Its SSD1677 shows reading text with one gray level, like the X4 Pro's UC8279, with
+the tables in `display/src/epd/ssd1677_text.rs`. An SSD2677 has no such table, so
+those units keep 1-bit text. The board logs over UART0 because its USB port is a
+UART bridge.
 
 The motion sensor (LSM6DS3TR-C, I2C1) keeps its supply in deep sleep, and only a
 loss of power resets it. Nothing here uses it, so `InputHardware::init` turns it

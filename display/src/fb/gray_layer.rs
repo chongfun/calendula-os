@@ -4,18 +4,18 @@ use super::Framebuffer;
 
 /// A second frame whose black pixels are the first one's gray pixels.
 ///
-/// Empty on the ESP32-C3 boards, which have no room for one, and in a `one-bit`
-/// build. [`crate::gray`] is then never linked.
+/// Empty on the ESP32-C3 boards, which have no room for one. [`crate::gray`] is
+/// then never linked.
 pub(super) struct GrayLayer {
-    #[cfg(not(any(target_arch = "riscv32", feature = "one-bit")))]
+    #[cfg(not(target_arch = "riscv32"))]
     plane: Option<&'static mut Framebuffer>,
     /// Something gray was drawn since the last clear. While false the plane
     /// may hold anything.
-    #[cfg(not(any(target_arch = "riscv32", feature = "one-bit")))]
+    #[cfg(not(target_arch = "riscv32"))]
     used: bool,
 }
 
-#[cfg(not(any(target_arch = "riscv32", feature = "one-bit")))]
+#[cfg(not(target_arch = "riscv32"))]
 impl GrayLayer {
     pub(super) const NONE: Self = Self {
         plane: None,
@@ -63,7 +63,7 @@ impl GrayLayer {
     }
 }
 
-#[cfg(any(target_arch = "riscv32", feature = "one-bit"))]
+#[cfg(target_arch = "riscv32")]
 impl GrayLayer {
     pub(super) const NONE: Self = Self {};
 
@@ -142,21 +142,5 @@ impl Framebuffer {
             plane.frame = frame;
             draw(plane);
         }
-    }
-}
-
-#[cfg(all(test, feature = "one-bit"))]
-mod one_bit_tests {
-    use super::super::FB_BYTES;
-    use super::*;
-    use std::boxed::Box;
-
-    /// The Sticky's linker script places a frame by this size.
-    #[test]
-    fn a_one_bit_frame_is_small_and_takes_no_gray_plane() {
-        assert_eq!(size_of::<Framebuffer>(), FB_BYTES + 1);
-        let mut fb = Framebuffer::new();
-        fb.attach_gray(Box::leak(Box::new(Framebuffer::new())));
-        assert!(!fb.can_hold_gray() && fb.gray_plane().is_none());
     }
 }

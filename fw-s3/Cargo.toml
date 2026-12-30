@@ -15,7 +15,7 @@ x4-pro = ["touch-ui", "storage/outline-fonts", "esp-println/jtag-serial"]
 # Seeed reTerminal Sticky (ESP32-S3, 800x480 SSD1677 or SSD2677, microSD on the
 # panel's SPI bus). Its USB port is a UART bridge on UART0. Build it with
 # --no-default-features.
-sticky = ["touch-ui", "display/one-bit", "esp-println/uart"]
+sticky = ["touch-ui", "esp-println/uart"]
 touch-ui = ["app-core/touch-ui", "ui/touch-ui", "fw-common/touch-ui", "storage/touch-ui"]
 # Telemetry on every page turn, refresh and touch (`bench_log!`). The Sticky release
 # leaves it off. Its console is a UART that cannot tell whether anybody listens, so

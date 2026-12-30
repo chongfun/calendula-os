@@ -145,9 +145,17 @@ impl StickyMedia {
     }
 
     #[cfg(feature = "bench-selftest")]
-    pub fn lend_bench_frames(&mut self, frames: Option<[&'static mut Framebuffer; 2]>) {
+    pub fn lend_bench_frames(
+        &mut self,
+        frames: Option<[&'static mut Framebuffer; 2]>,
+    ) -> Option<[&'static mut Framebuffer; 2]> {
         self.sleep_bench_due = super::sleep_bench::selected().then_some(frames.is_some());
-        self.bench_frames = frames.filter(|_| super::panel_bench::selected());
+        if super::panel_bench::selected() {
+            self.bench_frames = frames;
+            None
+        } else {
+            frames
+        }
     }
 
     /// The panel for a plate, which the display task paints without `flush`.
@@ -163,7 +171,7 @@ impl StickyMedia {
     }
 
     pub fn can_show_gray(&self) -> bool {
-        false
+        self.bus.board().panel.can_show_gray()
     }
 
     /// This does not identify a new card first, unlike `flush`. Init and sleep

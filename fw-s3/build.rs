@@ -66,11 +66,7 @@ _stack_start_cpu0 = _stack_start;
 ASSERT(_stack_start - _stack_end >= {min_stack},
        "main stack under budget; trim statics or rebalance dram2 (see fw-s3/build.rs)");
 {slot_check}"#,
-        fb = if sticky {
-            ONE_BIT_FB_BYTES
-        } else {
-            GRAY_FB_BYTES
-        },
+        fb = GRAY_FB_BYTES,
         min_stack = if bench_selftest {
             BENCH_MIN_STACK_BYTES
         } else {
