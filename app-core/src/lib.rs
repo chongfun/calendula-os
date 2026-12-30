@@ -6551,6 +6551,11 @@ impl ReaderState {
                         }
                     }
                 }
+                // Storage finds the open book's folder from wherever browsing
+                // is, so no listing dooms that move. An unasked one brings
+                // its rows, and the wait stays for the folder's own answer.
+                let locating = request_id.is_none()
+                    && matches!(self.library_browse, LibraryBrowse::Locating { .. });
                 let mine = match request_id {
                     Some(id) => self.library_browse.request_id() == Some(id),
                     // Adopted when nothing is in flight, and over a move issued
@@ -6560,11 +6565,13 @@ impl ReaderState {
                     // the storage task is not in.
                     None => match self.library_browse.browse_epoch() {
                         None => true,
-                        Some(issued_in) => issued_in != browse_epoch,
+                        Some(issued_in) => locating || issued_in != browse_epoch,
                     },
                 };
                 if mine {
-                    self.library_browse = LibraryBrowse::Idle;
+                    if !locating {
+                        self.library_browse = LibraryBrowse::Idle;
+                    }
                     #[cfg(feature = "touch-ui")]
                     {
                         self.abandoned_folder_selection = None;
@@ -15268,12 +15275,14 @@ mod tests {
             Some(StorageCommand::ShowBookFolder { request_id })
         );
 
-        // The relist's answer brings its rows and leaves the wait alone.
+        // Storage answers an adoption with an unasked listing under a newer
+        // epoch. One already on its way brings its rows and cursor, and the
+        // wait stays for the folder's own answer.
         let relisted = opened.apply_library_event(
             CTX,
             LibraryEvent::FolderListed {
-                request_id: Some(relist),
-                browse_epoch: opened.library_browse_epoch,
+                request_id: None,
+                browse_epoch: opened.library_browse_epoch.wrapping_add(1),
                 depth: 0,
                 count: 3,
                 books: 1,
@@ -15281,18 +15290,45 @@ mod tests {
             },
         );
         assert_eq!(relisted.library_browse, opened.library_browse);
+        assert_eq!((relisted.library_count, relisted.selection), (3, 2));
         assert_eq!(
-            (relisted.library_count, relisted.selection),
-            (3, opened.selection)
+            relisted.library_browse_epoch,
+            opened.library_browse_epoch.wrapping_add(1)
         );
         assert_eq!(
             library_browse_command_for_transition(&opened, &relisted),
             None
         );
-
         let listed = book_folder_listed(relisted, 1);
         assert!(listed.library_browse.is_idle());
         assert_eq!((listed.library_depth, listed.selection), (1, 4));
+
+        // An adoption storage had not started is refused, and the index is
+        // announced again once the folder has answered.
+        let refused =
+            opened.apply_library_event(CTX, LibraryEvent::RowFailed { request_id: relist });
+        let waiting = refused.apply_library_event(
+            CTX,
+            LibraryEvent::TitleIndexReady {
+                browse_epoch: refused.library_browse_epoch,
+            },
+        );
+        assert_eq!(waiting.library_browse, opened.library_browse);
+        let listed = book_folder_listed(waiting, 1);
+        assert_eq!((listed.library_depth, listed.selection), (1, 4));
+        let adopting = listed.apply_library_event(
+            CTX,
+            LibraryEvent::TitleIndexReady {
+                browse_epoch: listed.library_browse_epoch,
+            },
+        );
+        assert!(matches!(
+            adopting.library_browse,
+            LibraryBrowse::Relisting {
+                selection: Some(4),
+                ..
+            }
+        ));
     }
 
     #[test]

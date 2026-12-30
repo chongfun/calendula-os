@@ -1556,6 +1556,18 @@ fn the_sheets_library_paints_when_the_book_folder_answers() {
     };
     let stale = opened.apply_library_event(ctx, listing(request_id.wrapping_sub(1)));
     assert!(awaiting_book_folder(&stale));
+    let unasked = opened.apply_library_event(
+        ctx,
+        LibraryEvent::FolderListed {
+            request_id: None,
+            browse_epoch: opened.library_browse_epoch.wrapping_add(1),
+            depth: 0,
+            count: 3,
+            books: 1,
+            selection: 2,
+        },
+    );
+    assert!(awaiting_book_folder(&unasked));
 
     // Every way the wait ends lets the next frame through.
     assert!(!awaiting_book_folder(

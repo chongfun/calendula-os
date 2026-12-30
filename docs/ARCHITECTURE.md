@@ -3560,9 +3560,11 @@ puts browsing back and answers `RowFailed`, and the Library then shows the
 folder it was in. The app holds the paint for as long as `Locating` lasts, so
 the panel refreshes once. A relist still out when the press arrives is walked
 away from. `library_browse_command_for_transition` sends a command for every
-new request id, and the relist's late answer brings rows without ending the
-wait. Inside a folder Back still goes up one level, so the short way back to
-the page is Confirm on the row the cursor starts on.
+new request id. Storage answers an adoption with a listing nobody asked for,
+and one that lands during `Locating` brings its rows without ending the wait,
+since `ShowBookFolder` finds the folder from wherever browsing is. Inside a
+folder Back still goes up one level, so the short way back to the page is
+Confirm on the row the cursor starts on.
 
 In Settings the hint line under the heading describes the `Key sheet` row
 while the cursor is on it. Portrait says what the current value does, and
