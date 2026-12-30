@@ -208,7 +208,8 @@
       input.value = "";
       remove.hidden = true;
       note.textContent = message;
-      input.toggleAttribute("aria-invalid", message !== "");
+      if (message !== "") input.setAttribute("aria-invalid", "true");
+      else input.removeAttribute("aria-invalid");
     };
     input.addEventListener("change", async () => {
       const file = input.files[0];

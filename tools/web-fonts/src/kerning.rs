@@ -227,24 +227,28 @@ fn read_pairs(table: Table, glyphs: &Glyphs, out: &mut Adjustments) -> Option<()
         2 => {
             let (classes1, classes2) = (table.follow(8)?, table.follow(10)?);
             let (count1, count2) = (table.size(12)?, table.size(14)?);
+            // Resolve second-glyph classes once per subtable instead of per first glyph.
+            // The tool leaves a second glyph with no class alone.
+            let second_classes: Vec<(u16, usize)> = glyphs
+                .keys()
+                .filter_map(|&second| Some((second, class_of(classes2, second)?)))
+                .filter(|&(_, class2)| class2 < count2)
+                .collect();
             for &first in glyphs.keys() {
                 if coverage_index(coverage, first).is_none() {
                     continue;
                 }
                 let class1 = class_of(classes1, first).unwrap_or(0);
-                for &second in glyphs.keys() {
-                    // The tool leaves a second glyph with no class alone.
-                    let Some(class2) = class_of(classes2, second) else {
-                        continue;
-                    };
-                    if class1 < count1 && class2 < count2 {
-                        let cell = class1
-                            .checked_mul(count2)?
-                            .checked_add(class2)?
-                            .checked_mul(first_len + second_len)?;
-                        let value = table.i16(16usize.checked_add(cell)?.checked_add(advance)?)?;
-                        insert(glyphs, out, (first, second), value);
-                    }
+                if class1 >= count1 {
+                    continue;
+                }
+                for &(second, class2) in &second_classes {
+                    let cell = class1
+                        .checked_mul(count2)?
+                        .checked_add(class2)?
+                        .checked_mul(first_len + second_len)?;
+                    let value = table.i16(16usize.checked_add(cell)?.checked_add(advance)?)?;
+                    insert(glyphs, out, (first, second), value);
                 }
             }
         }

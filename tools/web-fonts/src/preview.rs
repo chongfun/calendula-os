@@ -5,6 +5,8 @@ use proto::font_pack::{
     FONT_PACK_KERNING_BYTES, FONT_PACK_METRIC_BYTES,
 };
 
+use crate::pack::READER_GLYPH_BYTES;
+
 /// The width of an X4 page, so lines break about where a reader's would.
 pub const WIDTH: usize = 480;
 const MARGIN: i32 = 12;
@@ -65,7 +67,6 @@ pub fn draw(pack: &[u8], face: usize) -> Option<Vec<u8>> {
     let pairs = pack.get(kern_start..kern_end).unwrap_or(&[]);
     // In sixteenths of a pixel.
     let advance = |letter| metric(letter).map_or(0, |m| i32::from(m[10]) | i32::from(m[11]) << 8);
-    let space = advance(' ');
     let run_width = |text: &str| {
         let mut width = 0;
         let mut prev = None;
@@ -79,46 +80,57 @@ pub fn draw(pack: &[u8], face: usize) -> Option<Vec<u8>> {
         width
     };
 
-    let mut lines: Vec<Vec<&str>> = vec![Vec::new()];
-    let mut x = 0;
+    let max_line = (WIDTH as i32 - 2 * MARGIN) * 16;
+    let mut lines: Vec<String> = vec![String::new()];
     for word in SAMPLE.split(' ') {
-        let width = run_width(word);
-        if x > 0 && x + width > (WIDTH as i32 - 2 * MARGIN) * 16 {
-            lines.push(Vec::new());
-            x = 0;
+        let current = lines.last_mut()?;
+        if current.is_empty() {
+            current.push_str(word);
+            continue;
         }
-        lines.last_mut()?.push(word);
-        x += width + space;
+        let mut candidate = current.clone();
+        candidate.push(' ');
+        candidate.push_str(word);
+        if run_width(&candidate) > max_line {
+            lines.push(word.to_string());
+        } else {
+            *current = candidate;
+        }
     }
 
     let line_height = i32::from(face.line_height);
     let height = lines.len() * usize::from(face.line_height) + 2 * MARGIN as usize;
     let mut out = PAPER.repeat(WIDTH * height);
-    for (row, words) in lines.iter().enumerate() {
+    for (row, line) in lines.iter().enumerate() {
         let baseline = MARGIN + row as i32 * line_height + i32::from(face.baseline);
         let mut pen = MARGIN * 16;
         let mut prev = None;
-        for letter in words.join(" ").chars() {
+        for letter in line.chars() {
             if let Some(p) = prev {
                 pen += kerning_adjust(pairs, p, letter);
             }
             prev = Some(letter);
             let Some(m) = metric(letter) else { continue };
             let rel = u32::from_le_bytes([m[0], m[1], m[2], m[3]]) as usize;
+            let bitmap_len = usize::from(u16::from_le_bytes([m[4], m[5]]));
             let bitmap = (face.bitmap_offset as usize).checked_add(rel)?;
             let (width, rows) = (usize::from(m[6]), usize::from(m[7]));
+            let row_bytes = width.div_ceil(8);
+            let glyph_len = row_bytes.checked_mul(rows)?;
             let left = (pen + 8) / 16 + i32::from(m[8] as i8);
             let top = baseline + i32::from(m[9] as i8);
-            for y in 0..rows {
-                for x in 0..width {
-                    let at = bitmap.checked_add(y * width.div_ceil(8) + x / 8)?;
-                    let byte = pack.get(at)?;
-                    let (px, py) = (left + x as i32, top + y as i32);
-                    let inside =
-                        (0..WIDTH as i32).contains(&px) && (0..height as i32).contains(&py);
-                    if inside && byte & (0x80 >> (x % 8)) != 0 {
-                        let at = (py as usize * WIDTH + px as usize) * 4;
-                        out[at..at + 4].copy_from_slice(&INK);
+            if glyph_len <= READER_GLYPH_BYTES && glyph_len <= bitmap_len {
+                for y in 0..rows {
+                    for x in 0..width {
+                        let at = bitmap.checked_add(y * row_bytes + x / 8)?;
+                        let byte = pack.get(at)?;
+                        let (px, py) = (left + x as i32, top + y as i32);
+                        let inside =
+                            (0..WIDTH as i32).contains(&px) && (0..height as i32).contains(&py);
+                        if inside && byte & (0x80 >> (x % 8)) != 0 {
+                            let at = (py as usize * WIDTH + px as usize) * 4;
+                            out[at..at + 4].copy_from_slice(&INK);
+                        }
                     }
                 }
             }

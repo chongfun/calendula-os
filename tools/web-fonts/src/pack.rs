@@ -24,7 +24,7 @@ pub const SIZES: [(u8, u8, u8); 3] = [
 ];
 /// The largest bitmap the reader draws (`MAX_GLYPH_BYTES` in
 /// `storage/src/custom_font.rs`). It leaves a larger glyph out.
-const READER_GLYPH_BYTES: usize = 512;
+pub(crate) const READER_GLYPH_BYTES: usize = 512;
 /// These have a place in every pack. When a font does not draw them, an empty
 /// entry lets the reader raise a plain digit instead.
 const SUPERSCRIPTS: [u16; 3] = [0x00B2, 0x00B3, 0x00B9];
