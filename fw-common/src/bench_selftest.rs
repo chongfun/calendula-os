@@ -117,14 +117,13 @@ static SELECTION: AtomicU16 = AtomicU16::new(u16::MAX);
 /// `invalid=` record naming it without threading the name through every call.
 static SCENARIO: AtomicU8 = AtomicU8::new(u8::MAX);
 
-const SCENARIOS: [&str; 10] = [
+const SCENARIOS: [&str; 9] = [
     "page-turn",
     "storage-cache",
     "folder-nav",
     "reader-soak",
     "sleep-sync",
     "panel-refresh",
-    "gray-text",
     "deep-sleep",
     "touch-report",
     "remote",
@@ -2348,8 +2347,12 @@ fn scenario_name() -> &'static str {
 
 /// Wait for a board that times its own panel after the first frame settles.
 /// This times out on a board that does not.
-async fn scenario_panel_refresh(timeout: Duration) -> &'static str {
-    match PANEL_TIMING.wait().with_timeout(timeout).await {
+async fn scenario_panel_refresh() -> &'static str {
+    match PANEL_TIMING
+        .wait()
+        .with_timeout(Duration::from_millis(TURN_SETTLE_TIMEOUT_MS))
+        .await
+    {
         Ok(true) => "done",
         Ok(false) => "panel-failed",
         Err(_) => "panel-timeout",
@@ -2461,10 +2464,7 @@ pub async fn run_with_config(
         "reader-soak" => scenario_reader_soak().await,
         "sleep-sync" => scenario_sleep_sync().await,
         "page-turn" => scenario_page_turn().await,
-        "panel-refresh" => {
-            scenario_panel_refresh(Duration::from_millis(TURN_SETTLE_TIMEOUT_MS)).await
-        }
-        "gray-text" => scenario_panel_refresh(Duration::from_secs(600)).await,
+        "panel-refresh" => scenario_panel_refresh().await,
         "deep-sleep" => {
             let result = scenario_deep_sleep().await;
             SLEEP_RUN_OVER.store(true, Ordering::Relaxed);
@@ -2478,7 +2478,7 @@ pub async fn run_with_config(
             // page-turn capture under whatever name was asked for.
             runtime_log!(
                 "bench-selftest: unknown scenario {}, doing nothing. \
-                 Valid: page-turn storage-cache folder-nav reader-soak sleep-sync panel-refresh gray-text deep-sleep touch-report remote",
+                 Valid: page-turn storage-cache folder-nav reader-soak sleep-sync panel-refresh deep-sleep touch-report remote",
                 other
             );
             "unknown-scenario"

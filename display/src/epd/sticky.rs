@@ -20,6 +20,7 @@
 //! line low. This is separate from [`probe`](super::probe), which looks for the
 //! X4 family's UltraChip parts.
 
+use super::uc8279_text::TextPass;
 use super::{ssd1677, ssd2677, RefreshMode, SpiOp};
 
 pub mod timing;
@@ -314,6 +315,9 @@ pub enum RedPlane {
     Keep,
     /// The frame on the glass, for a fast refresh.
     Previous,
+    /// The frame on the glass, for a fast refresh that has to drive its gray
+    /// pixels too.
+    LeavingGray,
     /// The new frame, for a full refresh.
     Current,
 }
@@ -325,6 +329,9 @@ pub enum RamFrame {
     Current,
     /// The frame on the glass.
     Previous,
+    /// What [`fill_rows_leaving_gray`](super::ssd1677_text::fill_rows_leaving_gray)
+    /// makes of both.
+    LeavingGray,
 }
 
 /// One controller-level operation in an SSD1677 refresh.
@@ -372,6 +379,7 @@ impl Ssd1677Refresh {
         let red = match self.red {
             RedPlane::Keep => None,
             RedPlane::Previous => Some(RamFrame::Previous),
+            RedPlane::LeavingGray => Some(RamFrame::LeavingGray),
             RedPlane::Current => Some(RamFrame::Current),
         };
         let command = |cmd, data| Some(RefreshStep::Command { cmd, data });
@@ -448,6 +456,8 @@ pub struct Ssd1677State {
     glass_known: bool,
     /// The second plane holds that frame too.
     red_staged: bool,
+    /// That frame has gray in it.
+    gray: bool,
 }
 
 impl Ssd1677State {
@@ -458,6 +468,7 @@ impl Ssd1677State {
             booster: Booster::Off,
             glass_known: false,
             red_staged: false,
+            gray: false,
         }
     }
 
@@ -486,10 +497,11 @@ impl Ssd1677State {
         let plan = Ssd1677Refresh {
             effective_mode: mode,
             needs_init: !self.ready,
-            red: match (fast, self.red_staged) {
-                (true, true) => RedPlane::Keep,
-                (true, false) => RedPlane::Previous,
-                (false, _) => RedPlane::Current,
+            red: match (fast, self.gray, self.red_staged) {
+                (true, true, _) => RedPlane::LeavingGray,
+                (true, false, true) => RedPlane::Keep,
+                (true, false, false) => RedPlane::Previous,
+                (false, _, _) => RedPlane::Current,
             },
             border: [ssd1677_border(mode)],
             update_control_1: ssd1677::update_control_1(mode),
@@ -499,6 +511,7 @@ impl Ssd1677State {
                 booster: if turn_off { Booster::Off } else { Booster::On },
                 glass_known: true,
                 red_staged: !fast,
+                gray: false,
             },
         };
         self.interrupt();
@@ -511,10 +524,39 @@ impl Ssd1677State {
         *self = plan.after;
     }
 
+    /// The waveform that turns the glass to a frame with gray, or `None` if an
+    /// ordinary full refresh has to show the rest of that frame first.
+    pub const fn gray_pass(&self, requested: RefreshMode) -> Option<TextPass> {
+        match requested {
+            RefreshMode::Fast if self.glass_known => Some(TextPass::Normal),
+            RefreshMode::FastClean if self.glass_known => Some(TextPass::Clean),
+            _ => None,
+        }
+    }
+
+    /// Start a refresh to a frame with gray. Call [`Self::finish_gray`] once
+    /// `BUSY` has released.
+    pub const fn begin_gray(&mut self) {
+        self.interrupt();
+    }
+
+    /// Record that the gray refresh settled. Its drive codes fill both planes,
+    /// so nothing is staged.
+    pub const fn finish_gray(&mut self) {
+        *self = Self {
+            ready: true,
+            booster: Booster::On,
+            glass_known: true,
+            red_staged: false,
+            gray: true,
+        };
+    }
+
     /// Whether the frame on the glass should now be written to the second
     /// plane, so the next fast refresh need not. Call [`Self::red_staged`] after.
+    /// False for a gray frame, because the next refresh writes that plane itself.
     pub const fn wants_red(&self) -> bool {
-        self.ready && self.glass_known && !self.red_staged
+        self.ready && self.glass_known && !self.red_staged && !self.gray
     }
 
     pub const fn red_staged(&mut self) {
@@ -928,6 +970,55 @@ mod tests {
         assert!(!state.wants_red());
         let plan = state.begin_refresh(RefreshMode::Fast, false);
         assert_eq!(plan.red, RedPlane::Keep);
+    }
+
+    const LEAVING_GRAY_TO_RED: RefreshStep = RefreshStep::WriteRam {
+        cmd: 0x26,
+        frame: RamFrame::LeavingGray,
+    };
+
+    #[test]
+    fn gray_needs_glass_that_is_known() {
+        use RefreshMode::{Fast, FastClean, Full, PowerDown};
+        let mut fresh = Ssd1677State::new();
+        fresh.initialized();
+        for mode in [Fast, FastClean, Full, PowerDown] {
+            assert_eq!(fresh.gray_pass(mode), None);
+        }
+        let state = settled();
+        assert_eq!(state.gray_pass(Fast), Some(TextPass::Normal));
+        assert_eq!(state.gray_pass(FastClean), Some(TextPass::Clean));
+        assert_eq!(state.gray_pass(Full), None);
+        assert_eq!(state.gray_pass(PowerDown), None);
+    }
+
+    #[test]
+    fn a_fast_refresh_from_gray_drives_the_gray_pixels_once() {
+        let mut state = settled();
+        state.begin_gray();
+        state.finish_gray();
+        assert!(state.is_powered() && !state.wants_red());
+        assert_eq!(state.gray_pass(RefreshMode::Fast), Some(TextPass::Normal));
+
+        let plan = state.begin_refresh(RefreshMode::Fast, false);
+        assert!(!plan.needs_init);
+        let steps: Vec<_> = plan.steps().take(2).collect();
+        assert_eq!(steps, [NEW_TO_BW, LEAVING_GRAY_TO_RED]);
+        state.finish_refresh(plan);
+
+        assert!(state.wants_red());
+        let plan = state.begin_refresh(RefreshMode::Fast, false);
+        assert_eq!(plan.red, RedPlane::Previous);
+    }
+
+    #[test]
+    fn a_gray_refresh_that_never_settled_forgets_the_glass() {
+        let mut state = settled();
+        state.begin_gray();
+        assert_eq!(state.gray_pass(RefreshMode::Fast), None);
+        let plan = state.begin_refresh(RefreshMode::Fast, false);
+        assert!(plan.needs_init);
+        assert_eq!(plan.effective_mode, RefreshMode::Full);
     }
 
     #[test]

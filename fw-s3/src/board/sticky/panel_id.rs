@@ -190,42 +190,7 @@ impl IdBus<'_> {
         );
         self.write_register(ssd1677::CMD_MASTER_ACTIVATION, None);
         self.wait_busy_low()?;
-        let temperature = self.read_register(ssd1677::CMD_READ_TEMPERATURE);
-        #[cfg(feature = "bench-selftest")]
-        if super::gray_bench::selected() {
-            self.log_factory_waveforms();
-        }
-        Some(temperature)
-    }
-
-    /// Have the controller load each of its own waveforms, and log what its
-    /// registers then hold. Neither sequence drives the glass.
-    #[cfg(feature = "bench-selftest")]
-    fn log_factory_waveforms(&mut self) {
-        // Clock on, load the temperature, load the waveform, clock off.
-        for (name, sequence) in [("full", 0xB1), ("fast", 0xB9)] {
-            self.write_register(ssd1677::CMD_DISPLAY_UPDATE_CTRL2, Some(sequence));
-            self.write_register(ssd1677::CMD_MASTER_ACTIVATION, None);
-            let settled = self.wait_busy_low().is_some();
-            // 0x33 reads the waveform register back. No datasheet lists it, but
-            // an X4 answers it. 0x2D is "OTP Register Read for Display Option".
-            let waveform: [u8; 112] = self.read_register(0x33);
-            let option: [u8; 11] = self.read_register(0x2D);
-            esp_println::println!(
-                "bench: gray factory={} settled={} option_0x2d={:02X?}",
-                name,
-                settled,
-                option
-            );
-            for (index, bytes) in waveform.chunks(16).enumerate() {
-                esp_println::println!(
-                    "bench: gray factory={} at={} {:02X?}",
-                    name,
-                    index * 16,
-                    bytes
-                );
-            }
-        }
+        Some(self.read_register(ssd1677::CMD_READ_TEMPERATURE))
     }
 
     /// Wait for an SSD1677 to finish, which it shows by dropping `BUSY`. The

@@ -1,299 +1,242 @@
-//! One-pass text with one gray level on an SSD1677, for the Sticky's
-//! `gray-text` bench. Nothing in a release build uses it.
+//! One-pass text with one gray level on an SSD1677, which the Sticky uses.
 //!
-//! The tables are from FreeInk (freeink-sdk a8be81a, `Ssd1677Luts.h` and
-//! `X4ProTextAaLuts.h`), which took them from the X4 Pro's stock firmware. The
-//! controller picks one of four drive rows per pixel from its two planes, as
-//! `RED << 1 | BW`: black, hold, gray, white. Those are the codes
-//! [`uc8279_text`](super::uc8279_text) uses, with `RED` as the low bit.
+//! The tables are from the X4 Pro's stock firmware, by way of FreeInk
+//! (freeink-sdk a8be81a, `X4ProTextAaLuts.h`). They do what the
+//! [`uc8279_text`] tables do, for the same two-bit codes, with the second
+//! plane as `DTM1` and the first as `DTM2`.
+//!
+//! The vendor pairs them with a VCOM for its own panel. On the Sticky's that
+//! looked paler than the VCOM the panel loads for its own refreshes, so
+//! [`load_panel_vcom`] keeps the panel's.
 
-use core::ops::Range;
-
-use super::uc8279_text::Tones;
+use super::ssd1677;
+use super::uc8279_text::{self, Glass, TextPass};
+use super::uc8279_x4::RamPlane;
 use crate::fb::Framebuffer;
 use crate::ROW_BYTES;
 
-/// Bytes of a table that [`super::ssd1677::CMD_WRITE_LUT`] takes.
+/// Bytes [`ssd1677::CMD_WRITE_LUT`] takes: drive levels for black, hold, gray,
+/// white and VCOM in ten groups, the frames of each group, and frame rates.
 pub const LUT_BYTES: usize = 105;
-const LEVEL_BYTES: usize = 10;
 const GROUPS: usize = 10;
+const TIMING_AT: usize = 5 * GROUPS;
+const RATE_AT: usize = 2 * TIMING_AT;
 const HOLD_ROW: usize = 1;
 
-/// A drive table and the voltages that go with it.
-#[derive(Clone, Copy)]
-pub struct TextWaveform {
-    pub lut: [u8; LUT_BYTES],
-    pub gate: u8,
-    pub source: [u8; 3],
-    pub vcom: u8,
+pub const GATE_VOLTAGE: [u8; 1] = [0x17];
+pub const SOURCE_VOLTAGES: [u8; 3] = [0x41, 0xA8, 0x32];
+/// High impedance, so the border does not follow the table.
+pub const BORDER: [u8; 1] = [0xC0];
+/// Clock and analog on, then a refresh. It loads no waveform, which would
+/// replace the table.
+pub const UPDATE_SEQUENCE: [u8; 1] = [0xCC];
+
+/// Argument to [`ssd1677::CMD_DISPLAY_UPDATE_CTRL2`] that has the controller
+/// load the waveform it would use itself, for the temperature it measures. Our
+/// table and voltages then replace the panel's, and its VCOM stays.
+pub const fn load_panel_vcom(pass: TextPass) -> [u8; 1] {
+    match pass {
+        TextPass::Normal => [0xB8],
+        TextPass::Clean => [0xB0],
+    }
 }
 
-/// Drive levels for black, hold, gray and white (groups 0 and 1), the frames of
-/// each group's four phases, and the frame rate bytes. VCOM's row stays zero.
-const fn waveform(
-    levels: [[u8; 2]; 4],
-    groups: &[[u8; 5]],
-    rate: [u8; 5],
-    vcom: u8,
-) -> TextWaveform {
-    let mut lut = [0; LUT_BYTES];
+const fn lut(levels: [[u8; 2]; 4], groups: &[[u8; 5]]) -> [u8; LUT_BYTES] {
+    let mut out = [0; LUT_BYTES];
     let mut row = 0;
     while row < levels.len() {
-        lut[row * LEVEL_BYTES] = levels[row][0];
-        lut[row * LEVEL_BYTES + 1] = levels[row][1];
+        out[row * GROUPS] = levels[row][0];
+        out[row * GROUPS + 1] = levels[row][1];
         row += 1;
     }
     let mut group = 0;
     while group < groups.len() {
         let mut i = 0;
         while i < 5 {
-            lut[50 + group * 5 + i] = groups[group][i];
+            out[TIMING_AT + group * 5 + i] = groups[group][i];
             i += 1;
         }
         group += 1;
     }
+    let rates = [0x22, 0x33, 0x33, 0x33, 0x33];
     let mut i = 0;
-    while i < 5 {
-        lut[100 + i] = rate[i];
+    while i < rates.len() {
+        out[RATE_AT + i] = rates[i];
         i += 1;
     }
-    TextWaveform {
-        lut,
-        gate: 0x17,
-        source: [0x41, 0xA8, 0x32],
-        vcom,
-    }
+    out
 }
 
-/// FreeInk's `lut_sticky_text`, 28 frames. Its hold row drives two frames toward
-/// white, so use it with [`Hold::White`] only.
-pub const FREEINK_STICKY: TextWaveform = waveform(
-    [[0x15, 0x54], [0x00, 0x80], [0xA9, 0x40], [0x0A, 0xAA]],
-    &[
-        [0x03, 0x01, 0x02, 0x02, 0x00],
-        [0x02, 0x08, 0x02, 0x08, 0x00],
-    ],
-    [0x33; 5],
-    0x30,
-);
-
-/// The X4 Pro's newer stock table for a normal page, 19 frames
-/// (`kTextSsd1677Normal`). Its hold row drives nothing.
-pub const STOCK_NORMAL: TextWaveform = waveform(
+/// The normal page waveform, 19 frames.
+static NORMAL_LUT: [u8; LUT_BYTES] = NORMAL;
+const NORMAL: [u8; LUT_BYTES] = lut(
     [[0x55, 0x00], [0x00, 0x00], [0x60, 0x00], [0xAA, 0x00]],
     &[
         [0x06, 0x02, 0x06, 0x04, 0x00],
         [0x01, 0x00, 0x00, 0x00, 0x00],
     ],
-    [0x22, 0x33, 0x33, 0x33, 0x33],
-    0x08,
 );
 
-/// The stock cleaning table, 38 frames (`kTextSsd1677Clean`), for
-/// [`Hold::Nothing`].
-pub const STOCK_CLEAN: TextWaveform = waveform(
+/// The clean waveform, 38 frames: every pixel goes through its opposite.
+static CLEAN_LUT: [u8; LUT_BYTES] = CLEAN;
+const CLEAN: [u8; LUT_BYTES] = lut(
     [[0xAA, 0x55], [0x55, 0x12], [0x55, 0x12], [0x55, 0xAA]],
     &[
         [0x06, 0x02, 0x06, 0x04, 0x00],
         [0x06, 0x04, 0x06, 0x02, 0x00],
         [0x02, 0x00, 0x00, 0x00, 0x00],
     ],
-    [0x22, 0x33, 0x33, 0x33, 0x33],
-    0x28,
 );
 
-impl TextWaveform {
-    pub const fn with_vcom(mut self, vcom: u8) -> Self {
-        self.vcom = vcom;
-        self
+pub const fn table(pass: TextPass) -> &'static [u8; LUT_BYTES] {
+    match pass {
+        TextPass::Normal => &NORMAL_LUT,
+        TextPass::Clean => &CLEAN_LUT,
     }
+}
 
-    /// The same table with held pixels at rest, for a refresh of one window.
-    pub const fn with_silent_hold(mut self) -> Self {
-        let mut i = 0;
-        while i < LEVEL_BYTES {
-            self.lut[HOLD_ROW * LEVEL_BYTES + i] = 0;
-            i += 1;
+const fn frames(lut: &[u8; LUT_BYTES]) -> u32 {
+    let mut total = 0;
+    let mut group = 0;
+    while group < GROUPS {
+        let at = TIMING_AT + group * 5;
+        let once = lut[at] as u32 + lut[at + 1] as u32 + lut[at + 2] as u32 + lut[at + 3] as u32;
+        total += once * (lut[at + 4] as u32 + 1);
+        group += 1;
+    }
+    total
+}
+
+const fn drives(lut: &[u8; LUT_BYTES], row: usize) -> bool {
+    let mut group = 0;
+    while group < GROUPS {
+        if lut[row * GROUPS + group] != 0 {
+            return true;
         }
-        self
+        group += 1;
     }
+    false
+}
 
-    pub const fn holds_still(&self) -> bool {
-        let mut i = 0;
-        while i < LEVEL_BYTES {
-            if self.lut[HOLD_ROW * LEVEL_BYTES + i] != 0 {
-                return false;
-            }
-            i += 1;
-        }
-        true
-    }
+const _: () = assert!(frames(&NORMAL) == 19 && frames(&CLEAN) == 38);
+// A held pixel is not driven at all on a normal page.
+const _: () = assert!(!drives(&NORMAL, HOLD_ROW));
 
-    pub const fn frames(&self) -> u32 {
-        let mut total = 0;
-        let mut group = 0;
-        while group < GROUPS {
-            let at = 50 + group * 5;
-            let mut once = 0;
-            let mut phase = 0;
-            while phase < 4 {
-                once += self.lut[at + phase] as u32;
-                phase += 1;
-            }
-            total += once * (self.lut[at + 4] as u32 + 1);
-            group += 1;
-        }
-        total
+/// The command that writes a plane.
+pub const fn ram_command(plane: RamPlane) -> u8 {
+    match plane {
+        RamPlane::Old => ssd1677::CMD_WRITE_RAM_RED,
+        RamPlane::New => ssd1677::CMD_WRITE_RAM_BW,
     }
 }
 
-const _: () = assert!(FREEINK_STICKY.frames() == 28 && !FREEINK_STICKY.holds_still());
-const _: () = assert!(STOCK_NORMAL.frames() == 19 && STOCK_NORMAL.holds_still());
-const _: () = assert!(STOCK_CLEAN.frames() == 38);
-
-/// Which pixels of the next page keep what the glass shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Hold {
-    /// Pixels that stay black and pixels that stay white. The table's hold row
-    /// must drive nothing.
-    BlackAndWhite,
-    /// Pixels that stay white. The refresh drives black ones again, as FreeInk does.
-    White,
-    Nothing,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Plane {
-    Bw,
-    Red,
-}
-
-const fn split(tones: Tones) -> (u8, u8, u8) {
-    let gray = tones.gray & !tones.black;
-    (tones.black, gray, !(tones.black | gray))
-}
-
-/// The `(RED, BW)` bytes that take eight pixels from `shown` to `next`.
-pub const fn codes(hold: Hold, shown: Tones, next: Tones) -> (u8, u8) {
-    let (black, gray, white) = split(next);
-    let (shown_black, _, shown_white) = split(shown);
-    let held = match hold {
-        Hold::BlackAndWhite => (black & shown_black) | (white & shown_white),
-        Hold::White => white & shown_white,
-        Hold::Nothing => 0,
-    };
-    ((gray | white) & !held, white | held)
-}
-
-/// One plane of a refresh from `shown` to `next`, for the rows that start at
-/// `first_row` and fill `out`. Bytes of a row outside `columns` hold.
+/// Codes for the rows from `first_row` that fill `out`, turning the glass from
+/// `shown` to `next`.
 pub fn fill_rows(
-    [shown, next]: [&Framebuffer; 2],
-    hold: Hold,
-    columns: &Range<usize>,
-    plane: Plane,
-    first_row: usize,
+    shown: Glass<'_>,
+    next: &Framebuffer,
+    pass: TextPass,
+    plane: RamPlane,
+    first_row: u16,
     out: &mut [u8],
 ) {
-    let tones = |fb: &Framebuffer, at: usize| {
-        let ink = |fb: &Framebuffer| !fb.bytes().get(at).copied().unwrap_or(0xFF);
-        Tones {
-            black: ink(fb),
-            gray: fb.gray_plane().map_or(0, ink),
-        }
-    };
-    for (offset, out) in out.iter_mut().enumerate() {
-        let at = first_row * ROW_BYTES + offset;
-        let (red, bw) = if columns.contains(&(at % ROW_BYTES)) {
-            codes(hold, tones(shown, at), tones(next, at))
-        } else {
-            (0x00, 0xFF)
-        };
-        *out = match plane {
-            Plane::Bw => bw,
-            Plane::Red => red,
-        };
+    for (row, out) in (first_row..).zip(out.as_chunks_mut::<ROW_BYTES>().0) {
+        uc8279_text::fill_row(shown, next, pass, plane, row, out);
     }
 }
 
-#[cfg(test)]
+/// Rows of the second plane that an ordinary fast refresh needs to turn gray
+/// glass into the 1-bit frame `next`. See [`uc8279_text::fill_gate_leaving_gray`].
+pub fn fill_rows_leaving_gray(
+    shown: &Framebuffer,
+    next: &Framebuffer,
+    first_row: u16,
+    out: &mut [u8],
+) {
+    for (row, out) in (first_row..).zip(out.as_chunks_mut::<ROW_BYTES>().0) {
+        uc8279_text::fill_row_leaving_gray(shown, next, row, out);
+    }
+}
+
+#[cfg(all(test, not(any(feature = "device-x3", feature = "one-bit"))))]
 mod tests {
     use super::*;
-    use crate::epd::uc8279_text::{text_codes, TextPass};
+    use std::boxed::Box;
 
-    const ALL: [Tones; 3] = [
-        Tones {
-            black: 0xFF,
-            gray: 0,
-        },
-        Tones {
-            black: 0,
-            gray: 0xFF,
-        },
-        Tones { black: 0, gray: 0 },
-    ];
-
-    /// `RED << 1 | BW`, the drive row of a byte whose pixels are all alike.
-    fn row(hold: Hold, shown: Tones, next: Tones) -> u8 {
-        let (red, bw) = codes(hold, shown, next);
-        assert!(matches!(red, 0 | 0xFF) && matches!(bw, 0 | 0xFF));
-        (red & 1) << 1 | (bw & 1)
-    }
-
-    #[test]
-    fn a_driven_pixel_picks_the_row_of_its_tone() {
-        for shown in ALL {
-            assert_eq!(ALL.map(|next| row(Hold::Nothing, shown, next)), [0, 2, 3]);
-        }
-    }
-
-    #[test]
-    fn only_pixels_that_keep_their_tone_hold() {
-        let [black, gray, white] = ALL;
-        for hold in [Hold::BlackAndWhite, Hold::White] {
-            for (shown, next) in [(black, white), (white, black), (gray, black), (gray, white)] {
-                assert_ne!(row(hold, shown, next), 1);
+    /// Black, gray and white columns, each a byte wide and repeating from
+    /// `offset`.
+    fn page(offset: usize) -> Framebuffer {
+        let mut fb = Framebuffer::new();
+        fb.attach_gray(Box::leak(Box::new(Framebuffer::new())));
+        fb.clear(true);
+        for at in 0..ROW_BYTES {
+            let x = (at * 8) as i32;
+            match (at + offset) % 3 {
+                0 => fb.blit_bitmap(x, 3, &[0xFF], 8, 1, false),
+                1 => fb.blit_gray(x, 3, &[0xFF], 8, 1),
+                _ => {}
             }
-            assert_eq!(row(hold, white, white), 1);
-            assert_eq!(row(hold, gray, gray), 2);
         }
-        assert_eq!(row(Hold::BlackAndWhite, black, black), 1);
-        // FreeInk's hold row lightens, so black must not take it.
-        assert_eq!(row(Hold::White, black, black), 0);
+        fb
+    }
+
+    fn tone(fb: &Framebuffer, at: usize) -> u8 {
+        let ink = |fb: &Framebuffer| fb.bytes()[3 * ROW_BYTES + at] == 0;
+        match (ink(fb), fb.gray_plane().is_some_and(ink)) {
+            (true, _) => 0,
+            (false, true) => 2,
+            (false, false) => 3,
+        }
     }
 
     #[test]
-    fn the_codes_are_the_uc8279s() {
-        for shown in ALL {
-            for next in ALL {
-                assert_eq!(
-                    codes(Hold::BlackAndWhite, shown, next),
-                    text_codes(TextPass::Normal, shown, next)
-                );
-                assert_eq!(
-                    codes(Hold::Nothing, shown, next),
-                    text_codes(TextPass::Clean, shown, next)
-                );
+    fn each_pixel_picks_the_drive_row_of_its_tone_or_holds() {
+        let shown = page(0);
+        for offset in 0..3 {
+            let next = page(offset);
+            for pass in [TextPass::Normal, TextPass::Clean] {
+                let mut red = [0; 2 * ROW_BYTES];
+                let mut bw = [0; 2 * ROW_BYTES];
+                let glass = Glass::Frame(&shown);
+                fill_rows(glass, &next, pass, RamPlane::Old, 2, &mut red);
+                fill_rows(glass, &next, pass, RamPlane::New, 2, &mut bw);
+                for at in 0..ROW_BYTES {
+                    let row = (red[ROW_BYTES + at] & 1) << 1 | (bw[ROW_BYTES + at] & 1);
+                    let (from, to) = (tone(&shown, at), tone(&next, at));
+                    let rests = pass == TextPass::Normal && from == to && to != 2;
+                    assert_eq!(row, if rests { 1 } else { to }, "{pass:?} {from} to {to}");
+                }
             }
         }
     }
 
     #[test]
-    fn bytes_outside_the_window_hold() {
-        let shown = Framebuffer::new();
+    fn a_fast_refresh_drives_every_pixel_that_was_gray() {
+        let shown = page(1);
         let mut next = Framebuffer::new();
-        next.clear(false);
-        let mut out = [0u8; 2 * ROW_BYTES];
-        for (plane, inside, outside) in [(Plane::Bw, 0x00, 0xFF), (Plane::Red, 0x00, 0x00)] {
-            fill_rows([&shown, &next], Hold::White, &(25..50), plane, 7, &mut out);
-            for (at, byte) in out.iter().enumerate() {
-                let expected = if (25..50).contains(&(at % ROW_BYTES)) {
-                    inside
-                } else {
-                    outside
-                };
-                assert_eq!(*byte, expected, "{plane:?} {at}");
-            }
+        next.clear(true);
+        next.blit_bitmap(0, 3, &[0xFF; ROW_BYTES / 2], 400, 1, false);
+        let mut old = [0; ROW_BYTES];
+        fill_rows_leaving_gray(&shown, &next, 3, &mut old);
+        for (at, old) in old.into_iter().enumerate() {
+            let new = next.bytes()[3 * ROW_BYTES + at];
+            let expected = match tone(&shown, at) {
+                0 => 0x00,
+                2 => !new,
+                _ => 0xFF,
+            };
+            assert_eq!(old, expected, "{at}");
         }
+    }
+
+    #[test]
+    fn the_planes_and_sequences_are_the_controllers() {
+        assert_eq!(ram_command(RamPlane::Old), 0x26);
+        assert_eq!(ram_command(RamPlane::New), 0x24);
+        // Neither loads a waveform and refreshes with it in one go.
+        for pass in [TextPass::Normal, TextPass::Clean] {
+            assert_eq!(load_panel_vcom(pass)[0] & 0x04, 0);
+        }
+        assert_eq!(UPDATE_SEQUENCE[0] & 0x10, 0);
     }
 }
