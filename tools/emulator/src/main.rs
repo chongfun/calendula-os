@@ -1283,6 +1283,28 @@ impl Emulator {
                     selection,
                 })
             }
+            StorageCommand::ShowBookFolder { request_id } => {
+                let Some(index) = ReaderSource::from_book_id(self.state.book_id).sd_index() else {
+                    return self.library_event(LibraryEvent::RowFailed { request_id });
+                };
+                // Rebuild the way down to the listing the book was picked
+                // from. Every folder below the root lists alike on this card.
+                let (depth, picks) = self.open_book_listing.clone();
+                let mut level = self.library_root_counts;
+                self.library_parent.clear();
+                for row in picks {
+                    self.library_parent.push((level.0, level.1, row));
+                    level = (4, 3);
+                }
+                self.library_event(LibraryEvent::FolderListed {
+                    request_id: Some(request_id),
+                    browse_epoch: self.state.library_browse_epoch,
+                    depth,
+                    count: level.0,
+                    books: level.1,
+                    selection: index,
+                })
+            }
             _ => {}
         }
     }
@@ -1704,6 +1726,7 @@ impl Emulator {
             self.library_entries.clear();
             self.library_folder.clear();
             self.library_parent.clear();
+            self.open_book_listing = (0, Vec::new());
             self.library_root_counts = (count, count);
             self.library_entries
                 .extend((0..count).map(|index| (format!("SD Book {}", index + 1), false)));
@@ -2237,6 +2260,7 @@ impl Emulator {
             Some(StorageCommand::ChooseLibraryRow { .. }) => Some("ChooseLibraryRow"),
             Some(StorageCommand::LeaveLibraryFolder { .. }) => Some("LeaveLibraryFolder"),
             Some(StorageCommand::AdoptTitleIndex { .. }) => Some("AdoptTitleIndex"),
+            Some(StorageCommand::ShowBookFolder { .. }) => Some("ShowBookFolder"),
             None => None,
         }
     }
@@ -6448,6 +6472,22 @@ mod tests {
         });
         assert_eq!(emu.state.view, app_core::AppView::Reading);
         assert_eq!(emu.open_book_listing.0, 1);
+        assert_eq!(emu.open_library_row(), Some(0));
+
+        // A scan leaves a card with no folders, so the sheet's Library
+        // lists the root and not the folder the book was picked from.
+        emu.set_hold_storage(false);
+        emu.library_event(LibraryEvent::Scanned {
+            count: 3,
+            catalog_epoch: emu.state.catalog_epoch.wrapping_add(1),
+        });
+        assert_eq!(emu.state.view, app_core::AppView::Reading);
+        emu.input(Button::Back);
+        assert!(emu.state.reading_overlay.is_bezel_sheet());
+        emu.input(Button::Previous);
+        assert_eq!(emu.state.view, app_core::AppView::Library);
+        assert!(emu.state.library_browse.is_idle());
+        assert_eq!((emu.state.library_depth, emu.state.library_count), (0, 3));
         assert_eq!(emu.open_library_row(), Some(0));
     }
 
@@ -11867,48 +11907,57 @@ mod tests {
             DisplayOrientation::LandscapeButtonsBottom
         );
         assert_eq!(emu.state().selection, 6);
-        assert_landscape_footer(&emu, 7, 10);
+        assert_landscape_footer(&emu, 7, 11);
         let top_row_typeface = row_pixels(&emu, 0);
 
         press(&mut emu, Button::Next);
         assert_eq!(emu.state().selection, 7);
-        assert_landscape_footer(&emu, 8, 10);
+        assert_landscape_footer(&emu, 8, 11);
         let bottom_row_front_buttons = row_pixels(&emu, 7);
 
         press(&mut emu, Button::Next);
         assert_eq!(emu.state().selection, 8);
-        assert_landscape_footer(&emu, 9, 10);
+        assert_landscape_footer(&emu, 9, 11);
         let bottom_row_images = row_pixels(&emu, 7);
         assert_ne!(
             bottom_row_images, bottom_row_front_buttons,
             "stepping to row 8 must scroll to reveal Images"
         );
 
-        // Margins is the last row.
         press(&mut emu, Button::Next);
         assert_eq!(emu.state().selection, 9);
-        assert_landscape_footer(&emu, 10, 10);
+        assert_landscape_footer(&emu, 10, 11);
         let bottom_row_margins = row_pixels(&emu, 7);
         assert_ne!(
             bottom_row_margins, bottom_row_images,
             "stepping to row 9 must scroll to reveal Margins"
         );
 
-        // Wraparound forward (9 -> 0) and backward (0 -> 9).
+        // Key sheet is the last row.
+        press(&mut emu, Button::Next);
+        assert_eq!(emu.state().selection, 10);
+        assert_landscape_footer(&emu, 11, 11);
+        let bottom_row_key_sheet = row_pixels(&emu, 7);
+        assert_ne!(
+            bottom_row_key_sheet, bottom_row_margins,
+            "stepping to row 10 must scroll to reveal Key sheet"
+        );
+
+        // Wraparound forward (10 -> 0) and backward (0 -> 10).
         press(&mut emu, Button::Next);
         assert_eq!(emu.state().selection, 0);
-        assert_landscape_footer(&emu, 1, 10);
+        assert_landscape_footer(&emu, 1, 11);
         assert_eq!(row_pixels(&emu, 0), top_row_typeface);
 
         press(&mut emu, Button::Previous);
-        assert_eq!(emu.state().selection, 9);
-        assert_landscape_footer(&emu, 10, 10);
-        assert_eq!(row_pixels(&emu, 7), bottom_row_margins);
+        assert_eq!(emu.state().selection, 10);
+        assert_landscape_footer(&emu, 11, 11);
+        assert_eq!(row_pixels(&emu, 7), bottom_row_key_sheet);
 
         // Move back to Orientation (row 6) -> LandscapeButtonsTop.
-        press(&mut emu, Button::Previous);
-        press(&mut emu, Button::Previous);
-        press(&mut emu, Button::Previous);
+        for _ in 0..4 {
+            press(&mut emu, Button::Previous);
+        }
         assert_eq!(emu.state().selection, 6);
         press(&mut emu, Button::Confirm);
         assert_eq!(
@@ -11916,31 +11965,26 @@ mod tests {
             DisplayOrientation::LandscapeButtonsTop
         );
         assert_eq!(emu.state().selection, 6);
-        assert_landscape_footer(&emu, 7, 10);
+        assert_landscape_footer(&emu, 7, 11);
 
-        press(&mut emu, Button::Next);
-        assert_eq!(emu.state().selection, 7);
-        assert_landscape_footer(&emu, 8, 10);
-        press(&mut emu, Button::Next);
-        assert_eq!(emu.state().selection, 8);
-        assert_landscape_footer(&emu, 9, 10);
-
-        press(&mut emu, Button::Next);
-        assert_eq!(emu.state().selection, 9);
-        assert_landscape_footer(&emu, 10, 10);
+        for row in 7..=10 {
+            press(&mut emu, Button::Next);
+            assert_eq!(emu.state().selection, row);
+            assert_landscape_footer(&emu, usize::from(row) + 1, 11);
+        }
 
         // Wraparound in LandscapeButtonsTop.
         press(&mut emu, Button::Next);
         assert_eq!(emu.state().selection, 0);
-        assert_landscape_footer(&emu, 1, 10);
+        assert_landscape_footer(&emu, 1, 11);
         press(&mut emu, Button::Previous);
-        assert_eq!(emu.state().selection, 9);
-        assert_landscape_footer(&emu, 10, 10);
+        assert_eq!(emu.state().selection, 10);
+        assert_landscape_footer(&emu, 11, 11);
 
         // Rotate back to PortraitButtonsLeft and verify indicator is omitted.
-        press(&mut emu, Button::Previous);
-        press(&mut emu, Button::Previous);
-        press(&mut emu, Button::Previous);
+        for _ in 0..4 {
+            press(&mut emu, Button::Previous);
+        }
         assert_eq!(emu.state().selection, 6);
         press(&mut emu, Button::Confirm);
         assert_eq!(

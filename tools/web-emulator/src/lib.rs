@@ -921,6 +921,22 @@ impl WebEmulator {
                     selection as u16,
                 )
             }
+            StorageCommand::ShowBookFolder { request_id } => {
+                // The folder that holds the open book, with the cursor on it.
+                let open = ReaderSource::from_book_id(self.state.book_id).sd_index();
+                match open.filter(|&book| usize::from(book) < books::SHELF.len()) {
+                    Some(book) => {
+                        let folder = books::SHELF[usize::from(book)].folder;
+                        let selection = library::listing(folder)
+                            .iter()
+                            .position(|&row| row == Row::Book(book))
+                            .unwrap_or(0);
+                        self.library_path = folder.to_owned();
+                        folder_listed(Some(request_id), epoch, folder, selection as u16)
+                    }
+                    None => LibraryEvent::RowFailed { request_id },
+                }
+            }
             _ => return,
         };
         self.state = self.state.apply_library_event(self.ctx, event);
@@ -1136,7 +1152,7 @@ impl WebEmulator {
                 line_spacing: self.state.line_spacing as u8,
                 font_weight: self.state.font_weight as u8,
                 font_family: self.state.font_family as u8,
-                front_buttons: self.state.front_buttons as u8,
+                front_buttons: self.state.front_keys().as_u8(),
                 alignment: self.state.alignment as u8,
                 image_mode: self.state.image_mode as u8,
                 margins: self.state.margins as u8,
@@ -2584,6 +2600,90 @@ mod tests {
             reloaded.restore(emu.snapshot);
             assert_eq!(reloaded.state.clock_format, format);
             assert_eq!(reloaded.state.margins, display::font::Margins::Wide);
+        }
+    }
+
+    /// The key sheet's Library opens in the open book's folder, on its row,
+    /// wherever browsing was left, and Back climbs out to the page.
+    #[test]
+    fn the_sheets_library_opens_in_the_open_books_folder() {
+        let _turn = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut emu = booted();
+        let mut now = 3000.0;
+        // Into Science Fiction, then H. G. Wells, and open its second book.
+        press(
+            &mut emu,
+            &mut now,
+            &[Button::Back, Button::Previous, Button::Confirm],
+        );
+        press(&mut emu, &mut now, &[Button::Previous, Button::Confirm]);
+        press(&mut emu, &mut now, &[Button::Next, Button::Confirm]);
+        assert_eq!(emu.state.view, AppView::Reading);
+        let book = reading_shelf_index(&emu);
+        assert_eq!(
+            SHELF[usize::from(book)].folder,
+            "Science Fiction/H. G. Wells"
+        );
+        let place = (emu.state.chapter, emu.state.page);
+
+        // Leave browsing at the root, then come back to the page.
+        go_home(&mut emu, &mut now);
+        press(
+            &mut emu,
+            &mut now,
+            &[Button::Back, Button::Back, Button::Back],
+        );
+        assert_eq!(
+            (emu.state.view, emu.library_path.as_str()),
+            (AppView::Library, "")
+        );
+        press(&mut emu, &mut now, &[Button::Back, Button::Confirm]);
+        assert_eq!(emu.state.view, AppView::Reading);
+
+        press(&mut emu, &mut now, &[Button::Back]);
+        assert!(emu.state.reading_overlay.is_bezel_sheet());
+        press(&mut emu, &mut now, &[Button::Previous]);
+        assert_eq!(emu.state.view, AppView::Library);
+        assert_eq!(emu.library_path, "Science Fiction/H. G. Wells");
+        assert_eq!(emu.state.library_depth, 2);
+        let rows = library::listing(&emu.library_path);
+        assert_eq!(rows[usize::from(emu.state.selection)], Row::Book(book));
+
+        press(&mut emu, &mut now, &[Button::Back, Button::Back]);
+        assert_eq!(
+            (emu.state.view, emu.state.library_depth),
+            (AppView::Library, 0)
+        );
+        press(&mut emu, &mut now, &[Button::Back]);
+        assert_eq!(emu.state.view, AppView::Reading);
+        assert_eq!(reading_shelf_index(&emu), book);
+        assert_eq!((emu.state.chapter, emu.state.page), place);
+    }
+
+    /// The snapshot keeps the Key sheet setting in the front buttons word,
+    /// so a reload brings back both front-key settings.
+    #[test]
+    fn snapshot_round_trips_the_key_sheet_setting() {
+        let _turn = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        for front in [
+            app_core::FrontButtons::PagesRight,
+            app_core::FrontButtons::PagesLeft,
+        ] {
+            for keys in [app_core::ReadingKeys::Sheet, app_core::ReadingKeys::Direct] {
+                let mut emu = booted();
+                emu.state.front_buttons = front;
+                emu.state.reading_keys = keys;
+                emu.refresh_snapshot();
+                assert_eq!(
+                    emu.snapshot[9],
+                    u32::from(app_core::FrontKeys::new(front, keys).as_u8())
+                );
+
+                let mut reloaded = booted();
+                reloaded.restore(emu.snapshot);
+                assert_eq!(reloaded.state.front_buttons, front);
+                assert_eq!(reloaded.state.reading_keys, keys);
+            }
         }
     }
 

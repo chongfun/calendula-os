@@ -235,8 +235,7 @@ pub struct UiShell<'a> {
     pub library_rescan_percent: Option<u8>,
     #[cfg(feature = "touch-ui")]
     pub input_model: UiInputModel,
-    #[cfg(feature = "touch-ui")]
-    pub touch_return_origin: app_core::ReturnOrigin,
+    pub return_origin: app_core::ReturnOrigin,
     #[cfg(feature = "touch-ui")]
     pub touch_home_continue: app_core::TouchHomeContinue,
     #[cfg(feature = "touch-ui")]
@@ -261,6 +260,9 @@ pub struct UiShell<'a> {
     /// How this frame writes a time: 24-hour, or 12-hour with AM and PM.
     #[cfg(feature = "touch-ui")]
     pub clock_format: app_core::ClockFormat,
+    /// Whether a portrait reading page raises the key sheet before Back and
+    /// Confirm act. The key boards' Settings list shows it.
+    pub key_sheet: bool,
 }
 
 #[cfg(test)]
@@ -317,8 +319,7 @@ mod tests {
             library_rescan_percent: None,
             #[cfg(feature = "touch-ui")]
             input_model: UiInputModel::BezelKeys,
-            #[cfg(feature = "touch-ui")]
-            touch_return_origin: app_core::ReturnOrigin::Home,
+            return_origin: app_core::ReturnOrigin::Home,
             #[cfg(feature = "touch-ui")]
             touch_home_continue: app_core::TouchHomeContinue::OpenGuide,
             #[cfg(feature = "touch-ui")]
@@ -337,6 +338,7 @@ mod tests {
             clock_draft: None,
             #[cfg(feature = "touch-ui")]
             clock_format: app_core::ClockFormat::TwentyFourHour,
+            key_sheet: true,
         };
         for rendered in [format!("{status:?}"), format!("{shell:?}")] {
             assert!(

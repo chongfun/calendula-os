@@ -95,7 +95,7 @@ pub fn set_physical_button_context(request: &RenderRequest) {
         pack_physical_context(PhysicalButtonContext {
             view: request.view,
             orientation: request.orientation,
-            front_buttons: request.front_buttons,
+            front_buttons: request.front_keys.front_buttons(),
             input_model: request.input_model,
         }),
         Ordering::Relaxed,

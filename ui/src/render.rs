@@ -408,10 +408,16 @@ fn render_home(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Option<H
         dash_key(fb, layout, slot, label, slot == 1, hit_map);
         if layout.portrait {
             // Home's keys are its whole menu, so portrait names each one
-            // above its icon. The other screens' icons stand alone.
+            // above its icon, the primary one in bold as landscape sets it.
+            // The other screens' icons stand alone.
+            let style = if slot == 1 {
+                FontStyle::Bold
+            } else {
+                FontStyle::Regular
+            };
             draw_text_centered(
                 fb,
-                literata_small(FontStyle::Regular),
+                literata_small(style),
                 label,
                 layout.key_pos(slot),
                 layout.frame_height - PORTRAIT_KEY_LABEL_LIFT,
@@ -724,12 +730,25 @@ enum LibraryRail {
     Live { back: &'static str },
 }
 
+/// What Back is called on a screen it leaves for `origin`.
+fn back_label(origin: app_core::ReturnOrigin) -> &'static str {
+    match origin {
+        app_core::ReturnOrigin::Reading => "to book",
+        app_core::ReturnOrigin::Home => "home",
+    }
+}
+
 /// What the rail may offer, given what a press would actually do.
 ///
 /// A wait outranks the sheet: while a move or an action is outstanding the
 /// reducer swallows the sheet's keys too, so a rail drawn from the sheet
 /// alone would name three presses that go nowhere.
-fn library_rail(in_folder: bool, menu: app_core::LibraryMenu, move_pending: bool) -> LibraryRail {
+fn library_rail(
+    in_folder: bool,
+    menu: app_core::LibraryMenu,
+    move_pending: bool,
+    origin: app_core::ReturnOrigin,
+) -> LibraryRail {
     if move_pending || matches!(menu, app_core::LibraryMenu::Busy { .. }) {
         LibraryRail::Held
     } else if matches!(menu, app_core::LibraryMenu::Sheet { .. }) {
@@ -738,7 +757,7 @@ fn library_rail(in_folder: bool, menu: app_core::LibraryMenu, move_pending: bool
         LibraryRail::Details
     } else {
         LibraryRail::Live {
-            back: if in_folder { "up" } else { "home" },
+            back: if in_folder { "up" } else { back_label(origin) },
         }
     }
 }
@@ -758,7 +777,12 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
         return;
     }
     let in_folder = !shell.library_folder.is_empty();
-    let rail = library_rail(in_folder, shell.library_menu, shell.library_move_pending);
+    let rail = library_rail(
+        in_folder,
+        shell.library_menu,
+        shell.library_move_pending,
+        shell.return_origin,
+    );
     let has_listing = shell.library_status == UiLibraryStatus::Ready && shell.library_total > 0;
     let has_entries = has_listing && !shell.library_entries.is_empty();
     let total = shell.library_total as usize;
@@ -2572,7 +2596,14 @@ fn render_settings(
     let selected_visible = selected >= start && selected < end;
     let mut no_hit_map: Option<HitMapSink<'_>> = None;
     let _ = &mut no_hit_map;
-    dash_key(fb, layout, 0, "home", false, hit_map);
+    dash_key(
+        fb,
+        layout,
+        0,
+        back_label(shell.return_origin),
+        false,
+        hit_map,
+    );
     dash_key(
         fb,
         layout,
@@ -2589,7 +2620,7 @@ fn render_settings(
     dash_key(fb, layout, 3, "next", false, hit_map);
     heading(fb, layout, "Settings");
 
-    // Portrait fits all settings rows (10 without frontlight, 12 with
+    // Portrait fits all settings rows (11 without frontlight, 13 with
     // frontlight) and preserves room for the typography preview. Landscape
     // scrolls an eight-row window above the position footer.
     let row_step = if layout.portrait {
@@ -2599,7 +2630,7 @@ fn render_settings(
     };
     let mut brightness_buf = [0u8; 8];
     let mut warmth_buf = [0u8; 8];
-    let rows: [(&str, &str); 12] = [
+    let rows: [(&str, &str); 13] = [
         (
             "Typeface",
             font_family_label(shell.font_family, shell.custom_font_name),
@@ -2621,9 +2652,10 @@ fn render_settings(
             "Warmth",
             frontlight_warmth_label(shell.frontlight_warmth, &mut warmth_buf),
         ),
+        ("Key sheet", key_sheet_label(shell.key_sheet)),
     ];
     for (visible_idx, index) in (start..end).enumerate() {
-        let row_index = app_core::settings_row_index(index, false);
+        let row_index = app_core::bezel_settings_row_index(index, shell.frontlight_available);
         let (name, value) = rows[row_index];
         index_row(
             fb,
@@ -2675,12 +2707,13 @@ fn render_settings(
         draw_text_centered(
             fb,
             literata_small(FontStyle::Italic),
-            SETTINGS_KEYS_HINT,
+            settings_hint(shell, selected, true),
             layout.heading_cx,
             SETTINGS_KEYS_HINT_Y,
         );
     } else if total_rows > visible_rows {
-        hinted_position_footer(fb, layout, selected + 1, total_rows, SETTINGS_KEYS_HINT);
+        let hint = settings_hint(shell, selected, layout.portrait);
+        hinted_position_footer(fb, layout, selected + 1, total_rows, hint);
     }
     finish_working_screen(fb, shell, layout);
 }
@@ -2688,6 +2721,22 @@ fn render_settings(
 /// Teaches the side pair's job in Settings, the one binding there that no
 /// key label sits beside. It names the keys by what they do in a book.
 const SETTINGS_KEYS_HINT: &str = "page keys step the value";
+
+/// The hint for the row under the cursor. The Key sheet row says what its
+/// value does, because no other part of the screen shows it. Landscape has
+/// room beside the rail for a short line, and no sheet to describe.
+fn settings_hint(shell: &UiShell<'_>, selected: usize, portrait: bool) -> &'static str {
+    let row = app_core::bezel_settings_row_index(selected, shell.frontlight_available);
+    if row != app_core::SETTING_KEY_SHEET {
+        SETTINGS_KEYS_HINT
+    } else if !portrait {
+        "used on portrait pages"
+    } else if shell.key_sheet {
+        "on: a first press shows the keys"
+    } else {
+        "off: one press goes home or opens contents"
+    }
+}
 
 /// Baseline of the hint in portrait, between the heading rule and the rows.
 const SETTINGS_KEYS_HINT_Y: i16 = 80;
@@ -3108,13 +3157,12 @@ fn push_rail_key(
     }
 }
 
-/// Rows from the bottom of a portrait frame up to the top of the rule that
-/// marks the primary key, which is the top of the key strip's ink. The
-/// icon's top edge is 36 rows up.
-pub const PORTRAIT_PRIMARY_MARK_LIFT: i16 = 43;
+/// Rows from the bottom of a portrait frame up to the top of the key strip.
+/// The icons' top edge is 36 rows up, and the rows between stay clear.
+pub const PORTRAIT_KEY_STRIP_LIFT: i16 = 43;
 
 /// Rows from the bottom of a portrait frame up to the baseline of Home's
-/// key labels, clear of the primary mark below them.
+/// key labels, which sit above the key strip.
 const PORTRAIT_KEY_LABEL_LIFT: i16 = 52;
 
 /// An em-dash faces the physical button; the label is letterspaced
@@ -3133,8 +3181,8 @@ fn dash_key(
     push_rail_key(fb, layout, slot, hit_map);
     if layout.portrait {
         // Portrait keys are named by a 1bpp icon centered over the button,
-        // not by a letterspaced label. A short rule above the icon marks
-        // the primary key, where landscape sets the label in bold.
+        // not by a letterspaced label. The icons carry no primary mark:
+        // only Home says which key is primary, in its bold label.
         let glyph = crate::icons::icon_for_label(label);
         let x = layout.key_pos(slot) - crate::icons::ICON_SIZE / 2;
         crate::icons::draw_icon(
@@ -3143,18 +3191,6 @@ fn dash_key(
             x,
             layout.frame_height - 24 - crate::icons::ICON_SIZE / 2,
         );
-        if primary {
-            fill_rect(
-                fb,
-                Rect::new(
-                    x as u16,
-                    (layout.frame_height - PORTRAIT_PRIMARY_MARK_LIFT) as u16,
-                    crate::icons::ICON_SIZE as u16,
-                    2,
-                ),
-                false,
-            );
-        }
         return;
     }
     let style = if primary {
@@ -3199,7 +3235,7 @@ fn dash_unused(fb: &mut Framebuffer, layout: ShellLayout, slot: usize) {
 /// The summoned reading key sheet: portrait reading stays chrome-free, and
 /// a named-key press raises this white band over the page's bottom edge.
 /// A hairline closes its top edge. Inside sit the status line and four
-/// icons, each over the button it names. Paging dismisses it.
+/// icons, each over the button it names. A turn on the side keys dismisses it.
 pub fn render_reading_sheet(
     fb: &mut Framebuffer,
     orientation: UiOrientation,
@@ -3327,8 +3363,8 @@ fn render_reading_sheet_inner(
     draw_reading_sheet_status(fb, top, width as i16, status);
     dash_key(fb, layout, 0, "home", false, hit_map);
     dash_key(fb, layout, 1, "contents", true, hit_map);
-    dash_key(fb, layout, 2, "previous", false, hit_map);
-    dash_key(fb, layout, 3, "next", false, hit_map);
+    dash_key(fb, layout, 2, "library", false, hit_map);
+    dash_key(fb, layout, 3, "settings", false, hit_map);
 }
 
 /// Width of the rule under a heading, and so the width a heading has.
@@ -3746,6 +3782,14 @@ pub(crate) fn orientation_label(orientation: UiOrientation) -> &'static str {
     }
 }
 
+fn key_sheet_label(on: bool) -> &'static str {
+    if on {
+        "on"
+    } else {
+        "off"
+    }
+}
+
 fn front_buttons_label(pages_left: bool) -> &'static str {
     if pages_left {
         "pages left"
@@ -3996,12 +4040,17 @@ mod tests {
     fn a_wait_leaves_one_live_key_whatever_the_depth() {
         for in_folder in [true, false] {
             assert_eq!(
-                library_rail(in_folder, BUSY, false),
+                library_rail(in_folder, BUSY, false, app_core::ReturnOrigin::Home),
                 LibraryRail::Held,
                 "a picked action, in_folder={in_folder}"
             );
             assert_eq!(
-                library_rail(in_folder, app_core::LibraryMenu::None, true),
+                library_rail(
+                    in_folder,
+                    app_core::LibraryMenu::None,
+                    true,
+                    app_core::ReturnOrigin::Home
+                ),
                 LibraryRail::Held,
                 "a move through the tree, in_folder={in_folder}"
             );
@@ -4043,7 +4092,12 @@ mod tests {
             LibraryFooterLine::Rescanning
         );
         assert_eq!(
-            library_rail(false, app_core::LibraryMenu::None, true),
+            library_rail(
+                false,
+                app_core::LibraryMenu::None,
+                true,
+                app_core::ReturnOrigin::Home
+            ),
             LibraryRail::Held,
             "and the rail still offers only home"
         );
@@ -4054,22 +4108,42 @@ mod tests {
     #[test]
     fn a_move_outranks_the_sheet() {
         let sheet = app_core::LibraryMenu::Sheet { row: 0 };
-        assert_eq!(library_rail(true, sheet, false), LibraryRail::Sheet);
-        assert_eq!(library_rail(true, sheet, true), LibraryRail::Held);
+        assert_eq!(
+            library_rail(true, sheet, false, app_core::ReturnOrigin::Home),
+            LibraryRail::Sheet
+        );
+        assert_eq!(
+            library_rail(true, sheet, true, app_core::ReturnOrigin::Home),
+            LibraryRail::Held
+        );
     }
 
     /// With nothing outstanding the whole rail acts, and Back is a level
     /// inside a folder and the way out at the root.
     #[test]
     fn an_idle_library_offers_the_rail_it_can_keep() {
+        let home = app_core::ReturnOrigin::Home;
+        let page = app_core::ReturnOrigin::Reading;
+        let none = app_core::LibraryMenu::None;
         assert_eq!(
-            library_rail(true, app_core::LibraryMenu::None, false),
+            library_rail(true, none, false, home),
             LibraryRail::Live { back: "up" }
         );
         assert_eq!(
-            library_rail(false, app_core::LibraryMenu::None, false),
+            library_rail(false, none, false, home),
             LibraryRail::Live { back: "home" }
         );
+        // A Library the key sheet opened leaves for the page at its root.
+        assert_eq!(
+            library_rail(true, none, false, page),
+            LibraryRail::Live { back: "up" }
+        );
+        assert_eq!(
+            library_rail(false, none, false, page),
+            LibraryRail::Live { back: "to book" }
+        );
+        // A wait leaves for Home whichever way the reader came in.
+        assert_eq!(library_rail(false, none, true, page), LibraryRail::Held);
     }
 
     #[test]
@@ -5019,8 +5093,7 @@ mod tests {
             library_rescan_percent: percent,
             #[cfg(feature = "touch-ui")]
             input_model: crate::UiInputModel::BezelKeys,
-            #[cfg(feature = "touch-ui")]
-            touch_return_origin: app_core::ReturnOrigin::Home,
+            return_origin: app_core::ReturnOrigin::Home,
             #[cfg(feature = "touch-ui")]
             touch_home_continue: app_core::TouchHomeContinue::OpenGuide,
             #[cfg(feature = "touch-ui")]
@@ -5039,6 +5112,7 @@ mod tests {
             clock_draft: None,
             #[cfg(feature = "touch-ui")]
             clock_format: app_core::ClockFormat::TwentyFourHour,
+            key_sheet: true,
         }
     }
 
@@ -5052,29 +5126,35 @@ mod tests {
         }
     }
 
-    /// The portrait key strip marks the primary key with a rule above its
-    /// icon and leaves the other keys bare.
+    /// The portrait key strip draws bare icons, with nothing between the
+    /// top of the strip and the icons for any key.
     #[test]
-    fn portrait_marks_the_primary_key_above_its_icon() {
+    fn portrait_key_icons_carry_no_mark() {
         let orientation = UiOrientation::PortraitButtonsLeft;
         let layout = ShellLayout::for_orientation(orientation);
-        let mut fb = Framebuffer::new();
-        fb.set_frame(frame_for(orientation));
-        let shell = UiShell {
-            library_move_pending: false,
-            library_rescanning: false,
-            ..rescan_shell(orientation, None)
-        };
-        render_shell(&mut fb, &shell);
-        let mark_top = layout.frame_height - PORTRAIT_PRIMARY_MARK_LIFT;
-        let icon_top = layout.frame_height - 36;
-        let marked = |slot: usize| {
-            let x = layout.key_pos(slot);
-            has_black_pixel_in_rect(&fb, x - 12, mark_top, x + 12, icon_top)
-        };
-        assert!(marked(1), "the open key is the Library's primary key");
-        for slot in [0, 2, 3] {
-            assert!(!marked(slot), "slot {slot} is not primary");
+        for view in [UiView::Library, UiView::Settings, UiView::Home] {
+            let mut fb = Framebuffer::new();
+            fb.set_frame(frame_for(orientation));
+            let shell = UiShell {
+                view,
+                library_move_pending: false,
+                library_rescanning: false,
+                ..rescan_shell(orientation, None)
+            };
+            render_shell(&mut fb, &shell);
+            let strip_top = layout.frame_height - PORTRAIT_KEY_STRIP_LIFT;
+            let icon_top = layout.frame_height - 36;
+            for slot in 0..4 {
+                let x = layout.key_pos(slot);
+                assert!(
+                    !has_black_pixel_in_rect(&fb, x - 12, strip_top, x + 12, icon_top),
+                    "{view:?} slot {slot}"
+                );
+                assert!(
+                    has_black_pixel_in_rect(&fb, x - 12, icon_top, x + 12, icon_top + 24),
+                    "{view:?} slot {slot} has its icon"
+                );
+            }
         }
     }
 
@@ -5095,7 +5175,7 @@ mod tests {
             };
             render_shell(&mut fb, &shell);
             let top = layout.frame_height - PORTRAIT_KEY_LABEL_LIFT - 14;
-            let bottom = layout.frame_height - PORTRAIT_PRIMARY_MARK_LIFT;
+            let bottom = layout.frame_height - PORTRAIT_KEY_STRIP_LIFT;
             [0usize, 1, 2, 3].map(|slot| {
                 let x = layout.key_pos(slot);
                 has_black_pixel_in_rect(&fb, x - 40, top, x + 40, bottom)
@@ -5157,7 +5237,7 @@ mod tests {
         let top = layout.frame_height
             - crate::reading::PORTRAIT_READING_SHEET_HEIGHT
             - crate::reading::PORTRAIT_READING_SHEET_STATUS_HEIGHT;
-        let rail_top = layout.frame_height - PORTRAIT_PRIMARY_MARK_LIFT;
+        let rail_top = layout.frame_height - PORTRAIT_KEY_STRIP_LIFT;
         let draw = |status: ReadingSheetStatus<'_>| {
             let mut fb = Framebuffer::new();
             fb.set_frame(frame_for(orientation));
@@ -6759,30 +6839,31 @@ mod tests {
         assert_eq!(tap(&map, ls_x1 + 10, row1_y), None);
         fb.set_frame(frame_for(UiOrientation::PortraitButtonsLeft));
 
-        // Portrait Settings exposes 10 rows without frontlight and 12 with frontlight.
+        // Portrait Settings exposes 11 rows without frontlight and 13 with
+        // frontlight. The last one is the Key sheet row.
         shell.view = UiView::Settings;
         shell.frontlight_available = false;
         render_shell_with_hit_map(&mut fb, &shell, &mut map);
         assert_eq!(
-            tap(&map, 200, (118 + 9 * SETTINGS_ROW_STEP) as u16),
+            tap(&map, 200, (118 + 10 * SETTINGS_ROW_STEP) as u16),
             Some(UiAction::ListRow {
                 view: app_core::AppView::Settings,
-                row: 9,
+                row: 10,
                 toggle_expand: false,
             })
         );
-        assert_eq!(tap(&map, 200, (118 + 10 * SETTINGS_ROW_STEP) as u16), None);
+        assert_eq!(tap(&map, 200, (118 + 11 * SETTINGS_ROW_STEP) as u16), None);
         shell.frontlight_available = true;
         render_shell_with_hit_map(&mut fb, &shell, &mut map);
         assert_eq!(
-            tap(&map, 200, (118 + 11 * SETTINGS_ROW_STEP) as u16),
+            tap(&map, 200, (118 + 12 * SETTINGS_ROW_STEP) as u16),
             Some(UiAction::ListRow {
                 view: app_core::AppView::Settings,
-                row: 11,
+                row: 12,
                 toggle_expand: false,
             })
         );
-        assert_eq!(tap(&map, 200, (118 + 12 * SETTINGS_ROW_STEP) as u16), None);
+        assert_eq!(tap(&map, 200, (118 + 13 * SETTINGS_ROW_STEP) as u16), None);
 
         // Landscape BezelKeys Settings uses LANDSCAPE_SETTINGS_ROW_STEP and keeps row 7 above the footer.
         let mut ls_settings = shell;
@@ -8524,6 +8605,24 @@ mod tests {
     }
 
     #[test]
+    fn the_key_sheet_hint_fits_beside_the_landscape_rail() {
+        let layout = ShellLayout::for_orientation(UiOrientation::LandscapeButtonsBottom);
+        let mut shell = rescan_shell(UiOrientation::LandscapeButtonsBottom, None);
+        shell.view = UiView::Settings;
+        let row = app_core::settings_item_count(false) as usize;
+        let italic = literata_small(FontStyle::Italic);
+        for key_sheet in [true, false] {
+            shell.key_sheet = key_sheet;
+            let hint = settings_hint(&shell, row, false);
+            assert_ne!(hint, SETTINGS_KEYS_HINT);
+            assert!(24 + measure_text(italic, hint) as i16 <= layout.content_x);
+            // Portrait says what each value does.
+            assert_ne!(settings_hint(&shell, row, true), hint);
+        }
+        assert_eq!(settings_hint(&shell, 0, true), SETTINGS_KEYS_HINT);
+    }
+
+    #[test]
     fn settings_position_footer_shows_when_overflowing_and_omits_when_all_rows_fit() {
         for frontlight_available in [false, true] {
             let total = usize::from(app_core::settings_item_count_for_model(
@@ -8745,7 +8844,7 @@ mod tests {
                         0,
                         bounds.bottom + 1,
                         fb_base.frame_width() as i16,
-                        fb_base.frame_height() as i16 - PORTRAIT_PRIMARY_MARK_LIFT,
+                        fb_base.frame_height() as i16 - PORTRAIT_KEY_STRIP_LIFT,
                     ),
                     "ink leaked below preview bottom (frontlight={frontlight})"
                 );
@@ -8813,7 +8912,7 @@ mod tests {
                             0,
                             bounds.bottom + 1,
                             fb_var.frame_width() as i16,
-                            fb_var.frame_height() as i16 - PORTRAIT_PRIMARY_MARK_LIFT,
+                            fb_var.frame_height() as i16 - PORTRAIT_KEY_STRIP_LIFT,
                         ),
                         "variant {idx} leaked below preview bottom"
                     );
@@ -8898,7 +8997,7 @@ mod tests {
                         0,
                         bounds.bottom + 1,
                         fb_lr.frame_width() as i16,
-                        fb_lr.frame_height() as i16 - PORTRAIT_PRIMARY_MARK_LIFT,
+                        fb_lr.frame_height() as i16 - PORTRAIT_KEY_STRIP_LIFT,
                     ),
                     "Large Relaxed leaked below preview bottom (frontlight={frontlight})"
                 );
