@@ -3269,7 +3269,10 @@ families too.
   letters are written at sleep and when the layout changes, if there are new
   ones. A wake reads both and loads the font only when a page has a new letter.
   A file is written over the last one in place, and its checksum shows a write
-  that was cut short. Files of families that are gone are deleted when another
+  that was cut short. It also holds where the fonts start on the card and their
+  dates. A damaged font can have the identity of a good one, so what was saved
+  from it is passed over once a good copy replaces it. A book keeps its line
+  breaks, which go by the identity alone. Files of families that are gone are deleted when another
   family is measured. Raise the digit in `MAGIC` when letters are drawn
   differently, and `MEASURE_REVISION` when they are measured differently.
 - **Drawing.** `prepare_letters` draws the letters a page needs before the page
