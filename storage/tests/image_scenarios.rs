@@ -1314,52 +1314,60 @@ fn a_rebuild_fails_closed_when_stale_refit_stage_cannot_be_removed() {
     card.delete(&index_path);
     card.put_short(&index_path, &corrupt);
 
-    let mut hit_stage_gate = None;
-    for probe in 0..64u32 {
-        let trial = card.duplicate();
-        trial.disk.fail_after_writes(probe);
-        let mut device = Device::wake(&trial);
-        try_open(&mut device);
-        let fired = trial.disk.failed();
-        let clean = trial.duplicate();
-        let stage_present = clean.read(&stage_path).is_some();
-        let index_bytes = clean.read(&index_path);
-        let has_valid_magic = index_bytes
-            .as_deref()
-            .is_some_and(|b| b.starts_with(&proto::image::index::IMAGE_INDEX_MAGIC));
-        assert!(
-            !(stage_present && has_valid_magic),
-            "probe {probe}: rebuilt IMAGES.BIN published while IMGREF.TMP still exists"
-        );
-        if stage_present {
-            assert_eq!(
-                clean.read(&book_path),
-                None,
-                "probe {probe}: must not publish BOOK.BIN while IMGREF.TMP still exists"
+    // The lasting fault stops the card at each write in turn. The passing one
+    // lets later writes land, so a build that went on without its pictures
+    // would publish `BOOK.BIN`.
+    for fault in ["lasting", "passing"] {
+        let mut hit_stage_gate = None;
+        for probe in 0..64u32 {
+            let trial = card.duplicate();
+            if fault == "passing" {
+                trial.disk.refuse_write_after(probe);
+            } else {
+                trial.disk.fail_after_writes(probe);
+            }
+            let mut device = Device::wake(&trial);
+            try_open(&mut device);
+            let fired = trial.disk.failed();
+            let clean = trial.duplicate();
+            let stage_present = clean.read(&stage_path).is_some();
+            let index_bytes = clean.read(&index_path);
+            let has_valid_magic = index_bytes
+                .as_deref()
+                .is_some_and(|b| b.starts_with(&proto::image::index::IMAGE_INDEX_MAGIC));
+            assert!(
+                !(stage_present && has_valid_magic),
+                "{fault} {probe}: rebuilt IMAGES.BIN published while IMGREF.TMP still exists"
             );
-            if index_bytes.as_deref().is_some_and(|b| b.is_empty()) {
-                hit_stage_gate = Some(clean);
+            if stage_present {
+                assert_eq!(
+                    clean.read(&book_path),
+                    None,
+                    "{fault} {probe}: must not publish BOOK.BIN while IMGREF.TMP still exists"
+                );
+                if index_bytes.as_deref().is_some_and(|b| b.is_empty()) {
+                    hit_stage_gate = Some(clean);
+                }
+            }
+            if !fired {
+                break;
             }
         }
-        if !fired {
-            break;
-        }
-    }
-    let gated =
-        hit_stage_gate.expect("sweep did not hit IMGREF.TMP removal failure during rebuild");
-    assert!(gated.read(&stage_path).is_some());
+        let gated = hit_stage_gate
+            .unwrap_or_else(|| panic!("{fault}: no write fault refused the IMGREF.TMP removal"));
 
-    // A subsequent healthy open removes `IMGREF.TMP`, rebuilds `IMAGES.BIN`,
-    // and decodes all pictures.
-    let mut device = Device::wake(&gated);
-    open_book(&mut device);
-    device.settle();
-    assert!(device.store.book_images_settled(), "{:?}", device.log);
-    assert_eq!(gated.read(&stage_path), None);
-    let pack = gated.read(&format!("{dir}/{pack_name}")).expect("pack");
-    let records = pack_records(&pack);
-    assert_eq!(records.len(), 2, "{records:?}");
-    assert!(records.contains(&(64, 64)), "{records:?}");
+        // A subsequent healthy open removes `IMGREF.TMP`, rebuilds `IMAGES.BIN`,
+        // and decodes all pictures.
+        let mut device = Device::wake(&gated);
+        open_book(&mut device);
+        device.settle();
+        assert!(device.store.book_images_settled(), "{:?}", device.log);
+        assert_eq!(gated.read(&stage_path), None);
+        let pack = gated.read(&format!("{dir}/{pack_name}")).expect("pack");
+        let records = pack_records(&pack);
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert!(records.contains(&(64, 64)), "{records:?}");
+    }
 }
 
 /// Whether the book's published index says it has images.
