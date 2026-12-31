@@ -5,10 +5,10 @@
 # The panel geometry is compile-time in the firmware, so each geometry is a
 # separate wasm build. A crate always emits one file name, so this script
 # builds each one in turn and copies it under a per-board name. index.html
-# picks one from ?board=. The default, x4-pro, loads the X4 build. The page
-# fetches the reader (tools/web-reader) only when a visitor opens a book. The
-# font converter behind fonts.html (tools/web-fonts) is the same for every
-# board, and is fetched when a visitor chooses a font.
+# picks one from ?board=. The default, x4-pro, and sticky load the X4 build.
+# The page fetches the reader (tools/web-reader) only when a visitor opens a
+# book. The font converter behind fonts.html (tools/web-fonts) is the same for
+# every board, and is fetched when a visitor chooses a font.
 #
 # Usage: tools/build-web.sh [OUT_DIR]     (default: _site)
 set -euo pipefail

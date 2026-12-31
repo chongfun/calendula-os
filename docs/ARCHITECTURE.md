@@ -1623,7 +1623,9 @@ frame, described with the hub's light rows above.
 Both native (`--input-model touch-first`)
 and web (`?model=touch-first`) emulators expose explicit model selection alongside
 the `BezelKeys` default. The web page opens on `?board=x4-pro`, which loads the
-X4 build and selects `TouchFirst` with the frontlight available. An unchanged-layout Library or Settings return
+X4 build and selects `TouchFirst` with the frontlight available.
+`?board=sticky` does the same without the frontlight or the Home key, and its OK
+key clicks as Confirm and holds as Power. An unchanged-layout Library or Settings return
 preserves the exact requested position, including chapter/page zero:
 `resume_at_start: false` prevents the open sequence from interpreting zero
 as a request to load an older saved place. The exact return also preserves
@@ -3462,6 +3464,24 @@ orientation change lands on the same text even inside a multi-page paragraph.
 When `-places-v2` is absent, legacy `-places-v1` paragraph block indices are
 restored lazily per book without overwriting `-places-v1`.
 
+Buttons by the reader take it to a screen: Home, Library, a page of the book,
+Contents, Wireless and Settings on every board, plus the Type sheet on the
+touch boards and the hub's light tracks on the X4 Pro. They sit in a row under the reader, or in a
+column beside it in a wide window. Each button calls `x4_show(screen, now)`.
+The call starts from Home as a wake leaves it, then walks to the screen with
+the reducer's own inputs: touch actions on the touch shell, the positional
+Home keys and Confirm on the key boards. The steps on the way draw nothing,
+so one button is one frame when the book's text is already loaded. No step
+turns a page or picks a book, so the saved places stay as they were. A book
+not read yet takes its first page as its place, as Continue gives it. A type
+choice still on the Type sheet is kept and a Wi-Fi session ends, as before a
+sleep. When the page is still fetching the book's text, that first call draws
+the loading frame and the walk waits; once the text arrives it draws the
+destination in a second frame, and a key, tap or Home press in the meantime
+drops it. `x4_can_show(screen)` says whether the board has
+the screen, and the page hides the buttons it lacks. The row is hidden while a
+visitor's own book is open, because that module has no `x4_show`.
+
 Parity boundary: everything rendered by the shared crates tracks firmware
 changes automatically. The firmware shell (`fw-c3/`) is not compiled; the wasm
 crate carries small stand-ins for it:
@@ -3535,7 +3555,7 @@ Build, check, and deploy:
 
 ```sh
 tools/build-web.sh _site          # pages, books, two wasm modules per board, and the font converter
-python3 -m http.server -d _site   # local check; X4 Pro by default, ?board=x4 or ?board=x3 for the others
+python3 -m http.server -d _site   # local check; X4 Pro by default, ?board=x4, x3 or sticky for the others
 tools/check.sh web-emulator       # fmt, clippy, and host tests for all web modules, both boards
 ```
 

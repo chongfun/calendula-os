@@ -85,6 +85,9 @@ jobs:
       - name: Build X4 Pro release images
         run: tools/build-release.sh x4-pro
 
+      - name: Build Sticky release images
+        run: tools/build-release.sh sticky
+
       - name: Assemble public release assets
         run: |
           mkdir -p target/public-release
@@ -97,6 +100,8 @@ jobs:
           cp target/release-images/update.bin target/public-release/FWUPDATE.BIN
           cp target/release-images/FWUPDX3.BIN target/public-release/FWUPDX3.BIN
           cp target/release-images/FWUPDX4P.BIN target/public-release/FWUPDX4P.BIN
+          cp target/release-images/firmware-sticky.bin target/public-release/firmware-sticky.bin
+          cp target/release-images/FWUPDSTK.BIN target/public-release/FWUPDSTK.BIN
 
       - name: Create GitHub Release
         env:
@@ -112,8 +117,10 @@ jobs:
             target/public-release/FWUPDATE.BIN \
             target/public-release/FWUPDX3.BIN \
             target/public-release/FWUPDX4P.BIN \
+            target/public-release/firmware-sticky.bin \
+            target/public-release/FWUPDSTK.BIN \
             --title "${GITHUB_REF_NAME}" \
-            --notes "CalendulaOS ${GITHUB_REF_NAME} firmware images for Xteink X4, X3, and X4 Pro."
+            --notes "CalendulaOS ${GITHUB_REF_NAME} firmware images for Xteink X4, X3, and X4 Pro, and Seeed reTerminal Sticky."
 
       - name: Publish release firmware to Pages
         env:

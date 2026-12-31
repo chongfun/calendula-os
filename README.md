@@ -21,7 +21,8 @@ To look before you flash, [try the emulator](https://chongfun.github.io/calendul
 in your browser. It is the firmware's own app and rendering code compiled to
 WebAssembly, driving a simulated e-ink panel with a shelf of public-domain
 books. It opens as an X4 Pro you can tap and swipe. The X4 and X3 are one
-click away.
+click away, and buttons under the reader jump to a screen. The page also
+lists what the latest release does.
 
 ## Features
 
@@ -139,11 +140,13 @@ click away.
   shipped with USB flashing disabled in eFuse, or an in-app update from the card
 - **Two ways in on the X4 Pro**: the web flasher or esptool over USB, or an
   in-app update from the card (`FWUPDX4P.BIN`)
+- **Two ways in on the reTerminal Sticky**: the web flasher or esptool over USB,
+  or an in-app update from the card (`FWUPDSTK.BIN`)
 - **Updates over Wi-Fi**: once CalendulaOS is installed, drop the update file
   on the reader's browser page and confirm it on the reader's own screen
 - **A recovery anchor**: updates install to the far OTA slot and slot 0 stays
   pinned as the anchor, so holding **Back + Up** at reset boots back into it
-  (**Right + Power** on the X4 Pro)
+  (**Right + Power** on the X4 Pro, **Down + OK** on the Sticky)
 - **A wrong-board guard** — the X3 and X4 are the same chip, so flashing one
   board's image onto the other used to boot into a blank or scrambled screen
   with no explanation. The device now detects the board at startup, stops, and
@@ -276,11 +279,11 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
 `tools/build-web.sh` builds one emulator wasm per panel geometry, the reader
 that opens a visitor's own EPUB on the page, and the converter behind
 `fonts.html`, which makes a [custom font](docs/CUSTOM_FONTS.md) pack. The X4
-Pro runs the X4 build with the touch-first input model:
+Pro and the Sticky run the X4 build with the touch-first input model:
 
 ```sh
 tools/build-web.sh _site                # X4 + X3 wasm + index.html into _site/
-python3 -m http.server -d _site 8000    # http://localhost:8000 opens the X4 Pro; ?board=x4 or ?board=x3 for the others
+python3 -m http.server -d _site 8000    # http://localhost:8000 opens the X4 Pro; ?board=x4, x3 or sticky for the others
 ```
 
 `.github/workflows/pages.yml` publishes on push to `main`.
@@ -301,7 +304,7 @@ On the X4 Pro, build with `tools/build-release.sh x4-pro` and write
 `tools/cargo-c3.sh run -p fw-c3 --release` flashes over USB. Tagged releases publish app and SD
 images for units without a toolchain or with USB disabled, and the
 [web flasher](https://chongfun.github.io/calendula-os/) installs them on all
-three boards;
+four boards;
 [docs/FLASHING.md](docs/FLASHING.md) covers every path.
 
 ## Documentation

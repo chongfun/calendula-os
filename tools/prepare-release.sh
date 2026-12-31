@@ -9,7 +9,7 @@
 #                    env!("CARGO_PKG_VERSION"), so the tag lies unless this matches.
 #   Cargo.lock       refreshed by the build below.
 #   web/index.html   the flasher's Version cell, Size cell (measured from the
-#                    freshly built X4 and X4 Pro images), and the "vX.Y.Z
+#                    freshly built X4, X4 Pro and Sticky images), and the "vX.Y.Z
 #                    release notes" line.
 #
 # What it deliberately does NOT do: commit, push, tag, or touch GitHub.
@@ -39,7 +39,7 @@ if [[ "$actual_espflash" != "espflash $expected_espflash" ]]; then
   exit 1
 fi
 
-# X4 Pro is a required release asset. Refuse to bump either version
+# The X4 Pro and Sticky are required release assets. Refuse to bump either version
 # before its toolchain is available: otherwise fw-s3/Cargo.lock remains
 # stale while the optional S3 build is silently skipped.
 if [[ ! -f target/toolchains/export-esp.sh ]]; then
@@ -127,19 +127,26 @@ verify_image "$FW_PRO" "$(expected_identity IDENTITY_X4_PRO)"
 BYTES_PRO=$(stat -f%z "$FW_PRO" 2>/dev/null || stat -c%s "$FW_PRO")
 SIZE_PRO=$(awk "BEGIN{printf \"%.1f\", $BYTES_PRO/1048576}")
 
+echo "==> building Sticky release image to verify its stamps"
+tools/build-release.sh sticky >/dev/null
+FW_STICKY=target/release-images/firmware-sticky.bin
+verify_image "$FW_STICKY" "$(expected_identity IDENTITY_STICKY)"
+BYTES_STICKY=$(stat -f%z "$FW_STICKY" 2>/dev/null || stat -c%s "$FW_STICKY")
+SIZE_STICKY=$(awk "BEGIN{printf \"%.1f\", $BYTES_STICKY/1048576}")
+
 # The Size cell shows the X4 image's size, and the X3 image matches it to a
-# tenth of a megabyte. The X4 Pro image's size differs, and the page swaps it
-# in from the data-size-x4-pro attribute when that board is chosen.
-echo "==> web/index.html labels -> v$VER, ~$SIZE MB, X4 Pro ~$SIZE_PRO MB"
-export SIZE SIZE_PRO
+# tenth of a megabyte. The X4 Pro and Sticky images differ, and the page swaps
+# each in from its data-size-<board> attribute when that board is chosen.
+echo "==> web/index.html labels -> v$VER, ~$SIZE MB, X4 Pro ~$SIZE_PRO MB, Sticky ~$SIZE_STICKY MB"
+export SIZE SIZE_PRO SIZE_STICKY
 perl -pi -e '
   s|(<span class="k">Version</span><b>)v[0-9][^<]*|${1}v$ENV{VER}|;
-  s|(<span class="k">Size</span><b id="size" data-size-x4-pro=")~[0-9.]+ MB(">)~[0-9.]+ MB|${1}~$ENV{SIZE_PRO} MB${2}~$ENV{SIZE} MB|;
+  s|(<span class="k">Size</span><b id="size" data-size-x4-pro=")~[0-9.]+ MB(" data-size-sticky=")~[0-9.]+ MB(">)~[0-9.]+ MB|${1}~$ENV{SIZE_PRO} MB${2}~$ENV{SIZE_STICKY} MB${3}~$ENV{SIZE} MB|;
   s|v[0-9][0-9.]* release notes|v$ENV{VER} release notes|;
 ' web/index.html
 grep -q "<b>v$VER</b>" web/index.html || {
   echo "error: version label not updated in web/index.html" >&2; exit 1; }
-grep -q "data-size-x4-pro=\"~$SIZE_PRO MB\">~$SIZE MB</b>" web/index.html || {
+grep -q "data-size-x4-pro=\"~$SIZE_PRO MB\" data-size-sticky=\"~$SIZE_STICKY MB\">~$SIZE MB</b>" web/index.html || {
   echo "error: size labels not updated in web/index.html" >&2; exit 1; }
 
 echo
