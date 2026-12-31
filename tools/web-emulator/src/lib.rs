@@ -1495,6 +1495,9 @@ impl WebEmulator {
         if !carried {
             self.frame_seq = self.frame_seq.wrapping_add(1);
         }
+        if let Some(prompt_id) = request.firmware_prompt_id() {
+            self.state = self.state.apply_firmware_prompt_shown(prompt_id);
+        }
     }
 
     fn touch_open_pending(&self) -> bool {

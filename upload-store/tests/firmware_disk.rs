@@ -7,17 +7,33 @@ use embedded_sdmmc::Mode;
 use proto::ota::{self, CHIP_ID_ESP32C3, CHIP_ID_ESP32S3};
 use sha2::{Digest, Sha256};
 use slot_card::{new_card, open_dirs, open_mgr, CutMode, Dir};
-use upload_store::firmware_slot::{
-    self, FirmwareError, FirmwareUpload, Target, MAX_FIRMWARE_BYTES,
-};
+use upload_store::firmware_slot::{self, FirmwareError, FirmwareUpload, Target};
 
 const X3: Target = Target {
     chip_id: CHIP_ID_ESP32C3,
     identity: ota::IDENTITY_X3,
     trigger: "FWUPDX3.BIN",
+    max_bytes: 0x64_0000,
+};
+const X4_PRO: Target = Target {
+    chip_id: CHIP_ID_ESP32S3,
+    identity: ota::IDENTITY_X4_PRO,
+    trigger: "FWUPDX4P.BIN",
+    max_bytes: 0x7e_0000,
+};
+const STICKY: Target = Target {
+    chip_id: CHIP_ID_ESP32S3,
+    identity: ota::IDENTITY_STICKY,
+    trigger: "FWUPDSTK.BIN",
+    max_bytes: 0x60_0000,
 };
 /// Every name the updaters look for, whichever board they run on.
-const TRIGGERS: [&str; 3] = ["FWUPDATE.BIN", "FWUPDX3.BIN", "FWUPDX4P.BIN"];
+const TRIGGERS: [&str; 4] = [
+    "FWUPDATE.BIN",
+    "FWUPDX3.BIN",
+    "FWUPDX4P.BIN",
+    "FWUPDSTK.BIN",
+];
 
 /// An app image of one segment, sealed the way esptool seals one.
 fn image(chip: u16, name: &str, version: &str) -> Vec<u8> {
@@ -152,13 +168,40 @@ fn a_wrong_or_damaged_image_is_refused() {
         ),
         (stage(&root, &longer), Damaged),
         (stage(&root, &flipped), Damaged),
-        (send(&root, &good, MAX_FIRMWARE_BYTES + 1), TooLarge),
+        (send(&root, &good, X3.max_bytes + 1), TooLarge),
     ];
     for (at, (outcome, why)) in refused.into_iter().enumerate() {
         assert_eq!(outcome, Err(why), "case {at}");
     }
     assert_eq!(staged(&root), None);
     assert_eq!(waiting_for_the_updater(&root), [""; 0]);
+}
+
+#[test]
+fn upload_limit_follows_the_target_slot_size() {
+    let mgr = open_mgr(new_card());
+    let (root, _books) = open_dirs(&mgr);
+    for target in [X3, X4_PRO, STICKY] {
+        let upload = FirmwareUpload::begin(&root, target.max_bytes, target)
+            .expect("exact slot size accepted");
+        upload.abandon();
+        assert!(matches!(
+            FirmwareUpload::begin(&root, target.max_bytes + 1, target),
+            Err(FirmwareError::TooLarge)
+        ));
+    }
+    // `stage` enforces `target.max_bytes` even if `begin` was given a smaller limit.
+    let good = ours();
+    let tight = Target {
+        max_bytes: good.len() as u32 - 1,
+        ..X3
+    };
+    let mut upload = FirmwareUpload::begin(&root, tight.max_bytes, tight).expect("begin");
+    for chunk in good.chunks(4096) {
+        upload.write(chunk).expect("write");
+    }
+    assert_eq!(upload.stage(), Err(FirmwareError::Damaged));
+    assert_eq!(staged(&root), None);
 }
 
 /// Whichever write the power cut stops, the updater finds nothing or the whole
@@ -182,23 +225,37 @@ fn arm_with_cuts(mode: CutMode) {
         stage(&root, &ours()).expect("stage");
         disk.image()
     };
-    let (mut waiting, mut armed) = (0, 0);
+    let (mut waiting, mut armed, mut uncertain) = (0, 0, 0);
     for cut in 1.. {
         let disk = new_card();
         disk.restore(&start);
         disk.cut_writes_from_mode(Some(cut), mode);
-        {
+        let arm_outcome = {
             let mgr = open_mgr(disk.clone());
             let (root, _books) = open_dirs(&mgr);
-            let _ = firmware_slot::arm(&root, X3);
-        }
+            firmware_slot::arm(&root, X3)
+        };
         let finished = disk.writes_seen() < cut;
         disk.cut_writes_from(None);
 
         let mgr = open_mgr(disk.clone());
         let (root, _books) = open_dirs(&mgr);
         // The updater's order: settle, install, delete.
-        if firmware_slot::settle(&root, X3.trigger).expect("settle") {
+        let has_trigger = firmware_slot::settle(&root, X3.trigger).expect("settle");
+        match arm_outcome {
+            Ok(()) => assert!(has_trigger, "Ok must leave trigger (cut at {cut})"),
+            Err(FirmwareError::Card) => {
+                assert!(
+                    !has_trigger,
+                    "Card must not leave trigger (cut at {cut}, mode {mode:?})"
+                );
+            }
+            Err(FirmwareError::ArmUncertain) => {
+                uncertain += 1;
+            }
+            Err(other) => panic!("unexpected arm error {other:?} (cut at {cut})"),
+        }
+        if has_trigger {
             assert_eq!(read(&root, X3.trigger), Some(ours()), "cut at {cut}");
             assert_eq!(staged(&root), None, "cut at {cut}");
             upload_store::reclaim::settle(&root).expect("reclaim");
@@ -221,5 +278,40 @@ fn arm_with_cuts(mode: CutMode) {
             break;
         }
     }
-    assert!(waiting > 0 && armed > 1, "{waiting} waiting, {armed} armed");
+    assert!(
+        waiting > 0 && armed > 1 && uncertain > 0,
+        "{waiting} waiting, {armed} armed, {uncertain} uncertain ({mode:?})"
+    );
+}
+
+#[test]
+fn arm_reports_uncertain_when_rollback_cannot_read_trigger() {
+    let disk = new_card();
+    let mgr = open_mgr(disk.clone());
+    let (root, _books) = open_dirs(&mgr);
+    stage(&root, &ours()).expect("stage");
+    // Fail writes during `move_file_in_dir`, and fail reads shortly after so
+    // `confirm_trigger_absent` cannot prove the trigger is gone.
+    let baseline = disk.image();
+    let mut saw_uncertain = false;
+    for read_cut in 1..40 {
+        disk.restore(&baseline);
+        let outcome = {
+            let mgr = open_mgr(disk.clone());
+            let (root, _books) = open_dirs(&mgr);
+            disk.cut_writes_from_mode(Some(1), CutMode::AfterWrite);
+            disk.cut_reads_from(Some(read_cut));
+            firmware_slot::arm(&root, X3)
+        };
+        disk.cut_writes_from(None);
+        disk.cut_reads_from(None);
+        if outcome == Err(FirmwareError::ArmUncertain) {
+            saw_uncertain = true;
+            break;
+        }
+    }
+    assert!(
+        saw_uncertain,
+        "expected ArmUncertain when reads fail during rollback"
+    );
 }

@@ -2982,7 +2982,8 @@ fn render_wireless(
         UiSyncStatus::FirmwareReady(_) => "not now",
         UiSyncStatus::CredentialsSaved
         | UiSyncStatus::Serving(..)
-        | UiSyncStatus::InstallingFirmware => "done",
+        | UiSyncStatus::InstallingFirmware
+        | UiSyncStatus::ServingError { .. } => "done",
         UiSyncStatus::NotConfigured | UiSyncStatus::Idle | UiSyncStatus::Error { .. } => "home",
     };
     draw_list_navigation(
@@ -3203,6 +3204,21 @@ fn render_wireless(
         }
         UiSyncStatus::InstallingFirmware => {
             draw_centered_note(fb, layout, crate::render::INSTALLING_FIRMWARE);
+        }
+        UiSyncStatus::ServingError { reason, hints } => {
+            draw_text_centered(fb, body, reason, layout.heading_cx, note_y);
+            for (at, line) in hints.into_iter().enumerate() {
+                draw_text_centered(
+                    fb,
+                    small_italic,
+                    line,
+                    layout.heading_cx,
+                    hint_y + 26 * at as i16,
+                );
+            }
+            let rect = centered_button_rect(layout, btn_y, 200);
+            draw_box_button(fb, rect, btn_font, "Continue", true, false);
+            push_target(hit_map, HitTarget::tap_only(rect, UiAction::StartPortal));
         }
         UiSyncStatus::CredentialsSaved => {
             draw_text_centered(fb, body, "wi-fi saved", layout.heading_cx, note_y);
@@ -5638,6 +5654,20 @@ mod tests {
                 UiSyncStatus::Serving(app_core::ShelfAddress::demo([255; 4])),
                 UiSyncStatus::FirmwareReady(Some([255; 3])),
                 UiSyncStatus::InstallingFirmware,
+                UiSyncStatus::ServingError {
+                    reason: "card write failed",
+                    hints: [
+                        "the shelf is still open",
+                        "send the file again once the card is ready",
+                    ],
+                },
+                UiSyncStatus::ServingError {
+                    reason: "update state unknown",
+                    hints: [
+                        "card failed while cancelling the update",
+                        "the next restart may still install it",
+                    ],
+                },
                 UiSyncStatus::CredentialsSaved,
                 UiSyncStatus::Error {
                     reason: "wi-fi join failed",

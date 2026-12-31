@@ -1461,9 +1461,11 @@ where
             }
             Ok(outcome)
         }
-        FileChange::ArmFirmware => Ok(firmware_slot::arm(root, TARGET)
-            .map_err(|e| e.reason())
-            .into()),
+        FileChange::ArmFirmware => Ok(match firmware_slot::arm(root, TARGET) {
+            Ok(()) => Outcome::Done,
+            Err(firmware_slot::FirmwareError::ArmUncertain) => Outcome::Uncertain,
+            Err(e) => Outcome::Failed(e.reason()),
+        }),
         FileChange::DiscardFirmware => Ok(firmware_slot::discard(root, TARGET)
             .map_err(|e| e.reason())
             .into()),
@@ -1634,6 +1636,7 @@ fn close_for_render() -> UploadSessionExit {
 fn settle_undrawn_render() {
     crate::send_display_event(&app_core::DisplayEvent::Settled {
         chapter_cursor: None,
+        firmware_prompt: None,
     });
 }
 

@@ -563,8 +563,12 @@ fn ui_sync_status(status: SyncStatus) -> UiSyncStatus {
         SyncStatus::PortalUp(psk, ssid) => UiSyncStatus::PortalUp(psk, ssid),
         SyncStatus::HotspotUp(psk, ssid) => UiSyncStatus::HotspotUp(psk, ssid),
         SyncStatus::Serving(address) => UiSyncStatus::Serving(address),
-        SyncStatus::FirmwareReady(_, version) => UiSyncStatus::FirmwareReady(version),
-        SyncStatus::InstallingFirmware => UiSyncStatus::InstallingFirmware,
+        SyncStatus::FirmwareReady { version, .. } => UiSyncStatus::FirmwareReady(version),
+        SyncStatus::InstallingFirmware(_) => UiSyncStatus::InstallingFirmware,
+        SyncStatus::ServingError(_, error) => UiSyncStatus::ServingError {
+            reason: sync_error_label(error),
+            hints: serving_error_hints(error),
+        },
         SyncStatus::CredentialsSaved => UiSyncStatus::CredentialsSaved,
         SyncStatus::Error(error) => UiSyncStatus::Error {
             reason: sync_error_label(error),
@@ -579,6 +583,20 @@ fn sync_error_label(error: SyncError) -> &'static str {
         SyncError::Join => "wi-fi join failed",
         SyncError::Dhcp => "no network address",
         SyncError::Storage => "card write failed",
+        SyncError::FirmwareUncertain => "update state unknown",
+    }
+}
+
+fn serving_error_hints(error: SyncError) -> [&'static str; 2] {
+    match error {
+        SyncError::FirmwareUncertain => [
+            "card failed while cancelling the update",
+            "the next restart may still install it",
+        ],
+        _ => [
+            "the shelf is still open",
+            "send the file again once the card is ready",
+        ],
     }
 }
 

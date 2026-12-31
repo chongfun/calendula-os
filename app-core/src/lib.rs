@@ -1757,6 +1757,17 @@ impl RenderRequest {
             footer_percent: self.footer_percent,
         })
     }
+
+    /// The firmware question id this frame draws, if it shows one.
+    pub const fn firmware_prompt_id(&self) -> Option<u8> {
+        if let (AppView::Wireless, SyncStatus::FirmwareReady { prompt_id, .. }) =
+            (self.view, self.sync_status)
+        {
+            Some(prompt_id)
+        } else {
+            None
+        }
+    }
 }
 
 /// Every field of a [`RenderRequest`] that the firmware's reading page for
@@ -3768,7 +3779,13 @@ pub enum DisplayEvent {
     /// message cannot arrive in the wrong order or half-arrive.
     Settled {
         chapter_cursor: Option<ChapterCursor>,
+        /// The firmware question whose frame finished drawing, or `None` when
+        /// the render did not draw a question (including undrawn settles).
+        firmware_prompt: Option<u8>,
     },
+    /// A held-restore frame finished drawing a firmware question after the
+    /// upload session closed. Does not clear `rendering` or touch power timers.
+    FirmwarePromptShown(u8),
     /// The panel completed a sleep transition. Informational for the app:
     /// like `SleepFailed`, it does not end a render cycle, and the sleep's
     /// handshake may already have been abandoned with render/open work
@@ -4251,6 +4268,17 @@ impl DisplayEventHolder {
         if !event.must_be_delivered() {
             return DisplayHoldOutcome::NotRequired;
         }
+        if let (
+            Some(DisplayEvent::Settled {
+                firmware_prompt: slot @ None,
+                ..
+            }),
+            DisplayEvent::FirmwarePromptShown(prompt_id),
+        ) = (&mut self.held, *event)
+        {
+            *slot = Some(prompt_id);
+            return DisplayHoldOutcome::Held;
+        }
         if self.held.is_some() {
             return DisplayHoldOutcome::Occupied;
         }
@@ -4278,7 +4306,7 @@ impl DisplayEvent {
     /// each of these; the app only logs them. Dropping one costs the log line.
     pub const fn must_be_delivered(&self) -> bool {
         match self {
-            Self::Settled { .. } | Self::RefreshFailed => true,
+            Self::Settled { .. } | Self::FirmwarePromptShown(_) | Self::RefreshFailed => true,
             Self::Asleep | Self::SleepFailed => false,
         }
     }
@@ -4599,11 +4627,19 @@ pub enum SyncStatus {
     /// session ends.
     Serving(ShelfAddress),
     /// The browser sent a checked firmware image, and it installs only if the
-    /// person holding the reader says so. The shelf is still up behind this.
-    FirmwareReady(ShelfAddress, FirmwareVersion),
+    /// person holding the reader says so after its frame finishes drawing. The
+    /// shelf is still up behind this.
+    FirmwareReady {
+        address: ShelfAddress,
+        version: FirmwareVersion,
+        prompt_id: u8,
+    },
     /// Install was chosen. The session restarts the reader once the image is
     /// where the boot-time updater looks.
-    InstallingFirmware,
+    InstallingFirmware(ShelfAddress),
+    /// A card error hit while the shelf was already open. Retains the address
+    /// so Continue returns to Serving and re-upload can recover.
+    ServingError(ShelfAddress, SyncError),
     /// The portal captured and stored credentials; a fresh session will
     /// use them after the reset.
     CredentialsSaved,
@@ -4619,6 +4655,9 @@ pub enum SyncError {
     /// display task refused to dismantle the reader scratch over an unsaved
     /// position. Nothing was loaned; Confirm retries the session.
     Storage,
+    /// Arming a firmware image failed and rollback could not confirm the
+    /// trigger is absent, so the next restart may still install it.
+    FirmwareUncertain,
 }
 
 impl SyncError {
@@ -4707,15 +4746,19 @@ pub enum PowerEvent {
 pub const fn display_refresh_outcome(
     success: bool,
     chapter_cursor: Option<ChapterCursor>,
+    firmware_prompt: Option<u8>,
 ) -> (DisplayEvent, PowerEvent) {
     if success {
         (
-            DisplayEvent::Settled { chapter_cursor },
+            DisplayEvent::Settled {
+                chapter_cursor,
+                firmware_prompt,
+            },
             PowerEvent::DisplaySettled,
         )
     } else {
         // A frame that never landed corrects nothing: the cursor is read from
-        // the page that was shown.
+        // the page that was shown, and an undrawn question must not unlock.
         (
             DisplayEvent::RefreshFailed,
             PowerEvent::DisplayRefreshFailed,
@@ -5066,6 +5109,11 @@ pub struct ReaderState {
     /// the book hotspot, so retrying an error keeps `StartingHotspot` rather
     /// than switching the UI to station-join wording.
     pub sync_hotspot: bool,
+    /// Non-zero sequence number handed to each `FirmwareReady` prompt so a
+    /// stale draw acknowledgement cannot unlock a newer image.
+    pub firmware_prompt_seq: u8,
+    /// Whether the active `FirmwareReady` prompt's own frame finished drawing.
+    pub firmware_prompt_shown: bool,
     /// The saved Wi-Fi network's name; len 0 means none is saved. Fed by
     /// `SyncEvent::NetworkSaved` at boot and `CredentialsSaved` from the
     /// portal, cleared by the forget flow.
@@ -5220,6 +5268,8 @@ impl ReaderState {
             library_request_seq: 0,
             sync_status: SyncStatus::NotConfigured,
             sync_hotspot: false,
+            firmware_prompt_seq: 0,
+            firmware_prompt_shown: false,
             wifi_ssid: [0; 32],
             wifi_ssid_len: 0,
             #[cfg(feature = "touch-ui")]
@@ -5693,9 +5743,12 @@ impl ReaderState {
             AppView::Wireless => {
                 if self.sync_status == SyncStatus::ForgetPending {
                     self.sync_status = SyncStatus::Idle;
-                } else if let SyncStatus::FirmwareReady(address, _) = self.sync_status {
-                    self.sync_status = SyncStatus::Serving(address);
-                } else if self.sync_status == SyncStatus::InstallingFirmware {
+                } else if let SyncStatus::FirmwareReady { address, .. } = self.sync_status {
+                    if self.firmware_prompt_shown {
+                        self.sync_status = SyncStatus::Serving(address);
+                        self.firmware_prompt_shown = false;
+                    }
+                } else if matches!(self.sync_status, SyncStatus::InstallingFirmware(_)) {
                     // Wait for the staged image to be armed before resetting.
                 } else {
                     self.view = AppView::Home;
@@ -6019,7 +6072,10 @@ impl ReaderState {
                 // NotConfigured starts too: with no stored or built-in
                 // credentials the wifi task answers with the onboarding
                 // portal instead of a station join.
-                SyncStatus::NotConfigured | SyncStatus::Idle | SyncStatus::Error(_) => {
+                SyncStatus::NotConfigured
+                | SyncStatus::Idle
+                | SyncStatus::Error(_)
+                | SyncStatus::ServingError(..) => {
                     next = next.start_or_retry_sync();
                 }
                 // Confirm affirms the forget: the app shell deletes
@@ -6029,7 +6085,7 @@ impl ReaderState {
                     next.wifi_ssid_len = 0;
                     next.sync_status = SyncStatus::NotConfigured;
                 }
-                SyncStatus::FirmwareReady(..) => next = next.install_firmware(),
+                SyncStatus::FirmwareReady { .. } => next = next.install_firmware(),
                 SyncStatus::CredentialsSaved | SyncStatus::Serving(..) => {
                     next.view = AppView::Home;
                     next.selection = 0;
@@ -6044,9 +6100,12 @@ impl ReaderState {
                 // the idle screen rather than leaving the view.
                 if self.sync_status == SyncStatus::ForgetPending {
                     next.sync_status = SyncStatus::Idle;
-                } else if let SyncStatus::FirmwareReady(address, _) = self.sync_status {
-                    next.sync_status = SyncStatus::Serving(address);
-                } else if self.sync_status == SyncStatus::InstallingFirmware {
+                } else if let SyncStatus::FirmwareReady { address, .. } = self.sync_status {
+                    if self.firmware_prompt_shown {
+                        next.sync_status = SyncStatus::Serving(address);
+                        next.firmware_prompt_shown = false;
+                    }
+                } else if matches!(self.sync_status, SyncStatus::InstallingFirmware(_)) {
                     // Wait for the staged image to be armed before resetting.
                 } else {
                     // Leaving after the radio started maps to
@@ -6940,6 +6999,21 @@ impl ReaderState {
         self.chapter = current_chapter;
     }
 
+    /// Mark the active firmware question as drawn when `prompt_id` matches it.
+    pub fn apply_firmware_prompt_shown(mut self, prompt_id: u8) -> Self {
+        if self.view == AppView::Wireless
+            && matches!(
+                self.sync_status,
+                SyncStatus::FirmwareReady {
+                    prompt_id: current, ..
+                } if current == prompt_id
+            )
+        {
+            self.firmware_prompt_shown = true;
+        }
+        self
+    }
+
     pub fn apply_sync_event(mut self, event: SyncEvent) -> Self {
         self.sync_status = match event {
             // The boot-time probe names the saved network without touching
@@ -6952,23 +7026,58 @@ impl ReaderState {
                     status => status,
                 }
             }
-            SyncEvent::Connecting => SyncStatus::Connecting,
-            SyncEvent::Connected(ip) => SyncStatus::Connected(ip),
-            SyncEvent::PortalUp(psk, ssid) => SyncStatus::PortalUp(psk, ssid),
-            SyncEvent::HotspotUp(psk, ssid) => SyncStatus::HotspotUp(psk, ssid),
-            SyncEvent::Serving(address) => SyncStatus::Serving(address),
+            SyncEvent::Connecting => {
+                self.firmware_prompt_shown = false;
+                SyncStatus::Connecting
+            }
+            SyncEvent::Connected(ip) => {
+                self.firmware_prompt_shown = false;
+                SyncStatus::Connected(ip)
+            }
+            SyncEvent::PortalUp(psk, ssid) => {
+                self.firmware_prompt_shown = false;
+                SyncStatus::PortalUp(psk, ssid)
+            }
+            SyncEvent::HotspotUp(psk, ssid) => {
+                self.firmware_prompt_shown = false;
+                SyncStatus::HotspotUp(psk, ssid)
+            }
+            SyncEvent::Serving(address) => {
+                self.firmware_prompt_shown = false;
+                SyncStatus::Serving(address)
+            }
             SyncEvent::FirmwareReady(version) => match self.sync_status {
-                SyncStatus::Serving(address) | SyncStatus::FirmwareReady(address, _) => {
-                    SyncStatus::FirmwareReady(address, version)
+                SyncStatus::Serving(address)
+                | SyncStatus::FirmwareReady { address, .. }
+                | SyncStatus::ServingError(address, _) => {
+                    self.firmware_prompt_seq = self.firmware_prompt_seq.wrapping_add(1).max(1);
+                    self.firmware_prompt_shown = false;
+                    SyncStatus::FirmwareReady {
+                        address,
+                        version,
+                        prompt_id: self.firmware_prompt_seq,
+                    }
                 }
                 status => status,
             },
             SyncEvent::CredentialsSaved(ssid) => {
+                self.firmware_prompt_shown = false;
                 self.wifi_ssid = ssid.bytes;
                 self.wifi_ssid_len = ssid.len;
                 SyncStatus::CredentialsSaved
             }
-            SyncEvent::Failed(error) => SyncStatus::Error(error),
+            SyncEvent::Failed(error) => {
+                self.firmware_prompt_shown = false;
+                match self.sync_status {
+                    SyncStatus::Serving(address)
+                    | SyncStatus::FirmwareReady { address, .. }
+                    | SyncStatus::InstallingFirmware(address)
+                    | SyncStatus::ServingError(address, _) => {
+                        SyncStatus::ServingError(address, error)
+                    }
+                    _ => SyncStatus::Error(error),
+                }
+            }
         };
         self
     }
@@ -6996,6 +7105,9 @@ impl ReaderState {
                     self.sync_hotspot = false;
                     self.sync_status = SyncStatus::Starting;
                 }
+                SyncStatus::ServingError(address, _) => {
+                    self.sync_status = SyncStatus::Serving(address);
+                }
                 SyncStatus::Error(error) if error.is_retryable() => {
                     self.sync_status = if self.sync_hotspot {
                         SyncStatus::StartingHotspot
@@ -7010,10 +7122,11 @@ impl ReaderState {
     }
 
     fn install_firmware(mut self) -> Self {
-        if self.view == AppView::Wireless
-            && matches!(self.sync_status, SyncStatus::FirmwareReady(..))
-        {
-            self.sync_status = SyncStatus::InstallingFirmware;
+        if self.view == AppView::Wireless && self.firmware_prompt_shown {
+            if let SyncStatus::FirmwareReady { address, .. } = self.sync_status {
+                self.sync_status = SyncStatus::InstallingFirmware(address);
+                self.firmware_prompt_shown = false;
+            }
         }
         self
     }
@@ -7021,6 +7134,7 @@ impl ReaderState {
     fn reset_wireless_session(&mut self) {
         self.sync_status = self.wireless_entry_status();
         self.sync_hotspot = false;
+        self.firmware_prompt_shown = false;
     }
 
     /// Return the session command that `self` requests and `previous`
@@ -7032,9 +7146,9 @@ impl ReaderState {
         match self.sync_status {
             SyncStatus::Starting => Some(SyncCommand::Start),
             SyncStatus::StartingHotspot => Some(SyncCommand::StartHotspot),
-            SyncStatus::InstallingFirmware => Some(SyncCommand::InstallFirmware),
+            SyncStatus::InstallingFirmware(_) => Some(SyncCommand::InstallFirmware),
             SyncStatus::Serving(_)
-                if matches!(previous.sync_status, SyncStatus::FirmwareReady(..)) =>
+                if matches!(previous.sync_status, SyncStatus::FirmwareReady { .. }) =>
             {
                 Some(SyncCommand::DiscardFirmware)
             }
@@ -8620,6 +8734,11 @@ impl ReaderState {
                     next.sync_status = SyncStatus::Idle;
                     return next;
                 }
+                if next.view == AppView::Wireless
+                    && matches!(next.sync_status, SyncStatus::InstallingFirmware(_))
+                {
+                    return next;
+                }
                 if next.view == AppView::Wireless {
                     next.reset_wireless_session();
                 }
@@ -9766,48 +9885,168 @@ mod tests {
         let address = ShelfAddress::demo([10, 0, 0, 2]);
         serving.sync_status = SyncStatus::Serving(address);
         let asked = serving.apply_sync_event(SyncEvent::FirmwareReady(version));
-        assert_eq!(
-            asked.sync_status,
-            SyncStatus::FirmwareReady(address, version)
-        );
+        let SyncStatus::FirmwareReady {
+            address: asked_address,
+            version: asked_version,
+            prompt_id,
+        } = asked.sync_status
+        else {
+            panic!("expected FirmwareReady, got {:?}", asked.sync_status);
+        };
+        assert_eq!(asked_address, address);
+        assert_eq!(asked_version, version);
+        assert_ne!(prompt_id, 0);
+        assert!(!asked.firmware_prompt_shown);
         assert_eq!(asked.sync_command_since(&serving), None);
 
-        for button in [Button::Next, Button::Previous] {
+        // Before the question's own frame finishes drawing, Install and Not now
+        // do nothing.
+        for button in [
+            Button::Confirm,
+            Button::Back,
+            Button::Next,
+            Button::Previous,
+        ] {
             let same = asked.apply_input(ctx, press(button));
+            assert_eq!(same.view, AppView::Wireless);
             assert_eq!(same.sync_status, asked.sync_status);
             assert_eq!(same.sync_command_since(&asked), None);
         }
-        let install = asked.apply_input(ctx, press(Button::Confirm));
-        assert_eq!(install.sync_status, SyncStatus::InstallingFirmware);
+
+        // A stale/wrong prompt id must not unlock the question.
+        let wrong_ack = asked.apply_firmware_prompt_shown(prompt_id.wrapping_add(1).max(1));
+        assert!(!wrong_ack.firmware_prompt_shown);
         assert_eq!(
-            install.sync_command_since(&asked),
+            wrong_ack
+                .apply_input(ctx, press(Button::Confirm))
+                .sync_status,
+            asked.sync_status
+        );
+
+        // Once the matching frame is drawn, Confirm installs and Back declines.
+        let shown = asked.apply_firmware_prompt_shown(prompt_id);
+        assert!(shown.firmware_prompt_shown);
+        for button in [Button::Next, Button::Previous] {
+            let same = shown.apply_input(ctx, press(button));
+            assert_eq!(same.sync_status, shown.sync_status);
+            assert_eq!(same.sync_command_since(&shown), None);
+        }
+        let install = shown.apply_input(ctx, press(Button::Confirm));
+        assert_eq!(install.sync_status, SyncStatus::InstallingFirmware(address));
+        assert_eq!(
+            install.sync_command_since(&shown),
             Some(SyncCommand::InstallFirmware)
         );
         // Back while arming must not leave Wireless and race the reset.
         let held = install.apply_input(ctx, press(Button::Back));
         assert_eq!(held.view, AppView::Wireless);
-        assert_eq!(held.sync_status, SyncStatus::InstallingFirmware);
+        assert_eq!(held.sync_status, SyncStatus::InstallingFirmware(address));
         assert_eq!(held.sync_command_since(&install), None);
-        let declined = asked.apply_input(ctx, press(Button::Back));
+        let declined = shown.apply_input(ctx, press(Button::Back));
         assert_eq!(declined.view, AppView::Wireless);
         assert_eq!(declined.sync_status, SyncStatus::Serving(address));
         assert_eq!(
-            declined.sync_command_since(&asked),
+            declined.sync_command_since(&shown),
             Some(SyncCommand::DiscardFirmware)
         );
     }
 
-    /// "Not now" on a touch board. The shelf stays open and the image goes.
+    #[test]
+    fn failed_arm_or_discard_keeps_the_shelf_open_for_retry_and_reupload() {
+        let press = |button| InputEvent::Sample {
+            button: Some(button),
+            battery_percent: 77,
+        };
+        let ctx = ReducerContext::new(1, 3);
+        let address = ShelfAddress::demo([10, 0, 0, 2]);
+        let mut serving = ReaderState::boot();
+        serving.view = AppView::Wireless;
+        serving.sync_status = SyncStatus::Serving(address);
+
+        let asked = serving.apply_sync_event(SyncEvent::FirmwareReady(Some([0, 12, 0])));
+        let SyncStatus::FirmwareReady {
+            prompt_id: first_id,
+            ..
+        } = asked.sync_status
+        else {
+            panic!("expected FirmwareReady");
+        };
+        let shown = asked.apply_firmware_prompt_shown(first_id);
+        let installing = shown.apply_input(ctx, press(Button::Confirm));
+        assert_eq!(
+            installing.sync_status,
+            SyncStatus::InstallingFirmware(address)
+        );
+
+        for error in [SyncError::Storage, SyncError::FirmwareUncertain] {
+            let failed = installing.apply_sync_event(SyncEvent::Failed(error));
+            assert_eq!(failed.sync_status, SyncStatus::ServingError(address, error));
+            assert!(!failed.firmware_prompt_shown);
+
+            // Continue/Retry returns to Serving without re-starting the radio.
+            let resumed = failed.apply_input(ctx, press(Button::Confirm));
+            assert_eq!(resumed.view, AppView::Wireless);
+            assert_eq!(resumed.sync_status, SyncStatus::Serving(address));
+            assert_eq!(resumed.sync_command_since(&failed), None);
+
+            // A successful re-upload directly from ServingError asks again with
+            // a new prompt id that must finish drawing before Install acts.
+            let reuploaded = failed.apply_sync_event(SyncEvent::FirmwareReady(Some([0, 13, 0])));
+            let SyncStatus::FirmwareReady {
+                address: next_addr,
+                version: next_version,
+                prompt_id: next_id,
+            } = reuploaded.sync_status
+            else {
+                panic!("expected FirmwareReady after ServingError");
+            };
+            assert_eq!(next_addr, address);
+            assert_eq!(next_version, Some([0, 13, 0]));
+            assert_ne!(next_id, first_id);
+            assert!(!reuploaded.firmware_prompt_shown);
+            assert_eq!(
+                reuploaded
+                    .apply_input(ctx, press(Button::Confirm))
+                    .sync_command_since(&reuploaded),
+                None
+            );
+            let re_shown = reuploaded.apply_firmware_prompt_shown(next_id);
+            assert_eq!(
+                re_shown
+                    .apply_input(ctx, press(Button::Confirm))
+                    .sync_command_since(&re_shown),
+                Some(SyncCommand::InstallFirmware)
+            );
+
+            // Back leaves Wireless so the shell resets the active session.
+            let exited = failed.apply_input(ctx, press(Button::Back));
+            assert_eq!(exited.view, AppView::Home);
+            assert_eq!(exited.sync_status, SyncStatus::NotConfigured);
+        }
+
+        // A failed discard while Serving also stays in ServingError.
+        let discard_failed = serving.apply_sync_event(SyncEvent::Failed(SyncError::Storage));
+        assert_eq!(
+            discard_failed.sync_status,
+            SyncStatus::ServingError(address, SyncError::Storage)
+        );
+    }
+
+    /// "Not now" and Install on a touch board require the question frame first.
     #[cfg(feature = "touch-ui")]
     #[test]
     fn declining_a_sent_firmware_image_by_touch_keeps_the_shelf_open() {
-        let mut asked = ReaderState::boot();
-        asked.input_model = UiInputModel::TouchFirst;
-        asked.view = AppView::Wireless;
+        let mut serving = ReaderState::boot();
+        serving.input_model = UiInputModel::TouchFirst;
+        serving.view = AppView::Wireless;
         let address = ShelfAddress::demo([10, 0, 0, 2]);
-        asked.sync_status = SyncStatus::FirmwareReady(address, Some([0, 12, 0]));
-        let tap = |action| {
-            asked.apply_input(
+        serving.sync_status = SyncStatus::Serving(address);
+        let asked = serving.apply_sync_event(SyncEvent::FirmwareReady(Some([0, 12, 0])));
+        let SyncStatus::FirmwareReady { prompt_id, .. } = asked.sync_status else {
+            panic!("expected FirmwareReady");
+        };
+        let tap = |state: ReaderState, action| {
+            state.apply_input(
                 ReducerContext::new(1, 3),
                 InputEvent::Touch {
                     action,
@@ -9815,27 +10054,47 @@ mod tests {
                 },
             )
         };
-        let declined = tap(touch::UiAction::Back);
+        // Before the draw ack, touch Install and Not now are ignored.
+        for action in [touch::UiAction::InstallFirmware, touch::UiAction::Back] {
+            let same = tap(asked, action);
+            assert_eq!(same.view, AppView::Wireless);
+            assert_eq!(same.sync_status, asked.sync_status);
+            assert_eq!(same.sync_command_since(&asked), None);
+        }
+
+        let shown = asked.apply_firmware_prompt_shown(prompt_id);
+        let declined = tap(shown, touch::UiAction::Back);
         assert_eq!(declined.view, AppView::Wireless);
         assert_eq!(declined.sync_status, SyncStatus::Serving(address));
         assert_eq!(
-            declined.sync_command_since(&asked),
+            declined.sync_command_since(&shown),
             Some(SyncCommand::DiscardFirmware)
         );
-        let install = tap(touch::UiAction::InstallFirmware);
+        let install = tap(shown, touch::UiAction::InstallFirmware);
+        assert_eq!(install.sync_status, SyncStatus::InstallingFirmware(address));
         assert_eq!(
-            install.sync_command_since(&asked),
+            install.sync_command_since(&shown),
             Some(SyncCommand::InstallFirmware)
         );
-        let held = install.apply_input(
-            ReducerContext::new(1, 3),
-            InputEvent::Touch {
-                action: touch::UiAction::Back,
-                frame_epoch: 0,
-            },
-        );
+        let held = tap(install, touch::UiAction::Back);
         assert_eq!(held.view, AppView::Wireless);
-        assert_eq!(held.sync_status, SyncStatus::InstallingFirmware);
+        assert_eq!(held.sync_status, SyncStatus::InstallingFirmware(address));
+        let held_home = tap(install, touch::UiAction::Home);
+        assert_eq!(held_home.view, AppView::Wireless);
+        assert_eq!(
+            held_home.sync_status,
+            SyncStatus::InstallingFirmware(address)
+        );
+
+        // Touch Continue from ServingError returns to Serving without Start.
+        let failed = install.apply_sync_event(SyncEvent::Failed(SyncError::Storage));
+        assert_eq!(
+            failed.sync_status,
+            SyncStatus::ServingError(address, SyncError::Storage)
+        );
+        let resumed = tap(failed, touch::UiAction::StartPortal);
+        assert_eq!(resumed.sync_status, SyncStatus::Serving(address));
+        assert_eq!(resumed.sync_command_since(&failed), None);
     }
 
     #[test]
@@ -12184,6 +12443,7 @@ mod tests {
     fn settled() -> DisplayEvent {
         DisplayEvent::Settled {
             chapter_cursor: None,
+            firmware_prompt: None,
         }
     }
 
@@ -12418,12 +12678,13 @@ mod tests {
             current_chapter: 900,
         };
 
-        let (event, power) = display_refresh_outcome(true, Some(cursor));
+        let (event, power) = display_refresh_outcome(true, Some(cursor), None);
 
         assert_eq!(
             event,
             DisplayEvent::Settled {
-                chapter_cursor: Some(cursor)
+                chapter_cursor: Some(cursor),
+                firmware_prompt: None,
             }
         );
         assert_eq!(power, PowerEvent::DisplaySettled);
@@ -12442,7 +12703,7 @@ mod tests {
         // A frame that never reached the panel corrects nothing: the cursor is
         // read off the page that was shown.
         assert_eq!(
-            display_refresh_outcome(false, Some(cursor)).0,
+            display_refresh_outcome(false, Some(cursor), Some(7)).0,
             DisplayEvent::RefreshFailed
         );
     }
@@ -12601,6 +12862,29 @@ mod tests {
         );
 
         assert_eq!(holder.pending(), Some(settled()));
+    }
+
+    #[test]
+    fn holder_merges_firmware_prompt_shown_into_held_settled() {
+        let mut holder = DisplayEventHolder::new();
+        let initial = settled();
+        assert_eq!(holder.hold(&initial), DisplayHoldOutcome::Held);
+        assert_eq!(
+            holder.hold(&DisplayEvent::FirmwarePromptShown(4)),
+            DisplayHoldOutcome::Held
+        );
+        assert_eq!(
+            holder.pending(),
+            Some(DisplayEvent::Settled {
+                chapter_cursor: None,
+                firmware_prompt: Some(4),
+            })
+        );
+        // A second prompt does not overwrite the merged slot.
+        assert_eq!(
+            holder.hold(&DisplayEvent::FirmwarePromptShown(5)),
+            DisplayHoldOutcome::Occupied
+        );
     }
 
     /// The gates are one rule read from three unrelated places, and the
@@ -16577,11 +16861,11 @@ mod tests {
     #[test]
     fn panel_refresh_failure_is_never_acknowledged_as_settled() {
         assert_eq!(
-            display_refresh_outcome(true, None),
+            display_refresh_outcome(true, None, None),
             (settled(), PowerEvent::DisplaySettled)
         );
         assert_eq!(
-            display_refresh_outcome(false, None),
+            display_refresh_outcome(false, None, None),
             (
                 DisplayEvent::RefreshFailed,
                 PowerEvent::DisplayRefreshFailed

@@ -30,6 +30,7 @@ pub const UPLOAD_TARGET: upload_store::firmware_slot::Target =
         chip_id: crate::board::CHIP_ID,
         identity: crate::board::BOARD_IDENTITY,
         trigger: crate::board::OTA_TRIGGER_FILE,
+        max_bytes: crate::board::OTA_SLOT_BYTES,
     };
 
 const SECTOR: usize = 4096;

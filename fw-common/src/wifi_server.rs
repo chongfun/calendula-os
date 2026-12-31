@@ -825,6 +825,7 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
                     upload::Outcome::Done => ("200 OK", "done"),
                     upload::Outcome::Pending(note) => ("202 Accepted", note),
                     upload::Outcome::Failed(reason) => ("422 Unprocessable Content", reason),
+                    upload::Outcome::Uncertain => ("500 Internal Server Error", "unknown state"),
                 };
                 let _ = write_http_response(&mut socket, status, body).await;
             } else if is_font_delete {
@@ -860,6 +861,9 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
                         }
                         upload::Outcome::Pending(note) => ("202 Accepted", note),
                         upload::Outcome::Failed(reason) => ("422 Unprocessable Content", reason),
+                        upload::Outcome::Uncertain => {
+                            ("500 Internal Server Error", "unknown state")
+                        }
                     }
                 };
                 let _ = write_http_response(&mut socket, status, body).await;
@@ -980,9 +984,35 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirmwareAnswerEffect {
+    None,
+    Exit,
+    Failed(SyncError),
+}
+
+fn firmware_answer_effect(
+    answer: FirmwareAnswer,
+    outcome: upload::Outcome,
+) -> FirmwareAnswerEffect {
+    match (answer, outcome) {
+        // An ordinary exit saves the light setting before the reset. The
+        // updater runs at the start of the next boot.
+        (FirmwareAnswer::Install, upload::Outcome::Done) => FirmwareAnswerEffect::Exit,
+        (FirmwareAnswer::Discard, upload::Outcome::Done) => FirmwareAnswerEffect::None,
+        (FirmwareAnswer::Install, upload::Outcome::Uncertain) => {
+            FirmwareAnswerEffect::Failed(SyncError::FirmwareUncertain)
+        }
+        (
+            _,
+            upload::Outcome::Pending(_) | upload::Outcome::Failed(_) | upload::Outcome::Uncertain,
+        ) => FirmwareAnswerEffect::Failed(SyncError::Storage),
+    }
+}
+
 /// Carry out what the person at the reader decided about the staged image. An
-/// image that could not be moved is reported on the screen, and the reader
-/// stays on the firmware it has.
+/// image that could not be moved or discarded is reported on the screen, and
+/// the reader stays on the firmware it has.
 async fn answer_firmware(
     answer: FirmwareAnswer,
     pool: &mut heapless::Vec<&'static mut [u8], 2>,
@@ -995,15 +1025,10 @@ async fn answer_firmware(
     };
     UPLOAD_BEGINS.send(UploadCommand::File(change)).await;
     let outcome = change_outcome(pool).await;
-    if answer == FirmwareAnswer::Install {
-        match outcome {
-            // An ordinary exit saves the light setting before the reset. The
-            // updater runs at the start of the next boot.
-            upload::Outcome::Done => SYNC_COMMANDS.send(SyncCommand::Exit).await,
-            upload::Outcome::Pending(_) | upload::Outcome::Failed(_) => {
-                send_event(SyncEvent::Failed(SyncError::Storage))
-            }
-        }
+    match firmware_answer_effect(answer, outcome) {
+        FirmwareAnswerEffect::None => {}
+        FirmwareAnswerEffect::Exit => SYNC_COMMANDS.send(SyncCommand::Exit).await,
+        FirmwareAnswerEffect::Failed(error) => send_event(SyncEvent::Failed(error)),
     }
 }
 
@@ -1768,6 +1793,41 @@ mod tests {
         assert_eq!(token.as_str().len(), app_core::ShelfToken::LEN);
         for byte in token.as_str().bytes() {
             assert!(app_core::SHELF_TOKEN_ALPHABET.contains(&byte));
+        }
+    }
+
+    #[test]
+    fn firmware_answer_reports_failures_and_uncertain_arm() {
+        use upload::Outcome;
+        use FirmwareAnswer::{Discard, Install};
+        use FirmwareAnswerEffect::{Exit, Failed, None};
+        for (answer, outcome, expected) in [
+            (Install, Outcome::Done, Exit),
+            (
+                Install,
+                Outcome::Pending("later"),
+                Failed(SyncError::Storage),
+            ),
+            (Install, Outcome::Failed("card"), Failed(SyncError::Storage)),
+            (
+                Install,
+                Outcome::Uncertain,
+                Failed(SyncError::FirmwareUncertain),
+            ),
+            (Discard, Outcome::Done, None),
+            (
+                Discard,
+                Outcome::Pending("later"),
+                Failed(SyncError::Storage),
+            ),
+            (Discard, Outcome::Failed("card"), Failed(SyncError::Storage)),
+            (Discard, Outcome::Uncertain, Failed(SyncError::Storage)),
+        ] {
+            assert_eq!(
+                firmware_answer_effect(answer, outcome),
+                expected,
+                "{answer:?} / {outcome:?}"
+            );
         }
     }
 

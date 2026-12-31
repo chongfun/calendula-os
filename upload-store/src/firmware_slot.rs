@@ -24,22 +24,24 @@ use crate::{chain, delete, open_or_make_dir, unlink, CardError, Incoming};
 
 const STAGED: &str = "FIRMWARE.TMP";
 
-/// The app partition in `partitions.csv`. The updater measures the image
-/// again against the partition the reader really has.
-pub const MAX_FIRMWARE_BYTES: u32 = 0x64_0000;
-
-/// What this reader runs, and the name its updater looks for.
+/// What this reader runs, the name its updater looks for, and the size of its
+/// app slot. The updater measures the image again against the partition the
+/// reader really has.
 #[derive(Clone, Copy, Debug)]
 pub struct Target {
     pub chip_id: u16,
     pub identity: &'static str,
     pub trigger: &'static str,
+    pub max_bytes: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FirmwareError {
     /// The card would not answer, or has no room.
     Card,
+    /// Arming failed and rollback could not confirm the trigger is absent, so
+    /// the next restart may still install it.
+    ArmUncertain,
     /// Storage recovery has not finished, so nothing may allocate.
     Busy,
     TooLarge,
@@ -54,6 +56,7 @@ impl FirmwareError {
     pub fn reason(self) -> &'static str {
         match self {
             Self::Card => "the card could not store it",
+            Self::ArmUncertain => "could not confirm the update was cancelled",
             Self::Busy => "the card is still recovering, restart the reader",
             Self::TooLarge => "too large for this reader",
             Self::NotFirmware => "not a CalendulaOS update file",
@@ -108,7 +111,7 @@ where
         expected: u32,
         target: Target,
     ) -> Result<Self, FirmwareError> {
-        if expected > MAX_FIRMWARE_BYTES {
+        if expected > target.max_bytes {
             return Err(FirmwareError::TooLarge);
         }
         crate::reclaim::settle(root).map_err(|_| FirmwareError::Busy)?;
@@ -165,7 +168,7 @@ where
             ota::validate_image_for_chip(
                 &mut OpenImage(&file),
                 file.length() as usize,
-                Some(MAX_FIRMWARE_BYTES as usize),
+                Some(target.max_bytes as usize),
                 target.chip_id,
             )
             .map_err(|error| match error {
@@ -226,25 +229,61 @@ where
     T: TimeSource,
 {
     crate::reclaim::settle(root).map_err(|_| FirmwareError::Busy)?;
-    settle(root, target.trigger)?;
-    let reader = root
-        .open_dir(CACHE_ROOT_DIR)
-        .map_err(|_| FirmwareError::Card)?;
-    if chain(&reader, STAGED)?.is_none() {
-        return Err(FirmwareError::Card);
+    let had_trigger = settle(root, target.trigger)?;
+    let reader = match root.open_dir(CACHE_ROOT_DIR) {
+        Ok(reader) => reader,
+        Err(_) => {
+            return Err(if had_trigger {
+                confirm_trigger_absent(root, target.trigger)
+            } else {
+                FirmwareError::Card
+            });
+        }
+    };
+    match chain(&reader, STAGED) {
+        Ok(Some(_)) => {}
+        Ok(None) | Err(_) => {
+            return Err(if had_trigger {
+                confirm_trigger_absent(root, target.trigger)
+            } else {
+                FirmwareError::Card
+            });
+        }
     }
-    delete(root, target.trigger)?;
+    if delete(root, target.trigger).is_err() {
+        return Err(if had_trigger {
+            confirm_trigger_absent(root, target.trigger)
+        } else {
+            FirmwareError::Card
+        });
+    }
     if reader
         .move_file_in_dir(STAGED, root, target.trigger)
         .is_ok()
     {
         return Ok(());
     }
-    // Reported as not installed, so it must not install at the next start.
-    if chain(root, target.trigger)?.is_some() {
-        unlink(root, target.trigger)?;
+    // Reported as not installed, so confirm the trigger is absent before
+    // returning `Card`.
+    Err(confirm_trigger_absent(root, target.trigger))
+}
+
+fn confirm_trigger_absent<D, T, const MD: usize, const MF: usize, const MV: usize>(
+    root: &Dir<'_, D, T, MD, MF, MV>,
+    trigger: &str,
+) -> FirmwareError
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    match chain(root, trigger) {
+        Ok(None) => FirmwareError::Card,
+        Ok(Some(_)) => match unlink(root, trigger) {
+            Ok(()) => FirmwareError::Card,
+            Err(_) => FirmwareError::ArmUncertain,
+        },
+        Err(_) => FirmwareError::ArmUncertain,
     }
-    Err(FirmwareError::Card)
 }
 
 /// Take the staged name off an image that also has the trigger name. The

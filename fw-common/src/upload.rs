@@ -196,12 +196,15 @@ pub enum Listing {
 }
 
 /// How a change ended. `Pending` means the checked pack is saved on the card
-/// and the final rename will finish at the next start.
+/// and the final rename will finish at the next start. `Uncertain` means
+/// arming a firmware image failed and rollback could not confirm the trigger
+/// is absent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Done,
     Pending(&'static str),
     Failed(&'static str),
+    Uncertain,
 }
 
 impl Outcome {

@@ -2852,6 +2852,7 @@ fn render_wireless(
         UiSyncStatus::FirmwareReady(_) => dash_key(fb, layout, 0, "not now", false, hit_map),
         // Leaving restarts the reader, which this is about to do anyway.
         UiSyncStatus::InstallingFirmware => dash_unused(fb, layout, 0),
+        UiSyncStatus::ServingError { .. } => dash_key(fb, layout, 0, "done", false, hit_map),
         _ => dash_key(fb, layout, 0, "home", false, hit_map),
     }
     #[cfg(feature = "touch-ui")]
@@ -2866,6 +2867,7 @@ fn render_wireless(
             retryable: true, ..
         } => dash_key(fb, layout, 1, "again", true, hit_map),
         UiSyncStatus::FirmwareReady(_) => dash_key(fb, layout, 1, "install", true, hit_map),
+        UiSyncStatus::ServingError { .. } => dash_key(fb, layout, 1, "continue", true, hit_map),
         UiSyncStatus::CredentialsSaved | UiSyncStatus::Serving(..) => {
             dash_key(fb, layout, 1, "done", true, hit_map)
         }
@@ -3015,6 +3017,18 @@ fn render_wireless(
         }
         UiSyncStatus::InstallingFirmware => {
             centered_note(fb, layout, INSTALLING_FIRMWARE);
+        }
+        UiSyncStatus::ServingError { reason, hints } => {
+            centered_note(fb, layout, reason);
+            for (at, line) in hints.into_iter().enumerate() {
+                draw_text_centered(
+                    fb,
+                    literata_small(FontStyle::Italic),
+                    line,
+                    layout.heading_cx,
+                    hint_y + 28 * at as i16,
+                );
+            }
         }
         UiSyncStatus::CredentialsSaved => {
             centered_note(fb, layout, "wi-fi saved");

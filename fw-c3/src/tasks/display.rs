@@ -558,7 +558,7 @@ pub async fn run(
                             recover_failed_restore(request, &mut held_restore).await;
                         } else {
                             let (display_event, power_event) =
-                                app_core::display_refresh_outcome(false, None);
+                                app_core::display_refresh_outcome(false, None, None);
                             send_display_event(&display_event);
                             send_required_power_event(power_event).await;
                         }
@@ -682,7 +682,13 @@ pub async fn run(
                     // `prev_prestaged` is always current by the next flush, and a
                     // Sleep queued by power_task after DisplaySettled waits behind it.
                     let settled_at_ms = Instant::now().as_millis();
-                    if !is_restore {
+                    let firmware_prompt =
+                        (!deferred).then(|| request.firmware_prompt_id()).flatten();
+                    if is_restore {
+                        if let Some(prompt_id) = firmware_prompt {
+                            send_display_event(&DisplayEvent::FirmwarePromptShown(prompt_id));
+                        }
+                    } else {
                         // Keep the current chapter tracking the page just shown, past
                         // the reducer's 128-chapter cap. Cheap in-RAM check; only the
                         // loaded SD reader has an uncapped page map, so this no-ops on
@@ -704,8 +710,11 @@ pub async fn run(
                         } else {
                             None
                         };
-                        let (display_event, power_event) =
-                            app_core::display_refresh_outcome(true, chapter_cursor);
+                        let (display_event, power_event) = app_core::display_refresh_outcome(
+                            true,
+                            chapter_cursor,
+                            firmware_prompt,
+                        );
                         send_display_event(&display_event);
                         send_required_power_event(power_event).await;
                     }
@@ -812,7 +821,7 @@ pub async fn run(
                         recover_failed_restore(request, &mut held_restore).await;
                     } else {
                         let (display_event, power_event) =
-                            app_core::display_refresh_outcome(false, None);
+                            app_core::display_refresh_outcome(false, None, None);
                         send_display_event(&display_event);
                         send_required_power_event(power_event).await;
                     }
@@ -1556,7 +1565,7 @@ async fn recover_failed_restore(request: RenderRequest, held: &mut fw_common::He
         // Synthetic restores have no app render lock. After two retries,
         // release recovery to the app's bounded repaint path.
         esp_println::println!("display: synthetic restore retries exhausted");
-        let (display_event, power_event) = app_core::display_refresh_outcome(false, None);
+        let (display_event, power_event) = app_core::display_refresh_outcome(false, None, None);
         send_display_event(&display_event);
         send_required_power_event(power_event).await;
     }

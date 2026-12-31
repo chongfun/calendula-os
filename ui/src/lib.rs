@@ -78,6 +78,10 @@ pub enum UiSyncStatus {
     Serving(ShelfAddress),
     FirmwareReady(app_core::FirmwareVersion),
     InstallingFirmware,
+    ServingError {
+        reason: &'static str,
+        hints: [&'static str; 2],
+    },
     CredentialsSaved,
     Error {
         reason: &'static str,

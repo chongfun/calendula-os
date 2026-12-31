@@ -2367,6 +2367,9 @@ impl Emulator {
         // hold the interval, then prestage. The model rejects a plane write
         // taken inside it, so dropping this line fails the panel tests.
         self.panel.settle(flushed.settle_ms).expect("panel settle");
+        if let Some(prompt_id) = request.firmware_prompt_id() {
+            self.state = self.state.apply_firmware_prompt_shown(prompt_id);
+        }
         // Only flushes that explicitly synchronized the old plane can
         // omit a subsequent prestage; others need the software write.
         self.prev_prestaged =

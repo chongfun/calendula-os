@@ -540,7 +540,7 @@ pub async fn run(
                             recover_failed_restore(request, &mut held_restore).await;
                         } else {
                             let (display_event, power_event) =
-                                app_core::display_refresh_outcome(false, None);
+                                app_core::display_refresh_outcome(false, None, None);
                             send_display_event(&display_event);
                             let _ = POWER_EVENTS.try_send(power_event);
                         }
@@ -658,9 +658,18 @@ pub async fn run(
                         None
                     };
                     let settled_at_ms = Instant::now().as_millis();
-                    if !is_restore {
-                        let (display_event, power_event) =
-                            app_core::display_refresh_outcome(true, chapter_cursor);
+                    let firmware_prompt =
+                        (!deferred).then(|| request.firmware_prompt_id()).flatten();
+                    if is_restore {
+                        if let Some(prompt_id) = firmware_prompt {
+                            send_display_event(&DisplayEvent::FirmwarePromptShown(prompt_id));
+                        }
+                    } else {
+                        let (display_event, power_event) = app_core::display_refresh_outcome(
+                            true,
+                            chapter_cursor,
+                            firmware_prompt,
+                        );
                         send_display_event(&display_event);
                         let _ = POWER_EVENTS.try_send(power_event);
                     }
@@ -702,7 +711,7 @@ pub async fn run(
                         recover_failed_restore(request, &mut held_restore).await;
                     } else {
                         let (display_event, power_event) =
-                            app_core::display_refresh_outcome(false, None);
+                            app_core::display_refresh_outcome(false, None, None);
                         send_display_event(&display_event);
                         let _ = POWER_EVENTS.try_send(power_event);
                     }
@@ -1415,7 +1424,7 @@ async fn recover_failed_restore(request: RenderRequest, held: &mut HeldSleepRest
         // Synthetic restores have no app render lock. After two retries,
         // release recovery to the app's bounded repaint path.
         esp_println::println!("s3-display: synthetic restore retries exhausted");
-        let (display_event, power_event) = app_core::display_refresh_outcome(false, None);
+        let (display_event, power_event) = app_core::display_refresh_outcome(false, None, None);
         send_display_event(&display_event);
         let _ = POWER_EVENTS.try_send(power_event);
     }

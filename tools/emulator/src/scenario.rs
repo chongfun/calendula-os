@@ -798,8 +798,9 @@ fn sync_status_name(status: SyncStatus) -> &'static str {
         SyncStatus::PortalUp(..) => "portal-up",
         SyncStatus::HotspotUp(..) => "hotspot-up",
         SyncStatus::Serving(..) => "serving",
-        SyncStatus::FirmwareReady(..) => "firmware-ready",
-        SyncStatus::InstallingFirmware => "installing-firmware",
+        SyncStatus::FirmwareReady { .. } => "firmware-ready",
+        SyncStatus::InstallingFirmware(_) => "installing-firmware",
+        SyncStatus::ServingError(..) => "serving-error",
         SyncStatus::CredentialsSaved => "credentials-saved",
         SyncStatus::Error(_) => "error",
     }

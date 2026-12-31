@@ -70,6 +70,9 @@ const PARTITION_TABLE_LEN: usize = 0x1000;
 const OTADATA_SECTOR_STRIDE: u32 = 0x0000_1000; // one 4 KiB sector per entry
 const OTA_COUNT: u32 = 2;
 
+/// Size of an app slot in `partitions.csv` (X4 and X3).
+const SLOT_BYTES: u32 = 0x64_0000;
+
 /// What the browser shelf may send this reader. An image waits under a name
 /// this module does not look for until the person holding the reader agrees.
 pub const UPLOAD_TARGET: upload_store::firmware_slot::Target =
@@ -77,6 +80,7 @@ pub const UPLOAD_TARGET: upload_store::firmware_slot::Target =
         chip_id: ota::EXPECTED_CHIP_ID,
         identity: crate::PROJECT_NAME,
         trigger: TRIGGER_FILE,
+        max_bytes: SLOT_BYTES,
     };
 
 const SECTOR: usize = 4096;

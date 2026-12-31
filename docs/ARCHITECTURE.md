@@ -276,14 +276,21 @@ cache as `/delete`.
 
 `POST /firmware` takes an app image. `upload_store::firmware_slot` streams it
 to `/READER/FIRMWARE.TMP`, a name the boot-time updater does not look for,
-then reads it back and checks the board identity, the chip, the checksum and
-the SHA-256. `SyncEvent::FirmwareReady` then puts the question on the Wireless
-screen with the version the image gives itself, and the server refuses a
-second image until it is answered. On Install the card's writer moves the file
-to this board's trigger name at the card root and the session resets, so the
-updater runs as it does for a file copied by hand. A power cut inside the move
-leaves both names on one chain, and the updater unlinks the staged name before
-it does anything that could free the clusters.
+enforces each board's app slot size (`Target.max_bytes`), then reads the image
+back and checks the board identity, the chip, the checksum and the SHA-256.
+`SyncEvent::FirmwareReady` puts the question on the Wireless screen with the
+version the image gives itself, and the server refuses a second image until it
+is answered. Install and Not now are ignored until that question's own frame
+has finished drawing (including when it waits behind a transfer as a held
+restore). On Install the card's writer moves the file to this board's trigger
+name at the card root and the session resets, so the updater runs as it does
+for a file copied by hand. A power cut inside the move leaves both names on one
+chain, and the updater unlinks the staged name before it does anything that
+could free the clusters. A card error during serving keeps the shelf session
+open so Continue returns to Serving and a re-upload can recover; if arming
+fails and rollback cannot confirm the trigger is absent, the reader reports
+that the update state is unknown instead of a plain write failure. Failed
+discards are reported the same way.
 
 The hash shows that a file arrived whole, not who made it. Permission comes
 from the session's address and from the person who presses Install.
