@@ -902,9 +902,9 @@
     }
     // The X4 Pro has a clock. Start it at the visitor's local time, which
     // they can change in Settings as they would on the device.
-    if (typeof wasm.x4_set_clock === "function") {
+    if (typeof module.x4_set_clock === "function") {
       const clockNow = new Date();
-      wasm.x4_set_clock(
+      module.x4_set_clock(
         clockNow.getHours() * 60 + clockNow.getMinutes(),
         clockNow.getSeconds(),
         performance.now()

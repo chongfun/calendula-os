@@ -203,7 +203,9 @@ fn book_file_name(name: &str) -> String {
         clean.push(c);
     }
     // The scan skips names that start with a dot, as a Mac's sidecars do.
-    let clean = clean.trim_start_matches('.').trim();
+    let clean = clean
+        .trim_start_matches(|c: char| c == '.' || c.is_whitespace())
+        .trim_end();
     format!("{}.epub", if clean.is_empty() { "Book" } else { clean })
 }
 
@@ -247,6 +249,8 @@ mod tests {
         assert_eq!(book_file_name("a/b:c?.epub"), "a_b_c_.epub");
         assert_eq!(book_file_name("a\u{FFFF}b.epub"), "a_b.epub");
         assert_eq!(book_file_name("._Emma.epub"), "_Emma.epub");
+        assert_eq!(book_file_name(". .Emma.epub"), "Emma.epub");
+        assert_eq!(book_file_name(". . .epub"), "Book.epub");
         assert_eq!(book_file_name(".epub"), "Book.epub");
         assert_eq!(book_file_name(""), "Book.epub");
         assert_eq!(book_file_name("\u{672c}.epub"), "\u{672c}.epub");
