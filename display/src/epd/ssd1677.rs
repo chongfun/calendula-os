@@ -52,6 +52,11 @@ pub const REVERSE_BITS: bool = true;
 /// rated ceiling — in-margin, not in-spec.
 pub const SPI_HZ: u32 = 20_000_000;
 
+/// Reset and configure the controller. Leaves both image RAMs as they are:
+/// random after power-up, or the last frames after deep sleep mode 1. There
+/// is no auto-fill (0x46, 0x47) because the first flush after an init writes
+/// both RAMs in full in every mode ([`red_ram_source`]), and each fill costs
+/// a BUSY wait. A flush that stops doing that has to bring the fill back.
 pub static INIT_SEQUENCE: &[SpiOp] = &[
     SpiOp::Reset,
     SpiOp::Command {
@@ -91,16 +96,6 @@ pub static INIT_SEQUENCE: &[SpiOp] = &[
         cmd: CMD_SET_RAM_Y_RANGE,
         data: &ram_y_range(Rect::FULL),
     },
-    SpiOp::Command {
-        cmd: CMD_AUTO_WRITE_BW_RAM,
-        data: &[0xF7],
-    },
-    SpiOp::WaitBusy,
-    SpiOp::Command {
-        cmd: CMD_AUTO_WRITE_RED_RAM,
-        data: &[0xF7],
-    },
-    SpiOp::WaitBusy,
     SpiOp::Command {
         cmd: CMD_DISPLAY_UPDATE_CTRL1,
         data: &update_control_1(RefreshMode::Full),
@@ -183,6 +178,32 @@ pub const fn effective_refresh_mode(
     match requested {
         RefreshMode::Fast if !screen_powered && !old_plane_valid => RefreshMode::Full,
         other => other,
+    }
+}
+
+/// The frame a flush streams into RED RAM before its refresh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedRamSource {
+    /// The frame being shown.
+    Current,
+    /// The frame on the glass, which a `Fast` refresh diffs against.
+    Previous,
+}
+
+/// What a flush in `effective_mode` must write to RED RAM, or `None` when
+/// RED RAM already holds the previous frame. BW RAM is always written, here
+/// or by staging. `previous_staged` must be false after an init, so the
+/// first flush always writes RED: [`INIT_SEQUENCE`] depends on it.
+pub const fn red_ram_source(
+    effective_mode: RefreshMode,
+    previous_staged: bool,
+) -> Option<RedRamSource> {
+    match effective_mode {
+        RefreshMode::Fast if previous_staged => None,
+        RefreshMode::Fast => Some(RedRamSource::Previous),
+        RefreshMode::Full | RefreshMode::FastClean | RefreshMode::PowerDown => {
+            Some(RedRamSource::Current)
+        }
     }
 }
 
@@ -319,6 +340,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn first_flush_after_init_writes_red_in_every_mode() {
+        for mode in [
+            RefreshMode::Full,
+            RefreshMode::Fast,
+            RefreshMode::FastClean,
+            RefreshMode::PowerDown,
+        ] {
+            // The C3 path refreshes in the requested mode, the S3 path in
+            // the promoted one.
+            for effective in [mode, effective_refresh_mode(mode, false, false)] {
+                assert!(red_ram_source(effective, false).is_some(), "{mode:?}");
+            }
+        }
+        assert_eq!(red_ram_source(RefreshMode::Fast, true), None);
+    }
+
+    #[test]
+    fn init_does_not_fill_the_image_rams() {
+        assert!(INIT_SEQUENCE.iter().all(|op| !matches!(
+            op,
+            SpiOp::Command {
+                cmd: CMD_AUTO_WRITE_BW_RAM | CMD_AUTO_WRITE_RED_RAM,
+                ..
+            }
+        )));
     }
 
     #[test]
