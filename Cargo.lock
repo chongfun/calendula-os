@@ -1209,7 +1209,7 @@ dependencies = [
 
 [[package]]
 name = "fw-c3"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "app-core",
  "critical-section",
