@@ -831,6 +831,9 @@ where
     }
 
     loop {
+        if render_is_due() {
+            return Err(close_for_render());
+        }
         match wake().await {
             Woken::Command(UploadCommand::Change(begin)) => return Ok(SessionInput::Change(begin)),
             Woken::Command(UploadCommand::File(change)) => {
@@ -886,12 +889,14 @@ where
                     trigger,
                 });
             }
-            // The wireless screen is already painted; renders queued during
-            // the upload phase describe views this session never shows.
+            Woken::Display(DisplayCommand::Render(request)) => {
+                if crate::upload::end_for_render(request) {
+                    return Err(close_for_render());
+                }
+                settle_undrawn_render();
+            }
             Woken::Display(
-                DisplayCommand::Render(_)
-                | DisplayCommand::StageNext { .. }
-                | DisplayCommand::SetFrontlight { .. },
+                DisplayCommand::StageNext { .. } | DisplayCommand::SetFrontlight { .. },
             ) => {}
         }
     }
@@ -1285,6 +1290,11 @@ async fn finish_upload_session(
                 .await
         }
         UploadSessionExit::Wireless => UPLOAD_STOPPED.send(true).await,
+        UploadSessionExit::Render => {
+            if UPLOAD_STOP_REQUESTS.try_receive().is_ok() {
+                UPLOAD_STOPPED.send(true).await;
+            }
+        }
     }
 }
 
@@ -1296,6 +1306,9 @@ enum UploadSessionExit {
         trigger: SleepTrigger,
     },
     Wireless,
+    /// The display loop has a screen to draw. The browser's next request
+    /// opens a session again.
+    Render,
 }
 
 enum UploadWrite {
@@ -1429,21 +1442,58 @@ where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
-    use upload_store::font_slot::{self, FontUpload, InstallStatus};
-    let len = match change {
-        FileChange::RemoveFont => {
-            return Ok(match font_slot::remove(root) {
-                Ok(()) => Outcome::Done,
-                Err(error) => Outcome::Failed(error.reason()),
-            });
+    use upload_store::firmware_slot::{self, FirmwareUpload};
+    use upload_store::font_slot::{self, FontUpload};
+    const TARGET: firmware_slot::Target = crate::ota_update::UPLOAD_TARGET;
+    match change {
+        FileChange::InstallFont { len } => {
+            let upload = FontUpload::begin(root, len).map_err(|e| e.reason());
+            receive_file(root, upload).await
         }
-        FileChange::InstallFont { len } => len,
-    };
-    let mut upload = match FontUpload::begin(root, len) {
+        FileChange::RemoveFont => Ok(font_slot::remove(root).map_err(|e| e.reason()).into()),
+        FileChange::StageFirmware { len } => {
+            let upload = FirmwareUpload::begin(root, len, TARGET).map_err(|e| e.reason());
+            let outcome = receive_file(root, upload).await?;
+            if outcome.is_done() {
+                fw_common::wifi_server::send_event(fw_common::SyncEvent::FirmwareReady(
+                    firmware_slot::staged_version(root, TARGET),
+                ));
+            }
+            Ok(outcome)
+        }
+        FileChange::ArmFirmware => Ok(match firmware_slot::arm(root, TARGET) {
+            Ok(()) => Outcome::Done,
+            Err(firmware_slot::FirmwareError::ArmUncertain) => Outcome::Uncertain,
+            Err(e) => Outcome::Failed(e.reason()),
+        }),
+        FileChange::DiscardFirmware => Ok(firmware_slot::discard(root, TARGET)
+            .map_err(|e| e.reason())
+            .into()),
+    }
+}
+
+/// Take a file's bytes off the channel and put them on the card.
+async fn receive_file<
+    D,
+    T,
+    U,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    upload: Result<U, &'static str>,
+) -> Result<Outcome, UploadSessionExit>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+    U: upload_store::Incoming<D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+{
+    let mut upload = match upload {
         Ok(upload) => upload,
         Err(error) => {
             drain_until_end().await?;
-            return Ok(Outcome::Failed(error.reason()));
+            return Ok(Outcome::Failed(error));
         }
     };
     loop {
@@ -1469,13 +1519,13 @@ where
             if !last {
                 drain_until_end().await?;
             }
-            return Ok(Outcome::Failed(error.reason()));
+            return Ok(Outcome::Failed(error));
         }
         if last {
-            return Ok(match upload.install(root) {
-                Ok(InstallStatus::Installed) => Outcome::Done,
-                Ok(InstallStatus::Pending) => Outcome::Pending(InstallStatus::PENDING_NOTE),
-                Err(error) => Outcome::Failed(error.reason()),
+            return Ok(match upload.finish(root) {
+                Ok(None) => Outcome::Done,
+                Ok(Some(note)) => Outcome::Pending(note),
+                Err(reason) => Outcome::Failed(reason),
             });
         }
     }
@@ -1556,13 +1606,38 @@ async fn next_upload_chunk() -> Result<UploadChunk, UploadSessionExit> {
                     trigger,
                 });
             }
+            // Keep the screen and draw it when the transfer is over.
+            Either::Second(Either::Second(DisplayCommand::Render(request))) => {
+                crate::upload::owe_render(&request);
+                settle_undrawn_render();
+            }
             Either::Second(Either::Second(
-                DisplayCommand::Render(_)
-                | DisplayCommand::StageNext { .. }
-                | DisplayCommand::SetFrontlight { .. },
+                DisplayCommand::StageNext { .. } | DisplayCommand::SetFrontlight { .. },
             )) => {}
         }
     }
+}
+
+/// Whether a screen kept from a transfer can be drawn now. A request that is
+/// already waiting goes first.
+fn render_is_due() -> bool {
+    crate::upload::render_is_owed() && UPLOAD_BEGINS.is_empty()
+}
+
+/// End the session so the display loop can draw. Nothing may be awaited
+/// between finding no request waiting and this, or one could be stranded.
+fn close_for_render() -> UploadSessionExit {
+    crate::upload::set_session_state(crate::upload::SessionState::Closing);
+    crate::UPLOAD_SESSION_READY.signal(());
+    UploadSessionExit::Render
+}
+
+/// The app sends no further render until the last is answered for.
+fn settle_undrawn_render() {
+    crate::send_display_event(&app_core::DisplayEvent::Settled {
+        chapter_cursor: None,
+        firmware_prompt: None,
+    });
 }
 
 async fn recycle(chunk: UploadChunk) {
@@ -1582,6 +1657,9 @@ async fn refuse_uploads_until_exit(first: Option<SessionInput>) -> UploadSession
         }
     }
     loop {
+        if render_is_due() {
+            return close_for_render();
+        }
         match select(
             UPLOAD_BEGINS.receive(),
             select(UPLOAD_STOP_REQUESTS.receive(), DISPLAY_COMMANDS.receive()),
@@ -1629,10 +1707,14 @@ async fn refuse_uploads_until_exit(first: Option<SessionInput>) -> UploadSession
                     trigger,
                 };
             }
+            Either::Second(Either::Second(DisplayCommand::Render(request))) => {
+                if crate::upload::end_for_render(request) {
+                    return close_for_render();
+                }
+                settle_undrawn_render();
+            }
             Either::Second(Either::Second(
-                DisplayCommand::Render(_)
-                | DisplayCommand::StageNext { .. }
-                | DisplayCommand::SetFrontlight { .. },
+                DisplayCommand::StageNext { .. } | DisplayCommand::SetFrontlight { .. },
             )) => {}
         }
     }

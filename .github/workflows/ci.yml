@@ -167,6 +167,7 @@ jobs:
         with:
           workspaces: |
             tools/web-emulator -> target
+            tools/web-reader -> target
             tools/web-fonts -> target
           cache-bin: "false"
       # Its own cargo workspace, like tools/emulator: the fmt, clippy, and

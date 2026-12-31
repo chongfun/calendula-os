@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Build the browser emulator wasm for every supported board and stage the
-# static site (web assets + one wasm per board + font converter) into OUT_DIR.
+# Build the browser wasm for every supported board and stage the static site
+# (web assets + the emulator and the reader for each board + font converter) into OUT_DIR.
 #
 # The panel geometry is compile-time in the firmware, so each geometry is a
 # separate wasm build. A crate always emits one file name, so this script
 # builds each one in turn and copies it under a per-board name. index.html
-# picks one from ?board=. The default, x4-pro, loads the X4 build. The font
-# converter behind fonts.html (tools/web-fonts) is the same for every board,
-# and is fetched when a visitor chooses a font.
+# picks one from ?board=. The default, x4-pro, loads the X4 build. The page
+# fetches the reader (tools/web-reader) only when a visitor opens a book. The
+# font converter behind fonts.html (tools/web-fonts) is the same for every
+# board, and is fetched when a visitor chooses a font.
 #
 # Usage: tools/build-web.sh [OUT_DIR]     (default: _site)
 set -euo pipefail
@@ -40,6 +41,8 @@ build() {
 
 build x4_web_emulator emulator
 build x3_web_emulator emulator --features device-x3
+build x4_web_reader reader
+build x3_web_reader reader --features device-x3
 build web_fonts fonts
 
 echo "Wrote web assets and board wasm files to $OUT_DIR"

@@ -36,7 +36,7 @@ Use this term for the deepened pagination/rendering seam that firmware reading v
 
 The one-way Wi-Fi mode behind the Wireless screen: join the saved
 network and serve the browser shelf page (catalog listing, EPUB upload,
-book removal) until the done press, or run the onboarding portal when no
+book removal, custom font and firmware upload) until the done press, or run the onboarding portal when no
 network is saved. Entering it loans the EPUB scratch (plus the dram2
 segment) to the radio as heap, so the reader pipeline is gone until the
 session ends in a software reset. The display task keeps serving

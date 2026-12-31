@@ -32,9 +32,9 @@ firmware lint also checks `hal-ext` and shared crates on the embedded targets.
 
 `cargo fmt --all` and `cargo clippy --workspace` only reach the seven root-workspace
 crates (including `upload-store`). `tools/emulator`, `tools/preview`, `tools/web-emulator`,
-and `tools/web-fonts` each declare their own `[workspace]`. Both web crates are
+`tools/web-reader`, and `tools/web-fonts` each declare their own `[workspace]`. The three web crates are
 fmt-clean and share a target, `tools/check.sh web-emulator` (fmt, clippy, and host
-tests, on both boards for `tools/web-emulator`), which
+tests, on both boards for `tools/web-emulator` and `tools/web-reader`), which
 `tools/check.sh emulator` and CI run. `tools/emulator` is fmt- and clippy-clean,
 and `tools/check.sh test-emulator` checks both on both boards before its tests.
 `tools/preview` is fmt- and clippy-clean too, and `tools/check.sh preview` checks

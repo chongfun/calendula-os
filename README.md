@@ -139,6 +139,8 @@ click away.
   shipped with USB flashing disabled in eFuse, or an in-app update from the card
 - **Two ways in on the X4 Pro**: the web flasher or esptool over USB, or an
   in-app update from the card (`FWUPDX4P.BIN`)
+- **Updates over Wi-Fi**: once CalendulaOS is installed, drop the update file
+  on the reader's browser page and confirm it on the reader's own screen
 - **A recovery anchor**: updates install to the far OTA slot and slot 0 stays
   pinned as the anchor, so holding **Back + Up** at reset boots back into it
   (**Right + Power** on the X4 Pro)
@@ -271,10 +273,10 @@ of PSRAM at boot and checks it, and runs without it when a check fails.
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
 [docs/FLASHING.md](docs/FLASHING.md).
 
-`tools/build-web.sh` builds one emulator wasm per panel geometry. It also builds
-the converter behind `fonts.html`, which makes a
-[custom font](docs/CUSTOM_FONTS.md) pack. The X4 Pro
-runs the X4 build with the touch-first input model:
+`tools/build-web.sh` builds one emulator wasm per panel geometry, the reader
+that opens a visitor's own EPUB on the page, and the converter behind
+`fonts.html`, which makes a [custom font](docs/CUSTOM_FONTS.md) pack. The X4
+Pro runs the X4 build with the touch-first input model:
 
 ```sh
 tools/build-web.sh _site                # X4 + X3 wasm + index.html into _site/

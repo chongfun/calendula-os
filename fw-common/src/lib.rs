@@ -483,6 +483,7 @@ mod tests {
         DISPLAY_EVENTS
             .try_send(DisplayEvent::Settled {
                 chapter_cursor: None,
+                firmware_prompt: None,
             })
             .unwrap();
         assert!(matches!(gated_task.as_mut().poll(&mut cx), Poll::Pending));
@@ -873,6 +874,7 @@ mod tests {
         DISPLAY_EVENTS
             .try_send(DisplayEvent::Settled {
                 chapter_cursor: None,
+                firmware_prompt: None,
             })
             .unwrap();
         assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
@@ -905,6 +907,7 @@ mod tests {
         DISPLAY_EVENTS
             .try_send(DisplayEvent::Settled {
                 chapter_cursor: None,
+                firmware_prompt: None,
             })
             .unwrap();
         assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
@@ -1331,6 +1334,7 @@ mod tests {
         DISPLAY_EVENTS
             .try_send(DisplayEvent::Settled {
                 chapter_cursor: None,
+                firmware_prompt: None,
             })
             .unwrap();
         assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
@@ -1361,6 +1365,7 @@ mod tests {
         DISPLAY_EVENTS
             .try_send(DisplayEvent::Settled {
                 chapter_cursor: None,
+                firmware_prompt: None,
             })
             .unwrap();
         assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
@@ -1436,6 +1441,7 @@ mod tests {
         DISPLAY_EVENTS
             .try_send(DisplayEvent::Settled {
                 chapter_cursor: None,
+                firmware_prompt: None,
             })
             .unwrap();
         assert!(matches!(task_defer.as_mut().poll(cx), Poll::Pending));
@@ -1452,6 +1458,7 @@ mod tests {
         DISPLAY_EVENTS
             .try_send(DisplayEvent::Settled {
                 chapter_cursor: None,
+                firmware_prompt: None,
             })
             .unwrap();
         assert!(matches!(task_defer.as_mut().poll(cx), Poll::Pending));
@@ -1546,6 +1553,7 @@ mod tests {
             DISPLAY_EVENTS
                 .try_send(DisplayEvent::Settled {
                     chapter_cursor: None,
+                    firmware_prompt: None,
                 })
                 .unwrap();
             assert!(matches!(task_merge.as_mut().poll(cx), Poll::Pending));
@@ -1561,6 +1569,7 @@ mod tests {
             DISPLAY_EVENTS
                 .try_send(DisplayEvent::Settled {
                     chapter_cursor: None,
+                    firmware_prompt: None,
                 })
                 .unwrap();
             assert!(matches!(task_merge.as_mut().poll(cx), Poll::Pending));
@@ -1689,6 +1698,7 @@ mod tests {
         DISPLAY_EVENTS
             .try_send(DisplayEvent::Settled {
                 chapter_cursor: None,
+                firmware_prompt: None,
             })
             .unwrap();
         assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
@@ -1712,6 +1722,7 @@ mod tests {
         DISPLAY_EVENTS
             .try_send(DisplayEvent::Settled {
                 chapter_cursor: None,
+                firmware_prompt: None,
             })
             .unwrap();
         LIBRARY_EVENTS
@@ -1742,6 +1753,7 @@ mod tests {
         DISPLAY_EVENTS
             .try_send(DisplayEvent::Settled {
                 chapter_cursor: None,
+                firmware_prompt: None,
             })
             .unwrap();
         assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
@@ -1776,6 +1788,7 @@ mod tests {
             DISPLAY_EVENTS
                 .try_send(DisplayEvent::Settled {
                     chapter_cursor: None,
+                    firmware_prompt: None,
                 })
                 .unwrap();
             assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
@@ -1809,6 +1822,7 @@ mod tests {
             DISPLAY_EVENTS
                 .try_send(DisplayEvent::Settled {
                     chapter_cursor: None,
+                    firmware_prompt: None,
                 })
                 .unwrap();
             assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
@@ -1839,6 +1853,7 @@ mod tests {
             DISPLAY_EVENTS
                 .try_send(DisplayEvent::Settled {
                     chapter_cursor: None,
+                    firmware_prompt: None,
                 })
                 .unwrap();
             assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
@@ -1950,6 +1965,7 @@ mod tests {
         DISPLAY_EVENTS
             .try_send(DisplayEvent::Settled {
                 chapter_cursor: None,
+                firmware_prompt: None,
             })
             .unwrap();
         assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
@@ -2013,6 +2029,7 @@ mod tests {
             DISPLAY_EVENTS
                 .try_send(DisplayEvent::Settled {
                     chapter_cursor: None,
+                    firmware_prompt: None,
                 })
                 .unwrap();
             assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
@@ -2087,6 +2104,7 @@ mod tests {
             DISPLAY_EVENTS
                 .try_send(DisplayEvent::Settled {
                     chapter_cursor: None,
+                    firmware_prompt: None,
                 })
                 .unwrap();
             assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
@@ -2103,6 +2121,7 @@ mod tests {
             DISPLAY_EVENTS
                 .try_send(DisplayEvent::Settled {
                     chapter_cursor: None,
+                    firmware_prompt: None,
                 })
                 .unwrap();
             assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
@@ -2131,6 +2150,7 @@ mod tests {
             DISPLAY_EVENTS
                 .try_send(DisplayEvent::Settled {
                     chapter_cursor: None,
+                    firmware_prompt: None,
                 })
                 .unwrap();
             assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
@@ -2182,6 +2202,7 @@ mod tests {
                 DISPLAY_EVENTS
                     .try_send(DisplayEvent::Settled {
                         chapter_cursor: None,
+                        firmware_prompt: None,
                     })
                     .unwrap();
             };
@@ -2286,6 +2307,7 @@ mod tests {
             DISPLAY_EVENTS
                 .try_send(DisplayEvent::Settled {
                     chapter_cursor: None,
+                    firmware_prompt: None,
                 })
                 .unwrap();
             assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
@@ -2398,6 +2420,7 @@ mod tests {
             DISPLAY_EVENTS
                 .try_send(DisplayEvent::Settled {
                     chapter_cursor: None,
+                    firmware_prompt: None,
                 })
                 .unwrap();
             assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
@@ -2506,6 +2529,7 @@ mod tests {
             DISPLAY_EVENTS
                 .try_send(DisplayEvent::Settled {
                     chapter_cursor: None,
+                    firmware_prompt: None,
                 })
                 .unwrap();
             assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
@@ -2589,6 +2613,7 @@ mod tests {
             DISPLAY_EVENTS
                 .try_send(DisplayEvent::Settled {
                     chapter_cursor: None,
+                    firmware_prompt: None,
                 })
                 .unwrap();
             assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
@@ -2605,6 +2630,7 @@ mod tests {
             DISPLAY_EVENTS
                 .try_send(DisplayEvent::Settled {
                     chapter_cursor: None,
+                    firmware_prompt: None,
                 })
                 .unwrap();
             assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
@@ -2633,6 +2659,7 @@ mod tests {
             DISPLAY_EVENTS
                 .try_send(DisplayEvent::Settled {
                     chapter_cursor: None,
+                    firmware_prompt: None,
                 })
                 .unwrap();
             assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
@@ -2688,6 +2715,7 @@ mod tests {
             DISPLAY_EVENTS
                 .try_send(DisplayEvent::Settled {
                     chapter_cursor: None,
+                    firmware_prompt: None,
                 })
                 .unwrap();
             assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
@@ -2776,6 +2804,7 @@ mod tests {
             DISPLAY_EVENTS
                 .try_send(DisplayEvent::Settled {
                     chapter_cursor: None,
+                    firmware_prompt: None,
                 })
                 .unwrap();
             assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
@@ -2808,6 +2837,7 @@ mod tests {
             DISPLAY_EVENTS
                 .try_send(DisplayEvent::Settled {
                     chapter_cursor: None,
+                    firmware_prompt: None,
                 })
                 .unwrap();
             assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
@@ -2852,6 +2882,7 @@ mod tests {
             DISPLAY_EVENTS
                 .try_send(DisplayEvent::Settled {
                     chapter_cursor: None,
+                    firmware_prompt: None,
                 })
                 .unwrap();
             assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
@@ -2872,6 +2903,7 @@ mod tests {
             DISPLAY_EVENTS
                 .try_send(DisplayEvent::Settled {
                     chapter_cursor: None,
+                    firmware_prompt: None,
                 })
                 .unwrap();
             assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
@@ -2895,6 +2927,7 @@ mod tests {
             DISPLAY_EVENTS
                 .try_send(DisplayEvent::Settled {
                     chapter_cursor: None,
+                    firmware_prompt: None,
                 })
                 .unwrap();
             assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
@@ -2939,6 +2972,7 @@ mod tests {
             DISPLAY_EVENTS
                 .try_send(DisplayEvent::Settled {
                     chapter_cursor: None,
+                    firmware_prompt: None,
                 })
                 .unwrap();
             assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
@@ -2963,6 +2997,7 @@ mod tests {
             DISPLAY_EVENTS
                 .try_send(DisplayEvent::Settled {
                     chapter_cursor: None,
+                    firmware_prompt: None,
                 })
                 .unwrap();
             assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
@@ -2974,5 +3009,238 @@ mod tests {
         }
 
         drain_all_fw_common_channels();
+    }
+
+    #[test]
+    fn firmware_prompt_waits_for_drawn_ack_including_held_restore() {
+        let _global_guard = channels::test_global_lock();
+        let drain = || {
+            while INPUT_EVENTS.try_receive().is_ok() {}
+            while DISPLAY_COMMANDS.try_receive().is_ok() {}
+            while DISPLAY_EVENTS.try_receive().is_ok() {}
+            while STORAGE_COMMANDS.try_receive().is_ok() {}
+            while LIBRARY_EVENTS.try_receive().is_ok() {}
+            while POWER_EVENTS.try_receive().is_ok() {}
+            while SYNC_EVENTS.try_receive().is_ok() {}
+            while SYNC_COMMANDS.try_receive().is_ok() {}
+        };
+        drain();
+
+        let mut task = pin!(app::run(None));
+        let mut cx = Context::from_waker(Waker::noop());
+        fn settle_pending<F: Future>(
+            task: &mut core::pin::Pin<&mut F>,
+            cx: &mut Context<'_>,
+        ) -> Option<app_core::RenderRequest> {
+            let mut last = None;
+            loop {
+                assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
+                let mut saw = false;
+                while let Ok(cmd) = DISPLAY_COMMANDS.try_receive() {
+                    if let DisplayCommand::Render(req) = cmd {
+                        last = Some(req);
+                        saw = true;
+                        DISPLAY_EVENTS
+                            .try_send(DisplayEvent::Settled {
+                                chapter_cursor: None,
+                                firmware_prompt: None,
+                            })
+                            .unwrap();
+                    }
+                }
+                if !saw {
+                    break;
+                }
+            }
+            last
+        }
+
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(matches!(
+            STORAGE_COMMANDS.try_receive(),
+            Ok(StorageCommand::LoadCatalogCache)
+        ));
+
+        // Seed battery and finish boot scan so the first frame paints.
+        INPUT_EVENTS
+            .try_send(InputEvent::Sample {
+                button: None,
+                battery_percent: 80,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        LIBRARY_EVENTS
+            .try_send(LibraryEvent::Scanned {
+                count: 1,
+                catalog_epoch: 1,
+            })
+            .unwrap();
+        let boot_req = settle_pending(&mut task, &mut cx).expect("boot render");
+        assert_eq!(boot_req.view, AppView::Home);
+
+        // On Home, Previous opens Wireless directly. Confirm starts the session.
+        INPUT_EVENTS
+            .try_send(InputEvent::button(Button::Previous))
+            .unwrap();
+        let wireless_req = settle_pending(&mut task, &mut cx).expect("wireless render");
+        assert_eq!(wireless_req.view, AppView::Wireless);
+        INPUT_EVENTS
+            .try_send(InputEvent::button(Button::Confirm))
+            .unwrap();
+        let _ = settle_pending(&mut task, &mut cx);
+        assert_eq!(SYNC_COMMANDS.try_receive(), Ok(SyncCommand::Start));
+
+        // Shelf is serving, then firmware arrives while card session settles
+        // the render as undrawn (firmware_prompt: None).
+        SYNC_EVENTS
+            .try_send(SyncEvent::Serving(app_core::ShelfAddress::demo([
+                10, 0, 0, 2,
+            ])))
+            .unwrap();
+        let serving_req = settle_pending(&mut task, &mut cx).expect("serving render");
+        assert!(matches!(serving_req.sync_status, SyncStatus::Serving(_)));
+
+        SYNC_EVENTS
+            .try_send(SyncEvent::FirmwareReady(Some([0, 12, 0])))
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        let DisplayCommand::Render(prompt_req) =
+            DISPLAY_COMMANDS.try_receive().expect("prompt render")
+        else {
+            panic!("expected firmware prompt render");
+        };
+        let prompt_id = prompt_req
+            .firmware_prompt_id()
+            .expect("render must carry firmware prompt id");
+
+        // Undrawn settle clears `rendering` without unlocking Install or Not now.
+        DISPLAY_EVENTS
+            .try_send(DisplayEvent::Settled {
+                chapter_cursor: None,
+                firmware_prompt: None,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+
+        for button in [Button::Confirm, Button::Back] {
+            INPUT_EVENTS.try_send(InputEvent::button(button)).unwrap();
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            assert!(
+                SYNC_COMMANDS.try_receive().is_err(),
+                "{button:?} must not emit a sync command before the question is drawn"
+            );
+        }
+
+        // Held-restore completes drawing the question and sends FirmwarePromptShown.
+        DISPLAY_EVENTS
+            .try_send(DisplayEvent::FirmwarePromptShown(prompt_id))
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+
+        INPUT_EVENTS
+            .try_send(InputEvent::button(Button::Confirm))
+            .unwrap();
+        let _ = settle_pending(&mut task, &mut cx);
+        assert_eq!(
+            SYNC_COMMANDS.try_receive(),
+            Ok(SyncCommand::InstallFirmware)
+        );
+
+        // Failed arm moves to ServingError; a subsequent FirmwareReady unlocked
+        // directly by Settled { firmware_prompt: Some(id) } also works.
+        SYNC_EVENTS
+            .try_send(SyncEvent::Failed(SyncError::Storage))
+            .unwrap();
+        let error_req = settle_pending(&mut task, &mut cx).expect("serving error render");
+        assert!(matches!(
+            error_req.sync_status,
+            SyncStatus::ServingError(_, SyncError::Storage)
+        ));
+
+        SYNC_EVENTS
+            .try_send(SyncEvent::FirmwareReady(Some([0, 13, 0])))
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        let DisplayCommand::Render(next_prompt_req) =
+            DISPLAY_COMMANDS.try_receive().expect("next prompt render")
+        else {
+            panic!("expected second firmware prompt render");
+        };
+        let next_prompt_id = next_prompt_req
+            .firmware_prompt_id()
+            .expect("second render must carry firmware prompt id");
+        assert_ne!(next_prompt_id, prompt_id);
+
+        DISPLAY_EVENTS
+            .try_send(DisplayEvent::Settled {
+                chapter_cursor: None,
+                firmware_prompt: Some(next_prompt_id),
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+
+        INPUT_EVENTS
+            .try_send(InputEvent::button(Button::Confirm))
+            .unwrap();
+        let _ = settle_pending(&mut task, &mut cx);
+        assert_eq!(
+            SYNC_COMMANDS.try_receive(),
+            Ok(SyncCommand::InstallFirmware)
+        );
+
+        drain();
+    }
+
+    #[test]
+    fn held_prompt_shown_does_not_drop_following_render_ack() {
+        let _global_guard = channels::test_global_lock();
+        let drain = || {
+            while INPUT_EVENTS.try_receive().is_ok() {}
+            while DISPLAY_COMMANDS.try_receive().is_ok() {}
+            while DISPLAY_EVENTS.try_receive().is_ok() {}
+            while STORAGE_COMMANDS.try_receive().is_ok() {}
+            while LIBRARY_EVENTS.try_receive().is_ok() {}
+            while POWER_EVENTS.try_receive().is_ok() {}
+            while SYNC_EVENTS.try_receive().is_ok() {}
+            while SYNC_COMMANDS.try_receive().is_ok() {}
+            while channels::display_event_holder().pending().is_some() {
+                let _ = DISPLAY_EVENTS.try_receive();
+                let mut placer = pin!(channels::place_held_display_event());
+                let mut cx = Context::from_waker(Waker::noop());
+                let _ = placer.as_mut().poll(&mut cx);
+            }
+        };
+        drain();
+
+        // Fill DISPLAY_EVENTS with non-settling notifications so both the
+        // held-restore prompt ack and the queued render ack spill into the
+        // holder.
+        for _ in 0..app_core::DISPLAY_EVENT_SLOTS {
+            DISPLAY_EVENTS.try_send(DisplayEvent::Asleep).unwrap();
+        }
+        let ack = DisplayEvent::Settled {
+            chapter_cursor: None,
+            firmware_prompt: None,
+        };
+        channels::send_display_event(&DisplayEvent::FirmwarePromptShown(4));
+        channels::send_display_event(&ack);
+
+        // Drain the channel and deliver held events via the real placer.
+        let mut received = heapless::Vec::<DisplayEvent, 16>::new();
+        while DISPLAY_EVENTS.try_receive().is_ok() {}
+        while channels::display_event_holder().pending().is_some() {
+            let mut placer = pin!(channels::place_held_display_event());
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(matches!(placer.as_mut().poll(&mut cx), Poll::Ready(())));
+            while let Ok(ev) = DISPLAY_EVENTS.try_receive() {
+                received.push(ev).unwrap();
+            }
+        }
+        assert_eq!(
+            received.as_slice(),
+            &[ack, DisplayEvent::FirmwarePromptShown(4)]
+        );
+
+        drain();
     }
 }

@@ -19,7 +19,7 @@
 
 use core::fmt::Write as _;
 
-use embedded_sdmmc::{ClusterId, Directory, File, Mode, TimeSource};
+use embedded_sdmmc::{Directory, File, Mode, TimeSource};
 use heapless::String;
 use proto::cache::CACHE_ROOT_DIR;
 use proto::font_pack::{
@@ -28,7 +28,7 @@ use proto::font_pack::{
 };
 
 use crate::shelf_list::Piece;
-use crate::{open_or_make_dir, remove_file_reclaiming_clusters, RemoveStatus};
+use crate::{chain, delete, open_or_make_dir, unlink, CardError, Incoming};
 
 const SCRATCH: &str = "CUSTOM.TMP";
 const READY: &str = "CUSTOM.NEW";
@@ -72,6 +72,12 @@ impl FontError {
             Self::TooLarge => "too large for a font pack",
             Self::NotAPack => "not a complete CalendulaOS font pack",
         }
+    }
+}
+
+impl From<CardError> for FontError {
+    fn from(_: CardError) -> Self {
+        Self::Card
     }
 }
 
@@ -188,6 +194,32 @@ where
     }
 }
 
+impl<D, T, const MD: usize, const MF: usize, const MV: usize> Incoming<D, T, MD, MF, MV>
+    for FontUpload<'_, D, T, MD, MF, MV>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    fn write(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
+        self.write(bytes).map_err(FontError::reason)
+    }
+
+    fn abandon(self) {
+        self.abandon();
+    }
+
+    fn finish(
+        self,
+        root: &Dir<'_, D, T, MD, MF, MV>,
+    ) -> Result<Option<&'static str>, &'static str> {
+        match self.install(root) {
+            Ok(InstallStatus::Installed) => Ok(None),
+            Ok(InstallStatus::Pending) => Ok(Some(InstallStatus::PENDING_NOTE)),
+            Err(error) => Err(error.reason()),
+        }
+    }
+}
+
 /// Finish a swap that lost power part way. With no swap to finish, this costs
 /// one failed lookup.
 pub fn settle<D, T, const MD: usize, const MF: usize, const MV: usize>(
@@ -208,7 +240,7 @@ where
         unlink(&fonts, SCRATCH)?;
     }
     match chain(&fonts, FONT_PACK_FILE)? {
-        Some(installed) if installed == ready => return unlink(&fonts, READY),
+        Some(installed) if installed == ready => return Ok(unlink(&fonts, READY)?),
         Some(_) => delete(&fonts, FONT_PACK_FILE)?,
         None => {}
     }
@@ -239,7 +271,7 @@ where
                 if matches!(chain(&fonts, FONT_PACK_FILE), Ok(None)) {
                     Ok(())
                 } else {
-                    Err(error)
+                    Err(error.into())
                 }
             }
         },
@@ -372,46 +404,5 @@ where
         Ok(fonts) => Ok(Some(fonts)),
         Err(embedded_sdmmc::Error::NotFound) => Ok(None),
         Err(_) => Err(FontError::Card),
-    }
-}
-
-/// The first cluster of `name`, or `None` when there is no such file.
-fn chain<D, T, const MD: usize, const MF: usize, const MV: usize>(
-    fonts: &Dir<'_, D, T, MD, MF, MV>,
-    name: &str,
-) -> Result<Option<ClusterId>, FontError>
-where
-    D: embedded_sdmmc::BlockDevice,
-    T: TimeSource,
-{
-    match fonts.find_directory_entry(name) {
-        Ok(entry) => Ok(Some(entry.cluster)),
-        Err(embedded_sdmmc::Error::NotFound) => Ok(None),
-        Err(_) => Err(FontError::Card),
-    }
-}
-
-fn unlink<D, T, const MD: usize, const MF: usize, const MV: usize>(
-    fonts: &Dir<'_, D, T, MD, MF, MV>,
-    name: &str,
-) -> Result<(), FontError>
-where
-    D: embedded_sdmmc::BlockDevice,
-    T: TimeSource,
-{
-    fonts.unlink_entry_in_dir(name).map_err(|_| FontError::Card)
-}
-
-fn delete<D, T, const MD: usize, const MF: usize, const MV: usize>(
-    fonts: &Dir<'_, D, T, MD, MF, MV>,
-    name: &str,
-) -> Result<(), FontError>
-where
-    D: embedded_sdmmc::BlockDevice,
-    T: TimeSource,
-{
-    match remove_file_reclaiming_clusters(fonts, name) {
-        RemoveStatus::Removed | RemoveStatus::Absent => Ok(()),
-        RemoveStatus::Failed => Err(FontError::Card),
     }
 }
