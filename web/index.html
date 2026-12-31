@@ -403,13 +403,19 @@
     background: color-mix(in srgb, var(--label) 12%, transparent);
   }
   main {
-    max-width: 620px;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+  .about {
+    width: min(620px, 100%);
     margin-top: clamp(32px, 6vw, 56px);
     font-size: 16.5px;
     line-height: 1.65;
   }
-  main p + p { text-indent: 1.6em; }
-  main a { color: inherit; }
+  .about p + p { text-indent: 1.6em; }
+  .about a { color: inherit; }
   .colophon {
     margin: clamp(36px, 7vw, 64px) auto 0;
     max-width: 620px;
@@ -597,24 +603,32 @@
      in a column right of the reader's box, which follows the scroll while the
      reader is in view, so the whole screen and the buttons show together. */
   .emustage{ width:100%; display:flex; flex-direction:column; align-items:center; }
-  @media(min-width:1280px){
-    .shows{ order:-1; position:sticky; top:24px; z-index:1; height:0; width:148px; margin:0;
-      transform:translateX(558px); flex-direction:column; flex-wrap:nowrap; align-items:stretch;
-      justify-content:flex-start; }
+  @media(min-width:1360px){
+    .emustage{ display:grid; grid-template-columns:1fr minmax(0,920px) 1fr; column-gap:24px;
+      align-items:start; }
+    .emustage > .device{ grid-column:2; justify-self:center; }
+    .shows{ grid-column:3; justify-self:start; position:sticky; top:24px; z-index:1;
+      width:148px; margin:0; flex-direction:column; flex-wrap:nowrap; align-items:stretch;
+      justify-content:flex-start; transition:margin-inline-start 420ms cubic-bezier(.2,.8,.2,1); }
     .shows .lbl{ flex-basis:auto; text-align:left; padding:0 2px 2px; }
     /* An upright reader is narrower than its box, so the column sits closer. */
-    .emustage:has(.device.portrait) .shows{ transform:translateX(400px); }
+    .emustage:has(.device.portrait) .shows{ margin-inline-start:-156px; }
+  }
+  @media(prefers-reduced-motion:reduce){
+    .shows{ transition:none; }
   }
 
-  /* The feature list, in the page's own column. */
-  .features{ margin-top:clamp(40px,7vw,72px); }
+  /* The feature list, in a wider two-column band of its own. */
+  .features{ width:min(760px,100%); margin-top:clamp(44px,7vw,76px); }
   .features h2{ font-weight:400; font-size:clamp(25px,3.8vw,34px); letter-spacing:-.01em; text-align:center; }
   .features .sub{ margin:10px auto 0; text-align:center; color:var(--label); font-size:16px; text-wrap:balance; }
-  .features .groups{ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:30px 36px; margin-top:30px; }
+  .features .groups{ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:32px 44px; margin-top:30px; }
   .features h3{ font-size:16px; font-weight:600; margin-bottom:8px; }
   .features ul{ list-style:none; font-size:15.5px; line-height:1.5; color:var(--prose); }
   .features li{ padding:5px 0; text-wrap:pretty; }
-  @media(max-width:600px){ .features .groups{ grid-template-columns:1fr; } }
+  .features a{ color:var(--cal); }
+  @media(max-width:640px){ .features .groups{ grid-template-columns:1fr; } }
+  #features, #install{ scroll-margin-top:24px; }
   .stickynote{ font-size:13.5px; color:var(--label); margin-top:14px; line-height:1.55; }
   .stickynote a{ color:var(--cal); }
 
@@ -628,11 +642,14 @@
 <header>
   <span class="name"><img class="mk" src="calendula.svg" alt=""> CalendulaOS</span>
   <nav aria-label="Site">
+    <a href="#features">What it does</a>
+    <a href="#install">Flash</a>
     <a href="fonts.html">Convert a font</a>
     <a href="https://github.com/chongfun/calendula-os">GitHub</a>
   </nav>
 </header>
 
+<main>
 <div class="intro">
   <h1>CalendulaOS</h1>
   <p class="lead">Lightweight firmware for the Xteink X4 Pro, X4 and X3 and the Seeed reTerminal Sticky.</p>
@@ -700,7 +717,7 @@
   <p id="book-status" role="status"></p>
 </div>
 
-<main>
+<div class="about">
     <p>
       The emulator above runs the app and rendering code of CalendulaOS,
       compiled to WebAssembly, in a simulated e-ink panel. It starts as an
@@ -713,10 +730,7 @@
       move your place in any book. The emulator runs the newest code, so it
       can be a step ahead of the release below.
     </p>
-    <p>
-      You can also read in a font of your own. <a href="fonts.html">Convert a
-      font for your reader</a>.
-    </p>
+</div>
 
     <section class="features" id="features" aria-labelledby="features-title">
       <h2 id="features-title">What it does</h2>
@@ -724,11 +738,11 @@
       <div class="groups">
         <div>
           <h3>Reading</h3>
-          <ul>
+          <ul role="list">
             <li>Opens EPUB 2 and EPUB 3 books, with each book's contents list.</li>
             <li>Shows PNG and JPEG pictures in black and white.</li>
             <li>Shows the book's cover on Home and the sleep screen.</li>
-            <li>Two typefaces, and up to eight of your own from the SD card.</li>
+            <li>Two typefaces, and up to eight of your own from the SD card (<a href="fonts.html">convert a font</a>).</li>
             <li>Three text sizes, two weights, three line spacings and three margins.</li>
             <li>Justified text with English hyphenation, or left-aligned text.</li>
             <li>Portrait or landscape.</li>
@@ -737,7 +751,7 @@
         </div>
         <div>
           <h3>Books and updates</h3>
-          <ul>
+          <ul role="list">
             <li>Reads books and folders from the SD card.</li>
             <li>Add, list and delete books from a web browser over Wi-Fi, or over the reader's own hotspot.</li>
             <li>Add or remove a font from the same web page.</li>
@@ -748,7 +762,7 @@
         </div>
         <div>
           <h3>On the X4 Pro and Sticky</h3>
-          <ul>
+          <ul role="list">
             <li>Tap and swipe every screen.</li>
             <li>Tap the middle of a page for chapters, the Library and type settings.</li>
             <li>The reading menu marks where each chapter starts.</li>
@@ -761,7 +775,7 @@
         </div>
         <div>
           <h3>On the X4 and X3 only</h3>
-          <ul>
+          <ul role="list">
             <li>Every screen works from the keys.</li>
             <li>Press a key over an upright page to see your progress, the chapter and the battery.</li>
             <li>Open the Library or Settings straight from a page.</li>
@@ -771,9 +785,8 @@
         </div>
       </div>
     </section>
-  </main>
 
-<section class="install">
+<section class="install" id="install">
   <h2>Flash CalendulaOS</h2>
   <p class="sub">Install it onto your reader over USB, right from your browser.</p>
   <div class="flow">
@@ -905,6 +918,7 @@
   <div class="row"><span>firmware</span><span>Rust · esp-hal · no_std on device</span></div>
   <div class="row"><span>this page</span><span>same crates, wasm32 · no framework</span></div>
 </div>
+</main>
 
 <footer class="foot">
   MIT · <a href="https://github.com/chongfun/calendula-os">GitHub</a> · <a href="https://github.com/chongfun/calendula-os/tree/main/docs">Docs</a> · <a href="fonts.html">Convert a font</a> · a fork of <a href="https://github.com/Jon-Vii/marigold-os">MarigoldOS</a>
