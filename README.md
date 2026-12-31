@@ -142,6 +142,8 @@ lists what the latest release does.
   in-app update from the card (`FWUPDX4P.BIN`)
 - **Two ways in on the reTerminal Sticky**: the web flasher or esptool over USB,
   or an in-app update from the card (`FWUPDSTK.BIN`)
+- **Updates over Wi-Fi**: once CalendulaOS is installed, drop the update file
+  on the reader's browser page and confirm it on the reader's own screen
 - **A recovery anchor**: updates install to the far OTA slot and slot 0 stays
   pinned as the anchor, so holding **Back + Up** at reset boots back into it
   (**Right + Power** on the X4 Pro, **Down + OK** on the Sticky)
@@ -274,8 +276,9 @@ of PSRAM at boot and checks it, and runs without it when a check fails.
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
 [docs/FLASHING.md](docs/FLASHING.md).
 
-`tools/build-web.sh` builds one emulator wasm per panel geometry. The X4 Pro
-and the Sticky run the X4 build with the touch-first input model:
+`tools/build-web.sh` builds one emulator wasm per panel geometry, and the reader
+that opens a visitor's own EPUB on the page. The X4 Pro and the Sticky run the X4
+build with the touch-first input model:
 
 ```sh
 tools/build-web.sh _site                # X4 + X3 wasm + index.html into _site/

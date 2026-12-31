@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod anchor;
+pub mod blake2s;
 pub mod book;
 pub mod cache;
 pub mod captive;

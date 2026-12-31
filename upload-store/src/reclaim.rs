@@ -920,6 +920,19 @@ where
     Err(ReclaimError::Card)
 }
 
+/// Find the shelf, then run [`recover`]. A change that is not to a book uses
+/// this, because it has no shelf open.
+pub fn settle<D, T, const MD: usize, const MF: usize, const MV: usize>(
+    root: &Dir<'_, D, T, MD, MF, MV>,
+) -> Result<(), ReclaimError>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let books = crate::library::open_library_root(root).map_err(|_| ReclaimError::Card)?;
+    recover(root, books.as_ref()).map(|_| ())
+}
+
 /// Take a file's name away and free its clusters, so that a reset leaves it
 /// either wholly there or wholly gone.
 ///

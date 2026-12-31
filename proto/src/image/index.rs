@@ -108,6 +108,14 @@ use crate::epub::{EntryVisitor, ZipEntry};
 
 /// The file's name in a book's cache directory.
 pub const IMAGE_INDEX_FILE: &str = "IMAGES.BIN";
+/// Staged header and fan-out kept beside `IMAGES.BIN` while a refit
+/// overwrites sector 0, so a power cut that tears that write still
+/// recovers the index on the next open.
+pub const IMAGE_REFIT_FILE: &str = "IMGREF.TMP";
+/// Bytes stored in [`IMAGE_REFIT_FILE`]: header plus fan-out.
+pub const IMAGE_REFIT_BYTES: usize = IMAGE_INDEX_HEADER_BYTES + IMAGE_FANOUT_BYTES;
+/// Bytes replayed into `IMAGES.BIN` from [`IMAGE_REFIT_FILE`]: sector 0.
+pub const IMAGE_REFIT_SECTOR_BYTES: usize = CARD_BLOCK_BYTES;
 pub const IMAGE_INDEX_MAGIC: [u8; 4] = *b"X4IM";
 /// 1 held PNGs only. 2 holds JPEGs too. 3 adds progressive DC JPEGs (SOF2),
 /// so an index built before them is built again and invalidates old packs.
@@ -130,6 +138,11 @@ const BUCKETS: usize = 256;
 const CHECKSUM_AT: usize = 60;
 const STATE_AT: usize = 24;
 const STATE_BYTES: usize = IMAGE_ENTRY_BYTES - STATE_AT;
+/// An entry's decode state: both orientations' statuses, then both pack
+/// offsets. All zero reads as not decoded.
+const DECODE_STATUS_AT: core::ops::Range<usize> = 32..34;
+const PACK_OFFSETS_AT: core::ops::Range<usize> = 36..44;
+const CARD_BLOCK_BYTES: usize = 512;
 /// What a pass keeps of each image: hash, local-header offset, both sizes
 /// and the method.
 const RECORD_BYTES: usize = 24;
@@ -141,9 +154,13 @@ const FLAG_TRUNCATED: u16 = 1;
 const FLAG_WANTED: u8 = 1;
 const FLAG_INLINE: u8 = 2;
 
+const _: () = assert!(IMAGE_FANOUT_AT as usize == IMAGE_INDEX_HEADER_BYTES);
+const _: () = assert!(IMAGE_REFIT_BYTES >= IMAGE_REFIT_SECTOR_BYTES);
 const _: () = assert!(IMAGE_ENTRIES_AT as usize >= IMAGE_FANOUT_AT as usize + IMAGE_FANOUT_BYTES);
-const _: () =
-    assert!(IMAGE_ENTRIES_AT.is_multiple_of(512) && 512usize.is_multiple_of(IMAGE_ENTRY_BYTES));
+const _: () = assert!(
+    IMAGE_ENTRIES_AT.is_multiple_of(CARD_BLOCK_BYTES as u32)
+        && CARD_BLOCK_BYTES.is_multiple_of(IMAGE_ENTRY_BYTES)
+);
 const _: () = assert!(STAGING_BYTES.is_multiple_of(IMAGE_ENTRY_BYTES) && STAGING_BYTES >= 1024);
 const _: () = assert!(MAX_IMAGE_ENTRIES <= u16::MAX as usize);
 
@@ -167,7 +184,7 @@ pub enum IndexError {
     /// An index from another version of this format.
     BadVersion,
     /// Built for another copy of the book, or images fitted to other page
-    /// boxes.
+    /// boxes (see [`refit_image_index`]).
     Stale,
     /// The header's checksum or the fan-out does not hold together.
     Corrupt,
@@ -175,6 +192,9 @@ pub enum IndexError {
     NoSuchSlot,
     /// The build scratch is under [`MIN_BUILD_SCRATCH`].
     ScratchTooSmall,
+    /// Stopped because the caller asked to give way (a press or time budget).
+    /// Sector 0 is untouched, so the next pass can retry.
+    Cancelled,
 }
 
 /// What an index must match to be trusted: the book it was built from and
@@ -593,12 +613,7 @@ pub fn open_image_index(
     if previous != count || checksum != u32_at(&header, CHECKSUM_AT) {
         return Err(IndexError::Corrupt);
     }
-    let found = ImageIndexKey {
-        source_hash: u32_at(&header, 8),
-        source_size: u32_at(&header, 12),
-        landscape_box: (u16_at(&header, 16), u16_at(&header, 18)),
-        portrait_box: (u16_at(&header, 20), u16_at(&header, 22)),
-    };
+    let found = stored_key(&header);
     if found != *key {
         return Err(IndexError::Stale);
     }
@@ -616,40 +631,29 @@ pub fn open_image_index(
     })
 }
 
-/// Re-binds an index to another copy of the same book: the one a proven
-/// move has just given a new place, and so a new `source_hash`. The header
-/// is read back, its book identity replaced by `key`'s (the page boxes
-/// must agree, since the decodes are theirs), its checksum worked out again
-/// over the fan-out, and written in place: one sector write. `Ok(false)`
-/// when the header already names `key`, or is not an index this version
-/// reads (left for the rebuild); `Err` when the card fails.
-pub fn restamp_image_index(io: &mut impl IndexIo, key: &ImageIndexKey) -> Result<bool, IndexError> {
-    let mut header = [0u8; IMAGE_INDEX_HEADER_BYTES];
-    read(io, 0, &mut header)?;
-    if header[..4] != IMAGE_INDEX_MAGIC || u16_at(&header, 4) != IMAGE_INDEX_VERSION {
-        return Ok(false);
+/// The key an index's header holds, whatever it is wanted for.
+fn stored_key(header: &[u8; IMAGE_INDEX_HEADER_BYTES]) -> ImageIndexKey {
+    ImageIndexKey {
+        source_hash: u32_at(header, 8),
+        source_size: u32_at(header, 12),
+        landscape_box: (u16_at(header, 16), u16_at(header, 18)),
+        portrait_box: (u16_at(header, 20), u16_at(header, 22)),
     }
-    let found = ImageIndexKey {
-        source_hash: u32_at(&header, 8),
-        source_size: u32_at(&header, 12),
-        landscape_box: (u16_at(&header, 16), u16_at(&header, 18)),
-        portrait_box: (u16_at(&header, 20), u16_at(&header, 22)),
-    };
-    if found == *key {
-        return Ok(false);
-    }
-    if found.landscape_box != key.landscape_box || found.portrait_box != key.portrait_box {
-        return Ok(false);
-    }
-    // A damaged index is left for the rebuild: the checksum worked out
-    // below would pass the damage off as sound.
-    match open_image_index(io, &found) {
-        Ok(_) => {}
-        Err(IndexError::Io) => return Err(IndexError::Io),
-        Err(_) => return Ok(false),
-    }
+}
+
+/// Puts `key` in `header`, works its checksum out again over the fan-out on
+/// the card, and writes it in place: one sector write.
+fn rekey_header(
+    io: &mut impl IndexIo,
+    mut header: [u8; IMAGE_INDEX_HEADER_BYTES],
+    key: &ImageIndexKey,
+) -> Result<(), IndexError> {
     put_u32(&mut header, 8, key.source_hash);
     put_u32(&mut header, 12, key.source_size);
+    put_u16(&mut header, 16, key.landscape_box.0);
+    put_u16(&mut header, 18, key.landscape_box.1);
+    put_u16(&mut header, 20, key.portrait_box.0);
+    put_u16(&mut header, 22, key.portrait_box.1);
     let mut checksum = fnv1a32(FNV32_OFFSET, &header[..CHECKSUM_AT]);
     let mut chunk = [0u8; IMAGE_INDEX_HEADER_BYTES];
     let mut at = 0usize;
@@ -660,8 +664,180 @@ pub fn restamp_image_index(io: &mut impl IndexIo, key: &ImageIndexKey) -> Result
         at += len;
     }
     put_u32(&mut header, CHECKSUM_AT, checksum);
-    write(io, 0, &header)?;
+    write(io, 0, &header)
+}
+
+/// Gives an index the book identity in `key`, after a proven move. It keeps
+/// its own page boxes, since its decodes are fitted to those.
+/// `Ok(false)` when it already names the book or is not a sound index.
+pub fn restamp_image_index(io: &mut impl IndexIo, key: &ImageIndexKey) -> Result<bool, IndexError> {
+    let mut header = [0u8; IMAGE_INDEX_HEADER_BYTES];
+    read(io, 0, &mut header)?;
+    if header[..4] != IMAGE_INDEX_MAGIC || u16_at(&header, 4) != IMAGE_INDEX_VERSION {
+        return Ok(false);
+    }
+    let found = stored_key(&header);
+    if (found.source_hash, found.source_size) == (key.source_hash, key.source_size) {
+        return Ok(false);
+    }
+    // A damaged index is left for the rebuild: the checksum worked out
+    // again would pass the damage off as sound.
+    match open_image_index(io, &found) {
+        Ok(_) => {}
+        Err(IndexError::Io) => return Err(IndexError::Io),
+        Err(_) => return Ok(false),
+    }
+    let moved = ImageIndexKey {
+        source_hash: key.source_hash,
+        source_size: key.source_size,
+        ..found
+    };
+    rekey_header(io, header, &moved)?;
     Ok(true)
+}
+
+/// Clears every entry's decode state in an index another board fitted to its
+/// own page boxes, checking `should_stop` between block runs, and stages the
+/// new header and fan-out (`IMAGE_REFIT_BYTES`) into the start of `buf`.
+/// Sector 0 of `io` is not written, so stopping leaves the old header and a
+/// later pass finishes from what remains. The caller writes `buf[..IMAGE_REFIT_BYTES]`
+/// to [`IMAGE_REFIT_FILE`] before writing `buf[..IMAGE_REFIT_SECTOR_BYTES]` to
+/// offset 0 of `IMAGES.BIN`. Another book's index is `Stale`.
+pub fn prepare_refit_image_index(
+    io: &mut impl IndexIo,
+    key: &ImageIndexKey,
+    buf: &mut [u8],
+    mut should_stop: impl FnMut() -> bool,
+) -> Result<ImageIndexHeader, IndexError> {
+    if should_stop() {
+        return Err(IndexError::Cancelled);
+    }
+    let mut header = [0u8; IMAGE_INDEX_HEADER_BYTES];
+    read(io, 0, &mut header)?;
+    let found = stored_key(&header);
+    let opened = open_image_index(io, &found)?;
+    if (found.source_hash, found.source_size) != (key.source_hash, key.source_size) {
+        return Err(IndexError::Stale);
+    }
+    // Whole blocks, so each one is written once, and room for the staged
+    // header and fan-out.
+    let run = buf.len() / CARD_BLOCK_BYTES * CARD_BLOCK_BYTES;
+    if run == 0 || buf.len() < IMAGE_REFIT_BYTES {
+        return Err(IndexError::ScratchTooSmall);
+    }
+    let end = entry_at(opened.entry_count);
+    let mut at = IMAGE_ENTRIES_AT;
+    while at < end {
+        if should_stop() {
+            return Err(IndexError::Cancelled);
+        }
+        let len = run.min((end - at) as usize);
+        let entries = &mut buf[..len];
+        read(io, at, entries)?;
+        let mut changed = false;
+        for entry in entries.as_chunks_mut::<IMAGE_ENTRY_BYTES>().0 {
+            for field in [DECODE_STATUS_AT, PACK_OFFSETS_AT] {
+                changed |= entry[field.clone()].iter().any(|&byte| byte != 0);
+                entry[field].fill(0);
+            }
+        }
+        if changed {
+            write(io, at, entries)?;
+        }
+        at += len as u32;
+    }
+    if should_stop() {
+        return Err(IndexError::Cancelled);
+    }
+    let stage = &mut buf[..IMAGE_REFIT_BYTES];
+    let (staged_header, fanout) = stage.split_at_mut(IMAGE_INDEX_HEADER_BYTES);
+    staged_header.copy_from_slice(&header);
+    put_u32(staged_header, 8, key.source_hash);
+    put_u32(staged_header, 12, key.source_size);
+    put_u16(staged_header, 16, key.landscape_box.0);
+    put_u16(staged_header, 18, key.landscape_box.1);
+    put_u16(staged_header, 20, key.portrait_box.0);
+    put_u16(staged_header, 22, key.portrait_box.1);
+    read(io, IMAGE_FANOUT_AT, fanout)?;
+    let checksum = fnv1a32(fnv1a32(FNV32_OFFSET, &staged_header[..CHECKSUM_AT]), fanout);
+    put_u32(staged_header, CHECKSUM_AT, checksum);
+    Ok(ImageIndexHeader {
+        key: *key,
+        ..opened
+    })
+}
+
+/// Validates a staged refit file (`IMAGE_REFIT_BYTES`: header followed by
+/// fan-out) for the book `source` and an `IMAGES.BIN` of length `index_len`.
+pub fn validate_refit_stage(
+    stage: &[u8],
+    source: (u32, u32),
+    index_len: u32,
+) -> Result<ImageIndexHeader, IndexError> {
+    if stage.len() != IMAGE_REFIT_BYTES {
+        return Err(IndexError::Corrupt);
+    }
+    let (header_bytes, fanout) = stage.split_at(IMAGE_INDEX_HEADER_BYTES);
+    let header: [u8; IMAGE_INDEX_HEADER_BYTES] =
+        header_bytes.try_into().map_err(|_| IndexError::Corrupt)?;
+    if header[..4] != IMAGE_INDEX_MAGIC {
+        return Err(IndexError::BadMagic);
+    }
+    if u16_at(&header, 4) != IMAGE_INDEX_VERSION {
+        return Err(IndexError::BadVersion);
+    }
+    if usize::from(u16_at(&header, 6)) != IMAGE_ENTRY_BYTES
+        || u32_at(&header, 28) != IMAGE_ENTRIES_AT
+        || header[32..CHECKSUM_AT].iter().any(|&byte| byte != 0)
+    {
+        return Err(IndexError::Corrupt);
+    }
+    let count = u16_at(&header, 24);
+    let flags = u16_at(&header, 26);
+    if usize::from(count) > MAX_IMAGE_ENTRIES || flags & !FLAG_TRUNCATED != 0 {
+        return Err(IndexError::Corrupt);
+    }
+    let mut previous = 0u16;
+    for (index, value) in fanout.as_chunks::<2>().0.iter().enumerate() {
+        let value = u16::from_le_bytes(*value);
+        let first_is_zero = index > 0 || value == 0;
+        if value < previous || value > count || !first_is_zero {
+            return Err(IndexError::Corrupt);
+        }
+        previous = value;
+    }
+    let checksum = fnv1a32(fnv1a32(FNV32_OFFSET, &header[..CHECKSUM_AT]), fanout);
+    if previous != count || checksum != u32_at(&header, CHECKSUM_AT) {
+        return Err(IndexError::Corrupt);
+    }
+    let found = stored_key(&header);
+    if (found.source_hash, found.source_size) != source {
+        return Err(IndexError::Stale);
+    }
+    if index_len < entry_at(count) {
+        return Err(IndexError::Corrupt);
+    }
+    Ok(ImageIndexHeader {
+        key: found,
+        entry_count: count,
+        truncated: flags & FLAG_TRUNCATED != 0,
+    })
+}
+
+/// Opens an index another board fitted to its own page boxes: forgets every
+/// decode, then overwrites sector 0 with the new header and fan-out prefix.
+/// The rest of each entry holds on any board. Stopping via `should_stop`
+/// leaves sector 0 untouched, so the next pass can retry. `buf` takes at
+/// least [`IMAGE_REFIT_BYTES`]. Another book's index is `Stale`.
+pub fn refit_image_index(
+    io: &mut impl IndexIo,
+    key: &ImageIndexKey,
+    buf: &mut [u8],
+    should_stop: impl FnMut() -> bool,
+) -> Result<ImageIndexHeader, IndexError> {
+    let header = prepare_refit_image_index(io, key, buf, should_stop)?;
+    write(io, 0, &buf[..IMAGE_REFIT_SECTOR_BYTES])?;
+    Ok(header)
 }
 
 /// What a search for an image's entry found.
@@ -1905,6 +2081,168 @@ mod tests {
     }
 
     #[test]
+    fn refitting_forgets_the_decodes_and_keeps_the_rest_of_each_entry() {
+        // Enough entries for several runs through the buffer below.
+        let names = names(100);
+        let zip: Vec<ZipEntry<'_>> = names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| zip_entry(name, index))
+            .collect();
+        let mut old = File::default();
+        let (header, _) = build(&mut old, &zip, 24 * 1024);
+        let mut expected = Vec::new();
+        for slot in 0..header.entry_count {
+            let mut entry = read_image(&mut old, &header, slot).unwrap().unwrap();
+            entry.set_probe(ImageProbe {
+                format: ImageFormat::Png,
+                status: ProbeStatus::Supported,
+                width: 40 + slot,
+                height: 30,
+            });
+            entry.inline = slot.is_multiple_of(2);
+            entry.seen_at = Some(ImagePlace {
+                spine: slot,
+                order: 1,
+            });
+            expected.push(entry);
+            for (portrait, status) in [(false, DecodeStatus::Decoded), (true, DecodeStatus::Failed)]
+            {
+                entry.set_decode(
+                    portrait,
+                    DecodeState {
+                        status,
+                        pack_offset: 512 * u32::from(slot),
+                    },
+                );
+            }
+            write_image_state(&mut old, &header, slot, &entry).unwrap();
+        }
+        let copy = |file: &File| File {
+            bytes: file.bytes.clone(),
+            ..File::default()
+        };
+        let here = ImageIndexKey {
+            landscape_box: (776, 499),
+            portrait_box: (512, 755),
+            ..KEY
+        };
+        let mut buf = [0u8; 1500];
+
+        let mut file = copy(&old);
+        let refitted = refit_image_index(&mut file, &here, &mut buf, || false).expect("refits");
+        assert_eq!(open_image_index(&mut file, &here), Ok(refitted));
+        assert_eq!(refitted.key, here);
+        for (slot, expected) in expected.iter().enumerate() {
+            assert_eq!(
+                read_image(&mut file, &refitted, slot as u16),
+                Ok(Some(*expected))
+            );
+        }
+
+        // Sector 0 goes last, so a cut before it leaves the other board's
+        // index, and refitting that again ends the same way.
+        assert_eq!(file.writes.last(), Some(&(0, IMAGE_REFIT_SECTOR_BYTES)));
+        let mut cut = copy(&file);
+        cut.bytes[..IMAGE_REFIT_SECTOR_BYTES]
+            .copy_from_slice(&old.bytes[..IMAGE_REFIT_SECTOR_BYTES]);
+        assert!(open_image_index(&mut cut, &KEY).is_ok());
+        assert!(refit_image_index(&mut cut, &here, &mut buf, || false).is_ok());
+        assert_eq!(cut.bytes, file.bytes);
+
+        // Stopping mid-way preserves sector 0 and lets the next pass resume
+        // by skipping blocks already zeroed.
+        let mut paused = copy(&old);
+        let mut checks = 0usize;
+        let stop_after_two_runs = || {
+            checks += 1;
+            checks > 3
+        };
+        assert_eq!(
+            prepare_refit_image_index(&mut paused, &here, &mut buf, stop_after_two_runs),
+            Err(IndexError::Cancelled)
+        );
+        assert!(open_image_index(&mut paused, &KEY).is_ok());
+        assert!(!paused.writes.is_empty());
+        let first_pass_writes = paused.writes.len();
+        paused.writes.clear();
+        let staged = prepare_refit_image_index(&mut paused, &here, &mut buf, || false)
+            .expect("resumes and finishes");
+        assert!(paused.writes.len() < first_pass_writes * 4);
+        assert_eq!(
+            validate_refit_stage(
+                &buf[..IMAGE_REFIT_BYTES],
+                (here.source_hash, here.source_size),
+                paused.bytes.len() as u32,
+            ),
+            Ok(staged)
+        );
+        paused.bytes[..IMAGE_REFIT_SECTOR_BYTES].copy_from_slice(&buf[..IMAGE_REFIT_SECTOR_BYTES]);
+        assert_eq!(paused.bytes, file.bytes);
+
+        // Stage validation rejects damaged, wrong-version, wrong-book, short,
+        // and truncated-index inputs.
+        let valid_stage = buf[..IMAGE_REFIT_BYTES].to_vec();
+        let source = (here.source_hash, here.source_size);
+        let len = file.bytes.len() as u32;
+        let mut bad_magic = valid_stage.clone();
+        bad_magic[0] ^= 0xff;
+        let mut bad_version = valid_stage.clone();
+        bad_version[4] ^= 0x01;
+        let mut bad_checksum = valid_stage.clone();
+        bad_checksum[IMAGE_INDEX_HEADER_BYTES + 2] ^= 0x01;
+        assert_eq!(
+            validate_refit_stage(&bad_magic, source, len),
+            Err(IndexError::BadMagic)
+        );
+        assert_eq!(
+            validate_refit_stage(&bad_version, source, len),
+            Err(IndexError::BadVersion)
+        );
+        assert_eq!(
+            validate_refit_stage(&bad_checksum, source, len),
+            Err(IndexError::Corrupt)
+        );
+        assert_eq!(
+            validate_refit_stage(&valid_stage, (source.0, source.1 + 1), len),
+            Err(IndexError::Stale)
+        );
+        assert_eq!(
+            validate_refit_stage(&valid_stage[..IMAGE_REFIT_BYTES - 1], source, len),
+            Err(IndexError::Corrupt)
+        );
+        assert_eq!(
+            validate_refit_stage(&valid_stage, source, len - 1),
+            Err(IndexError::Corrupt)
+        );
+
+        // Another book's index, a damaged one, and a buffer under
+        // IMAGE_REFIT_BYTES are refused with nothing written.
+        let other_book = ImageIndexKey {
+            source_size: 1,
+            ..here
+        };
+        let mut damaged = copy(&old);
+        damaged.bytes[IMAGE_FANOUT_AT as usize + 2] ^= 0x01;
+        for (mut file, key, len, error) in [
+            (copy(&old), other_book, 1500, IndexError::Stale),
+            (damaged, here, 1500, IndexError::Corrupt),
+            (
+                copy(&old),
+                here,
+                IMAGE_REFIT_BYTES - 1,
+                IndexError::ScratchTooSmall,
+            ),
+        ] {
+            assert_eq!(
+                refit_image_index(&mut file, &key, &mut buf[..len], || false),
+                Err(error)
+            );
+            assert!(file.writes.is_empty(), "{error:?}");
+        }
+    }
+
+    #[test]
     fn restamping_moves_the_index_to_a_new_source_identity() {
         let key = ImageIndexKey {
             source_hash: 0x1111_2222,
@@ -1937,13 +2275,25 @@ mod tests {
         assert_eq!(reopened.entry_count, 1);
         assert_eq!(reopened.key, moved);
 
-        // Other page boxes mean other decodes: the index is not restamped.
+        // On a board with other page boxes the book is still followed, and
+        // the index keeps the boxes its decodes are fitted to.
         let other_boxes = ImageIndexKey {
             landscape_box: (700, 400),
             ..moved
         };
         assert_eq!(restamp_image_index(&mut file, &other_boxes), Ok(false));
         assert!(open_image_index(&mut file, &moved).is_ok());
+        let moved_there = ImageIndexKey {
+            landscape_box: (700, 400),
+            ..key
+        };
+        assert_eq!(restamp_image_index(&mut file, &moved_there), Ok(true));
+        assert_eq!(
+            open_image_index(&mut file, &moved_there),
+            Err(IndexError::Stale)
+        );
+        assert!(open_image_index(&mut file, &key).is_ok());
+        assert_eq!(restamp_image_index(&mut file, &moved), Ok(true));
 
         // A damaged fan-out is left for the rebuild, not given a checksum
         // that passes it off as sound.

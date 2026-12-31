@@ -7,6 +7,7 @@
 #![deny(unsafe_code)]
 
 mod books;
+mod canvas;
 mod library;
 
 use app_core::{
@@ -19,7 +20,7 @@ use app_core::{
 };
 use books::{BookStore, SHELF};
 use display::epd::RefreshMode;
-use display::fb::{FbFrame, Framebuffer};
+use display::fb::Framebuffer;
 use display::font::{draw_text, literata, measure_text, FontStyle, TypeSettings};
 use display::{HEIGHT, WIDTH};
 use library::Row;
@@ -31,9 +32,6 @@ use ui::app_render::{
 use ui::hit_map::HitMap;
 use ui::reading::ReadingBlocks;
 use ui::{UiBook, UiLibraryStatus, UiTocItem};
-
-const PAPER: [u8; 3] = [238, 236, 226];
-const INK: [u8; 3] = [22, 22, 20];
 
 /// Simulated card latencies, in ms of the caller's clock.
 const OPEN_BOOK_MS: f64 = 650.0;
@@ -680,7 +678,7 @@ impl WebEmulator {
             );
         }
 
-        let sync_start = self.state.sync_start_since(&previous);
+        let sync_start = self.state.sync_command_since(&previous);
         if sync_start.is_some()
             || (previous.sync_status == SyncStatus::ForgetPending
                 && self.state.sync_status == SyncStatus::NotConfigured
@@ -1724,6 +1722,9 @@ impl WebEmulator {
         if !carried {
             self.frame_seq = self.frame_seq.wrapping_add(1);
         }
+        if let Some(prompt_id) = request.firmware_prompt_id() {
+            self.state = self.state.apply_firmware_prompt_shown(prompt_id);
+        }
     }
 
     fn touch_open_pending(&self) -> bool {
@@ -2015,25 +2016,8 @@ impl WebEmulator {
         }
     }
 
-    /// Convert the panel-mounted framebuffer (rows mirrored for the X4's
-    /// upside-down panel) to viewer-oriented RGBA.
     fn blit(&mut self) {
-        let flip_y = !display::DEVICE_IS_X3;
-        for y in 0..HEIGHT {
-            let src_y = if flip_y { HEIGHT - 1 - y } else { y };
-            for x in 0..WIDTH {
-                let color = if self.fb.native_pixel(x, src_y) {
-                    PAPER
-                } else {
-                    INK
-                };
-                let offset = (y * WIDTH + x) * 4;
-                self.rgba[offset] = color[0];
-                self.rgba[offset + 1] = color[1];
-                self.rgba[offset + 2] = color[2];
-                self.rgba[offset + 3] = 255;
-            }
-        }
+        canvas::blit(&self.fb, &mut self.rgba);
     }
 }
 
@@ -2159,61 +2143,6 @@ fn now_ms_u32(now: f64) -> u32 {
     } else {
         0
     }
-}
-
-/// Maps normalized visual canvas coordinates `(u, v)` (`0.0..1.0` inside the
-/// CSS-transformed canvas rect) onto logical drawing-frame coordinates, matching
-/// `web/index.html`'s pointer mapper across `.device.portrait`, `.device.buttons-up`,
-/// and X4 `blit()` Y-flip.
-#[cfg(test)]
-pub fn web_client_to_logical(
-    u: f32,
-    v: f32,
-    orientation: DisplayOrientation,
-) -> Option<TouchPoint> {
-    web_client_to_logical_with_clamp(u, v, orientation, false)
-}
-
-/// Maps normalized visual canvas coordinates `(u, v)` into logical frame
-/// coordinates, optionally clamping out-of-range coordinates into `[0, 1)`
-/// during active drag/release tracking.
-pub fn web_client_to_logical_with_clamp(
-    u: f32,
-    v: f32,
-    orientation: DisplayOrientation,
-    clamp: bool,
-) -> Option<TouchPoint> {
-    if !u.is_finite() || !v.is_finite() {
-        return None;
-    }
-    if !clamp && (!(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v)) {
-        return None;
-    }
-    let u = u.clamp(0.0, 0.999_999);
-    let v = v.clamp(0.0, 0.999_999);
-    let (cx, cy) = match orientation {
-        DisplayOrientation::LandscapeButtonsBottom => (u, v),
-        DisplayOrientation::LandscapeButtonsTop => (1.0 - u, 1.0 - v),
-        DisplayOrientation::PortraitButtonsLeft | DisplayOrientation::PortraitButtonsRight => {
-            (1.0 - v, u)
-        }
-    };
-    let nx = ((cx.clamp(0.0, 0.999_999) * WIDTH as f32).floor() as usize).min(WIDTH - 1);
-    let src_y = ((cy.clamp(0.0, 0.999_999) * HEIGHT as f32).floor() as usize).min(HEIGHT - 1);
-    let ny = if display::DEVICE_IS_X3 {
-        src_y
-    } else {
-        HEIGHT - 1 - src_y
-    };
-    let frame = match orientation {
-        DisplayOrientation::LandscapeButtonsBottom => FbFrame::Landscape,
-        DisplayOrientation::LandscapeButtonsTop => FbFrame::LandscapeFlipped,
-        DisplayOrientation::PortraitButtonsLeft | DisplayOrientation::PortraitButtonsRight => {
-            FbFrame::Portrait
-        }
-    };
-    let (lx, ly) = frame.native_to_frame(nx, ny)?;
-    Some(TouchPoint::new(lx as u16, ly as u16))
 }
 
 // ---------------------------------------------------------------------------
@@ -2396,17 +2325,7 @@ pub extern "C" fn x4_touch_cancel(now_ms: f64) {
 #[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_canvas_to_logical(u: f32, v: f32, orientation: u32, clamp: u32) -> u32 {
-    let orientation = match orientation {
-        0 => DisplayOrientation::LandscapeButtonsBottom,
-        1 => DisplayOrientation::LandscapeButtonsTop,
-        2 => DisplayOrientation::PortraitButtonsLeft,
-        3 => DisplayOrientation::PortraitButtonsRight,
-        _ => return u32::MAX,
-    };
-    match web_client_to_logical_with_clamp(u, v, orientation, clamp != 0) {
-        Some(pt) => (u32::from(pt.x) << 16) | u32::from(pt.y),
-        None => u32::MAX,
-    }
+    canvas::packed_point(u, v, orientation, clamp != 0)
 }
 
 // Exported wasm C ABI symbol.
@@ -2577,7 +2496,17 @@ pub extern "C" fn x4_book_ready(index: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use canvas::{web_client_to_logical_with_clamp, INK};
+    use display::fb::FbFrame;
     use std::sync::{Mutex, PoisonError};
+
+    fn web_client_to_logical(
+        u: f32,
+        v: f32,
+        orientation: DisplayOrientation,
+    ) -> Option<TouchPoint> {
+        web_client_to_logical_with_clamp(u, v, orientation, false)
+    }
 
     /// The book bodies and the page's delivery buffer are process-wide
     /// statics, so tests take turns.

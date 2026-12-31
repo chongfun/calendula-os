@@ -941,12 +941,18 @@ async fn run_inner(
                 }
             }
             Either4::Second(event) => match event {
-                DisplayEvent::Settled { chapter_cursor } => {
+                DisplayEvent::Settled {
+                    chapter_cursor,
+                    firmware_prompt,
+                } => {
                     // Before the render lock comes off: clearing it is what
                     // lets the next navigation read state.chapter, and this
                     // correction is the whole reason the two travel together.
                     if let Some(cursor) = chapter_cursor {
                         state = state.apply_chapter_cursor(cursor);
+                    }
+                    if let Some(prompt_id) = firmware_prompt {
+                        state = state.apply_firmware_prompt_shown(prompt_id);
                     }
                     rendering = false;
                     // Below the render lock, so a scenario waiting on this
@@ -1019,6 +1025,9 @@ async fn run_inner(
                             step_repaint_deadline = None;
                         }
                     }
+                }
+                DisplayEvent::FirmwarePromptShown(prompt_id) => {
+                    state = state.apply_firmware_prompt_shown(prompt_id);
                 }
                 DisplayEvent::Asleep => {
                     // Informational only. When the power task's handshake is
@@ -3584,7 +3593,7 @@ fn reducer_context() -> ReducerContext {
 /// the radio ran has to reset the device because the loaned memory can
 /// never come back.
 fn sync_command_for_transition(previous: &ReaderState, next: &ReaderState) -> Option<SyncCommand> {
-    if let Some(start) = next.sync_start_since(previous) {
+    if let Some(start) = next.sync_command_since(previous) {
         return Some(start);
     }
     if previous.view == AppView::Wireless && next.view != AppView::Wireless {
