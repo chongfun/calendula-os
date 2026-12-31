@@ -52,8 +52,14 @@ A variable font covers every weight with one file.
 
 1. Pick the font files you want to use. A regular TTF/OTF face is required.
    Italic, bold, and bold italic faces are optional.
-2. Build a pack from a checkout of this repo. The file can have any name of up
-   to eight letters or digits that ends in `.FNT`, such as `CUSTOM.FNT` or
+2. Make a font pack (for example `CUSTOM.FNT`). The easy way is in the
+   browser, on
+   [Convert a font](https://chongfun.github.io/calendula-os/fonts.html). Choose
+   the files, type a name and download the pack. The page shows how the font
+   looks at the three reading sizes. The font files are not uploaded.
+
+   Or build a pack from a checkout of this repo. The file can have any name of
+   up to eight letters or digits that ends in `.FNT`, such as `CUSTOM.FNT` or
    `BITTER.FNT`:
 
    ```sh
@@ -152,8 +158,31 @@ has less free RAM and reads each page's glyphs again.
 - Missing styles fall back to the closest supplied face while building the pack.
 - Keep font licensing in mind. Only install fonts you have the right to use.
 - A pack sent from the shelf page can be 16 MB at most.
-- The website does not build custom fonts yet; the local converter is the
-  current user path.
+- The website makes packs in the browser, but does not send them to the reader.
+  Send the file through the reader's shelf page or copy it to the SD card.
+- A variable font is converted at its default weight and width.
+
+## How the two converters compare
+
+Both write the same format, with the same sizes, characters, kerning pairs and
+ink cut. The Python tool draws with FreeType and HarfBuzz. The website uses
+their Rust ports, `skrifa` and `harfrust`, in `tools/web-fonts`.
+
+The files are not byte for byte the same, because the ports differ from FreeType
+in small ways. Measured over every character of seven fonts at all three sizes,
+at least 99.5 percent of advances and 96.7 percent of glyph boxes are equal, and
+at most 1.5 percent of the ink moves. Kerning is equal. The two packs have
+different identities, so changing from one to the other makes books rebuild
+their page cache.
+
+To compare them on another font, build a pack with each and run:
+
+```sh
+HOST="$(rustc -vV | sed -n 's/^host: //p')"
+cd tools/web-fonts
+cargo run --release --target "$HOST" --example build -- WEB.FNT Regular.ttf
+cargo run --release --target "$HOST" --example build -- --compare TOOL.FNT WEB.FNT
+```
 
 ## Developer compile-in path
 
