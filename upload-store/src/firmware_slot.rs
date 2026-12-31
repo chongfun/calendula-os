@@ -228,8 +228,13 @@ where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
-    crate::reclaim::settle(root).map_err(|_| FirmwareError::Busy)?;
-    let had_trigger = settle(root, target.trigger)?;
+    if crate::reclaim::settle(root).is_err() {
+        return Err(match chain(root, target.trigger) {
+            Ok(None) => FirmwareError::Busy,
+            Ok(Some(_)) | Err(_) => FirmwareError::ArmUncertain,
+        });
+    }
+    let had_trigger = settle(root, target.trigger).map_err(|_| FirmwareError::ArmUncertain)?;
     let reader = match root.open_dir(CACHE_ROOT_DIR) {
         Ok(reader) => reader,
         Err(_) => {
@@ -250,12 +255,8 @@ where
             });
         }
     }
-    if delete(root, target.trigger).is_err() {
-        return Err(if had_trigger {
-            confirm_trigger_absent(root, target.trigger)
-        } else {
-            FirmwareError::Card
-        });
+    if had_trigger && delete(root, target.trigger).is_err() {
+        return Err(confirm_trigger_absent(root, target.trigger));
     }
     if reader
         .move_file_in_dir(STAGED, root, target.trigger)

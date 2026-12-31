@@ -315,3 +315,116 @@ fn arm_reports_uncertain_when_rollback_cannot_read_trigger() {
         "expected ArmUncertain when reads fail during rollback"
     );
 }
+
+#[test]
+fn arm_reports_uncertain_on_read_failures_with_existing_trigger() {
+    let first = ours();
+    let next = image(CHIP_ID_ESP32C3, ota::IDENTITY_X3, "0.13.0");
+
+    // 1. Both an existing trigger (A) and a staged image (B) are on disk.
+    let with_trigger = {
+        let disk = new_card();
+        let mgr = open_mgr(disk.clone());
+        let (root, _books) = open_dirs(&mgr);
+        stage(&root, &first).expect("stage first");
+        firmware_slot::arm(&root, X3).expect("arm first");
+        stage(&root, &next).expect("stage next");
+        assert_eq!(read(&root, X3.trigger), Some(first.clone()));
+        assert_eq!(staged(&root), Some(next.clone()));
+        disk.image()
+    };
+
+    let (mut ok, mut uncertain_with_trigger, mut uncertain_without) = (0, 0, 0);
+    for read_cut in 1.. {
+        let disk = new_card();
+        disk.restore(&with_trigger);
+        let outcome = {
+            let mgr = open_mgr(disk.clone());
+            let (root, _books) = open_dirs(&mgr);
+            disk.cut_reads_from(Some(read_cut));
+            firmware_slot::arm(&root, X3)
+        };
+        let finished = disk.reads_seen() < read_cut;
+        disk.cut_reads_from(None);
+
+        let mgr = open_mgr(disk.clone());
+        let (root, _books) = open_dirs(&mgr);
+        let has_trigger = firmware_slot::settle(&root, X3.trigger).expect("settle");
+        match outcome {
+            Ok(()) => {
+                assert!(has_trigger, "Ok must leave trigger (read_cut {read_cut})");
+                assert_eq!(read(&root, X3.trigger), Some(next.clone()));
+                ok += 1;
+            }
+            Err(FirmwareError::Card | FirmwareError::Busy) => {
+                assert!(
+                    !has_trigger,
+                    "{outcome:?} must not leave trigger (read_cut {read_cut})"
+                );
+            }
+            Err(FirmwareError::ArmUncertain) => {
+                if has_trigger {
+                    uncertain_with_trigger += 1;
+                } else {
+                    uncertain_without += 1;
+                }
+            }
+            Err(other) => panic!("unexpected arm error {other:?} (read_cut {read_cut})"),
+        }
+        if finished {
+            break;
+        }
+    }
+    assert!(
+        ok > 0 && uncertain_with_trigger > 0,
+        "{ok} ok, {uncertain_with_trigger} uncertain with trigger, {uncertain_without} uncertain without"
+    );
+
+    // 2. Only a staged image is on disk (no existing trigger).
+    let staged_only = {
+        let disk = new_card();
+        let mgr = open_mgr(disk.clone());
+        let (root, _books) = open_dirs(&mgr);
+        stage(&root, &next).expect("stage next");
+        assert_eq!(read(&root, X3.trigger), None);
+        disk.image()
+    };
+
+    let (mut ok, mut uncertain) = (0, 0);
+    for read_cut in 1.. {
+        let disk = new_card();
+        disk.restore(&staged_only);
+        let outcome = {
+            let mgr = open_mgr(disk.clone());
+            let (root, _books) = open_dirs(&mgr);
+            disk.cut_reads_from(Some(read_cut));
+            firmware_slot::arm(&root, X3)
+        };
+        let finished = disk.reads_seen() < read_cut;
+        disk.cut_reads_from(None);
+
+        let mgr = open_mgr(disk.clone());
+        let (root, _books) = open_dirs(&mgr);
+        let has_trigger = firmware_slot::settle(&root, X3.trigger).expect("settle");
+        match outcome {
+            Ok(()) => {
+                assert!(has_trigger, "Ok must leave trigger (read_cut {read_cut})");
+                ok += 1;
+            }
+            Err(FirmwareError::Card | FirmwareError::Busy) => {
+                assert!(
+                    !has_trigger,
+                    "{outcome:?} must not leave trigger (read_cut {read_cut})"
+                );
+            }
+            Err(FirmwareError::ArmUncertain) => {
+                uncertain += 1;
+            }
+            Err(other) => panic!("unexpected arm error {other:?} (read_cut {read_cut})"),
+        }
+        if finished {
+            break;
+        }
+    }
+    assert!(ok > 0 && uncertain > 0, "{ok} ok, {uncertain} uncertain");
+}
