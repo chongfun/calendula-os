@@ -5320,7 +5320,8 @@ mod tests {
         assert_eq!(emu.state.view, AppView::Reading);
         assert_eq!(emu.state.reading_overlay, ReadingOverlay::None);
 
-        // So does a tap, though the page is not ready to act on it.
+        // A tap also cancels a pending screen, even before the page is ready
+        // to act on it.
         let mut emu = unfetched();
         assert!(emu.show(Screen::Type, 100.0));
         emu.touch_down(240, 400, 150.0);

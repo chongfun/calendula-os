@@ -233,8 +233,9 @@ Calendula's recovery check.
 
 The Sticky has been flashed and used on a device with the SSD1677 panel. On that
 unit the web flasher installed to `app0`, and an update from `FWUPDSTK.BIN` on the
-card then wrote `app1` and started it (2026-12-30). An update that starts from
-`app1` has not been tested, and neither has a unit with the SSD2677 panel.
+card then wrote `app1` and started it (2026-12-30). A second update, started from
+`app1`, restarted into `app0`, wrote `app1` and started it again. A unit with the
+SSD2677 panel has not been tested.
 
 The Sticky has 32 MB of flash and a different layout (`partitions-sticky.csv`):
 `otadata` at `0x86000`, `app0` at `0x90000` and `app1` at `0x690000`, 6 MB each.
