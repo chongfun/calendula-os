@@ -4658,6 +4658,9 @@ pub enum SyncError {
     /// Arming a firmware image failed and rollback could not confirm the
     /// trigger is absent, so the next restart may still install it.
     FirmwareUncertain,
+    /// Arming succeeded so the trigger is on the card, but the exit durability
+    /// barrier failed to save frontlight settings before restart.
+    FirmwareArmed,
 }
 
 impl SyncError {
@@ -4702,6 +4705,8 @@ pub enum SyncCommand {
     StartHotspot,
     /// Install the waiting firmware image, then restart.
     InstallFirmware,
+    /// Retry the exit barrier and restart into the already-armed trigger.
+    RestartForFirmware,
     /// Drop the waiting firmware image and go on serving.
     DiscardFirmware,
     Exit,
@@ -7047,9 +7052,16 @@ impl ReaderState {
                 SyncStatus::Serving(address)
             }
             SyncEvent::FirmwareReady(version) => match self.sync_status {
-                SyncStatus::Serving(address)
-                | SyncStatus::FirmwareReady { address, .. }
-                | SyncStatus::ServingError(address, _) => {
+                SyncStatus::Serving(address) | SyncStatus::FirmwareReady { address, .. } => {
+                    self.firmware_prompt_seq = self.firmware_prompt_seq.wrapping_add(1).max(1);
+                    self.firmware_prompt_shown = false;
+                    SyncStatus::FirmwareReady {
+                        address,
+                        version,
+                        prompt_id: self.firmware_prompt_seq,
+                    }
+                }
+                SyncStatus::ServingError(address, error) if error != SyncError::FirmwareArmed => {
                     self.firmware_prompt_seq = self.firmware_prompt_seq.wrapping_add(1).max(1);
                     self.firmware_prompt_shown = false;
                     SyncStatus::FirmwareReady {
@@ -7105,6 +7117,9 @@ impl ReaderState {
                     self.sync_hotspot = false;
                     self.sync_status = SyncStatus::Starting;
                 }
+                SyncStatus::ServingError(address, SyncError::FirmwareArmed) => {
+                    self.sync_status = SyncStatus::InstallingFirmware(address);
+                }
                 SyncStatus::ServingError(address, _) => {
                     self.sync_status = SyncStatus::Serving(address);
                 }
@@ -7146,6 +7161,14 @@ impl ReaderState {
         match self.sync_status {
             SyncStatus::Starting => Some(SyncCommand::Start),
             SyncStatus::StartingHotspot => Some(SyncCommand::StartHotspot),
+            SyncStatus::InstallingFirmware(_)
+                if matches!(
+                    previous.sync_status,
+                    SyncStatus::ServingError(_, SyncError::FirmwareArmed)
+                ) =>
+            {
+                Some(SyncCommand::RestartForFirmware)
+            }
             SyncStatus::InstallingFirmware(_) => Some(SyncCommand::InstallFirmware),
             SyncStatus::Serving(_)
                 if matches!(previous.sync_status, SyncStatus::FirmwareReady { .. }) =>
@@ -10030,6 +10053,31 @@ mod tests {
             discard_failed.sync_status,
             SyncStatus::ServingError(address, SyncError::Storage)
         );
+
+        // If arming succeeded and the exit barrier blocked restart, keep the
+        // armed state, ignore new uploads, and retry restart on Confirm.
+        let armed_blocked =
+            installing.apply_sync_event(SyncEvent::Failed(SyncError::FirmwareArmed));
+        assert_eq!(
+            armed_blocked.sync_status,
+            SyncStatus::ServingError(address, SyncError::FirmwareArmed)
+        );
+        assert_eq!(
+            armed_blocked.apply_sync_event(SyncEvent::FirmwareReady(Some([0, 14, 0]))),
+            armed_blocked
+        );
+        let retry_restart = armed_blocked.apply_input(ctx, press(Button::Confirm));
+        assert_eq!(
+            retry_restart.sync_status,
+            SyncStatus::InstallingFirmware(address)
+        );
+        assert_eq!(
+            retry_restart.sync_command_since(&armed_blocked),
+            Some(SyncCommand::RestartForFirmware)
+        );
+        let exited = armed_blocked.apply_input(ctx, press(Button::Back));
+        assert_eq!(exited.view, AppView::Home);
+        assert_eq!(exited.sync_status, SyncStatus::NotConfigured);
     }
 
     /// "Not now" and Install on a touch board require the question frame first.
@@ -10095,6 +10143,22 @@ mod tests {
         let resumed = tap(failed, touch::UiAction::StartPortal);
         assert_eq!(resumed.sync_status, SyncStatus::Serving(address));
         assert_eq!(resumed.sync_command_since(&failed), None);
+
+        // Touch Retry from FirmwareArmed retries restart instead of re-arming.
+        let armed_blocked = install.apply_sync_event(SyncEvent::Failed(SyncError::FirmwareArmed));
+        assert_eq!(
+            armed_blocked.sync_status,
+            SyncStatus::ServingError(address, SyncError::FirmwareArmed)
+        );
+        let retry_restart = tap(armed_blocked, touch::UiAction::StartPortal);
+        assert_eq!(
+            retry_restart.sync_status,
+            SyncStatus::InstallingFirmware(address)
+        );
+        assert_eq!(
+            retry_restart.sync_command_since(&armed_blocked),
+            Some(SyncCommand::RestartForFirmware)
+        );
     }
 
     #[test]

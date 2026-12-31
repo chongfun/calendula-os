@@ -280,18 +280,28 @@ pub async fn persist_frontlight_before_exit() -> bool {
     }
 }
 
+fn exit_blocked_error(firmware_armed: bool) -> SyncError {
+    if firmware_armed {
+        SyncError::FirmwareArmed
+    } else {
+        SyncError::Storage
+    }
+}
+
 /// Exit during the serving phase defers the reset until any in-flight book
 /// finishes writing (bounded) and any pending frontlight edit is persisted.
 /// Refuses reset on SD failure and allows the next Exit to retry.
 pub async fn exit_after_uploads(reset_now: fn() -> !) -> ! {
+    let mut firmware_armed = false;
     loop {
         match SYNC_COMMANDS.receive().await {
-            SyncCommand::Exit => {
+            cmd @ (SyncCommand::Exit | SyncCommand::RestartForFirmware) => {
+                firmware_armed |= matches!(cmd, SyncCommand::RestartForFirmware);
                 if persist_frontlight_before_exit().await {
                     reset_now();
                 }
                 crate::runtime_log!("wifi: exit refused; frontlight settings not persisted");
-                send_event(SyncEvent::Failed(SyncError::Storage));
+                send_event(SyncEvent::Failed(exit_blocked_error(firmware_armed)));
             }
             SyncCommand::InstallFirmware => FIRMWARE_ANSWERS.signal(FirmwareAnswer::Install),
             SyncCommand::DiscardFirmware => FIRMWARE_ANSWERS.signal(FirmwareAnswer::Discard),
@@ -635,6 +645,7 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
     let mut browser_activity = None;
     let mut delete_cache = proto::upload::DeleteTokenCache::new();
     let mut firmware_waiting = false;
+    let mut firmware_armed = false;
 
     loop {
         upload::UPLOAD_IN_FLIGHT.store(false, portable_atomic::Ordering::SeqCst);
@@ -648,8 +659,8 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
         if let Some(answer) = answer {
             upload::UPLOAD_IN_FLIGHT.store(true, portable_atomic::Ordering::SeqCst);
             if core::mem::take(&mut firmware_waiting) {
-                answer_firmware(answer, &mut pool, &mut browser_activity).await;
-            } else if answer == FirmwareAnswer::Install {
+                firmware_armed |= answer_firmware(answer, &mut pool, &mut browser_activity).await;
+            } else if answer == FirmwareAnswer::Install && !firmware_armed {
                 // A sleep cut the upload off after the question was asked.
                 send_event(SyncEvent::Failed(SyncError::Storage));
             }
@@ -792,15 +803,15 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
                     let _ = write_http_response(&mut socket, "503 Service Unavailable", "no list")
                         .await;
                 }
-            } else if is_firmware && firmware_waiting {
-                // The screen names the image that waits, so another must not
-                // take its place there.
-                let _ = write_http_response(
-                    &mut socket,
-                    "409 Conflict",
-                    "answer the question on the reader first",
-                )
-                .await;
+            } else if is_firmware && (firmware_waiting || firmware_armed) {
+                // The screen names the image that waits or is already armed, so
+                // another must not take its place there.
+                let reason = if firmware_armed {
+                    "restart the reader to install the queued update"
+                } else {
+                    "answer the question on the reader first"
+                };
+                let _ = write_http_response(&mut socket, "409 Conflict", reason).await;
             } else if is_font_install || is_firmware {
                 ensure_upload_session(&mut browser_activity).await;
                 let len = u32::try_from(content_length).unwrap_or(u32::MAX);
@@ -987,7 +998,7 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FirmwareAnswerEffect {
     None,
-    Exit,
+    RestartForFirmware,
     Failed(SyncError),
 }
 
@@ -996,9 +1007,11 @@ fn firmware_answer_effect(
     outcome: upload::Outcome,
 ) -> FirmwareAnswerEffect {
     match (answer, outcome) {
-        // An ordinary exit saves the light setting before the reset. The
-        // updater runs at the start of the next boot.
-        (FirmwareAnswer::Install, upload::Outcome::Done) => FirmwareAnswerEffect::Exit,
+        // Save the light setting before the reset and remember that the trigger
+        // is already armed if the barrier refuses to restart.
+        (FirmwareAnswer::Install, upload::Outcome::Done) => {
+            FirmwareAnswerEffect::RestartForFirmware
+        }
         (FirmwareAnswer::Discard, upload::Outcome::Done) => FirmwareAnswerEffect::None,
         (FirmwareAnswer::Install, upload::Outcome::Uncertain) => {
             FirmwareAnswerEffect::Failed(SyncError::FirmwareUncertain)
@@ -1010,14 +1023,13 @@ fn firmware_answer_effect(
     }
 }
 
-/// Carry out what the person at the reader decided about the staged image. An
-/// image that could not be moved or discarded is reported on the screen, and
-/// the reader stays on the firmware it has.
+/// Carry out what the person at the reader decided about the staged image.
+/// Returns `true` when the trigger is now armed on the card.
 async fn answer_firmware(
     answer: FirmwareAnswer,
     pool: &mut heapless::Vec<&'static mut [u8], 2>,
     browser_activity: &mut Option<Instant>,
-) {
+) -> bool {
     ensure_upload_session(browser_activity).await;
     let change = match answer {
         FirmwareAnswer::Install => FileChange::ArmFirmware,
@@ -1026,9 +1038,15 @@ async fn answer_firmware(
     UPLOAD_BEGINS.send(UploadCommand::File(change)).await;
     let outcome = change_outcome(pool).await;
     match firmware_answer_effect(answer, outcome) {
-        FirmwareAnswerEffect::None => {}
-        FirmwareAnswerEffect::Exit => SYNC_COMMANDS.send(SyncCommand::Exit).await,
-        FirmwareAnswerEffect::Failed(error) => send_event(SyncEvent::Failed(error)),
+        FirmwareAnswerEffect::None => false,
+        FirmwareAnswerEffect::RestartForFirmware => {
+            SYNC_COMMANDS.send(SyncCommand::RestartForFirmware).await;
+            true
+        }
+        FirmwareAnswerEffect::Failed(error) => {
+            send_event(SyncEvent::Failed(error));
+            false
+        }
     }
 }
 
@@ -1800,9 +1818,9 @@ mod tests {
     fn firmware_answer_reports_failures_and_uncertain_arm() {
         use upload::Outcome;
         use FirmwareAnswer::{Discard, Install};
-        use FirmwareAnswerEffect::{Exit, Failed, None};
+        use FirmwareAnswerEffect::{Failed, None, RestartForFirmware};
         for (answer, outcome, expected) in [
-            (Install, Outcome::Done, Exit),
+            (Install, Outcome::Done, RestartForFirmware),
             (
                 Install,
                 Outcome::Pending("later"),
@@ -1829,6 +1847,8 @@ mod tests {
                 "{answer:?} / {outcome:?}"
             );
         }
+        assert_eq!(exit_blocked_error(false), SyncError::Storage);
+        assert_eq!(exit_blocked_error(true), SyncError::FirmwareArmed);
     }
 
     #[test]

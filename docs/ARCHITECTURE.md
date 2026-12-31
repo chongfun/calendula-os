@@ -289,8 +289,10 @@ chain, and the updater unlinks the staged name before it does anything that
 could free the clusters. A card error during serving keeps the shelf session
 open so Continue returns to Serving and a re-upload can recover; if arming
 fails and rollback cannot confirm the trigger is absent, the reader reports
-that the update state is unknown instead of a plain write failure. Failed
-discards are reported the same way.
+that the update state is unknown instead of a plain write failure. If arming
+succeeds but the exit durability barrier refuses to restart, the reader
+preserves the armed state and offers a restart retry instead of asking for
+another upload. Failed discards are reported the same way.
 
 The hash shows that a file arrived whole, not who made it. Permission comes
 from the session's address and from the person who presses Install.

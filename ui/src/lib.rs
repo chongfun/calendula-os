@@ -81,6 +81,7 @@ pub enum UiSyncStatus {
     ServingError {
         reason: &'static str,
         hints: [&'static str; 2],
+        retry_restart: bool,
     },
     CredentialsSaved,
     Error {

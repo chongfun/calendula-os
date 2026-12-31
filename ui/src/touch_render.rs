@@ -3205,7 +3205,11 @@ fn render_wireless(
         UiSyncStatus::InstallingFirmware => {
             draw_centered_note(fb, layout, crate::render::INSTALLING_FIRMWARE);
         }
-        UiSyncStatus::ServingError { reason, hints } => {
+        UiSyncStatus::ServingError {
+            reason,
+            hints,
+            retry_restart,
+        } => {
             draw_text_centered(fb, body, reason, layout.heading_cx, note_y);
             for (at, line) in hints.into_iter().enumerate() {
                 draw_text_centered(
@@ -3217,7 +3221,8 @@ fn render_wireless(
                 );
             }
             let rect = centered_button_rect(layout, btn_y, 200);
-            draw_box_button(fb, rect, btn_font, "Continue", true, false);
+            let label = if retry_restart { "Retry" } else { "Continue" };
+            draw_box_button(fb, rect, btn_font, label, true, false);
             push_target(hit_map, HitTarget::tap_only(rect, UiAction::StartPortal));
         }
         UiSyncStatus::CredentialsSaved => {
@@ -5660,6 +5665,7 @@ mod tests {
                         "the shelf is still open",
                         "send the file again once the card is ready",
                     ],
+                    retry_restart: false,
                 },
                 UiSyncStatus::ServingError {
                     reason: "update state unknown",
@@ -5667,6 +5673,15 @@ mod tests {
                         "card failed while cancelling the update",
                         "the next restart may still install it",
                     ],
+                    retry_restart: false,
+                },
+                UiSyncStatus::ServingError {
+                    reason: "update ready \u{00B7} restart failed",
+                    hints: [
+                        "settings could not be saved to the card",
+                        "retry to restart and install the update",
+                    ],
+                    retry_restart: true,
                 },
                 UiSyncStatus::CredentialsSaved,
                 UiSyncStatus::Error {

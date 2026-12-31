@@ -287,33 +287,42 @@ fn arm_with_cuts(mode: CutMode) {
 #[test]
 fn arm_reports_uncertain_when_rollback_cannot_read_trigger() {
     let disk = new_card();
+    let baseline = {
+        let mgr = open_mgr(disk.clone());
+        let (root, _books) = open_dirs(&mgr);
+        stage(&root, &ours()).expect("stage");
+        assert_eq!(read(&root, X3.trigger), None);
+        disk.image()
+    };
+    disk.restore(&baseline);
+    // On a staged-only card with no pending reclaim journal, `arm` performs no
+    // writes before `move_file_in_dir`. Cut write #1 and fail reads only after
+    // that write cut fires, so `ArmUncertain` can only come from the rollback
+    // lookup in `confirm_trigger_absent`.
+    let outcome = {
+        let mgr = open_mgr(disk.clone());
+        let (root, _books) = open_dirs(&mgr);
+        disk.cut_writes_from_mode(Some(1), CutMode::BeforeWrite);
+        disk.fail_reads_after_write_cut(true);
+        firmware_slot::arm(&root, X3)
+    };
+    let writes_seen = disk.writes_seen();
+    disk.cut_writes_from(None);
+    disk.fail_reads_after_write_cut(false);
+
+    assert_eq!(
+        writes_seen, 1,
+        "expected exactly the failed move write (no pre-move writes or rollback unlink)"
+    );
+    assert_eq!(
+        outcome,
+        Err(FirmwareError::ArmUncertain),
+        "expected ArmUncertain when the rollback lookup cannot read the trigger"
+    );
     let mgr = open_mgr(disk.clone());
     let (root, _books) = open_dirs(&mgr);
-    stage(&root, &ours()).expect("stage");
-    // Fail writes during `move_file_in_dir`, and fail reads shortly after so
-    // `confirm_trigger_absent` cannot prove the trigger is gone.
-    let baseline = disk.image();
-    let mut saw_uncertain = false;
-    for read_cut in 1..40 {
-        disk.restore(&baseline);
-        let outcome = {
-            let mgr = open_mgr(disk.clone());
-            let (root, _books) = open_dirs(&mgr);
-            disk.cut_writes_from_mode(Some(1), CutMode::AfterWrite);
-            disk.cut_reads_from(Some(read_cut));
-            firmware_slot::arm(&root, X3)
-        };
-        disk.cut_writes_from(None);
-        disk.cut_reads_from(None);
-        if outcome == Err(FirmwareError::ArmUncertain) {
-            saw_uncertain = true;
-            break;
-        }
-    }
-    assert!(
-        saw_uncertain,
-        "expected ArmUncertain when reads fail during rollback"
-    );
+    assert_eq!(read(&root, X3.trigger), None);
+    assert_eq!(staged(&root), Some(ours()));
 }
 
 #[test]

@@ -144,7 +144,9 @@ pub async fn run(spawner: Spawner, wifi: WIFI<'static>) {
                 SyncCommand::StartHotspot => break true,
                 SyncCommand::Exit => {}
                 // Only a session that serves the shelf asks about firmware.
-                SyncCommand::InstallFirmware | SyncCommand::DiscardFirmware => {}
+                SyncCommand::InstallFirmware
+                | SyncCommand::DiscardFirmware
+                | SyncCommand::RestartForFirmware => {}
             }
         };
 
@@ -266,7 +268,8 @@ pub async fn run(spawner: Spawner, wifi: WIFI<'static>) {
             SyncCommand::Start
             | SyncCommand::StartHotspot
             | SyncCommand::InstallFirmware
-            | SyncCommand::DiscardFirmware => {}
+            | SyncCommand::DiscardFirmware
+            | SyncCommand::RestartForFirmware => {}
             SyncCommand::Exit => {
                 if persist_frontlight_before_exit().await {
                     reset_now();

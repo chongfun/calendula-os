@@ -31,6 +31,8 @@ struct RamDisk {
     writes_seen: RefCell<u32>,
     /// Reads from this number onward report failure.
     fail_reads_from: RefCell<Option<u32>>,
+    /// When true, reads fail once `writes_seen` reaches `fail_writes_from`.
+    fail_reads_after_write_cut: RefCell<bool>,
     reads_seen: RefCell<u32>,
 }
 
@@ -84,6 +86,11 @@ impl SharedDisk {
     pub fn reads_seen(&self) -> u32 {
         *self.0.reads_seen.borrow()
     }
+
+    /// Fail reads once an injected write cut has been hit.
+    pub fn fail_reads_after_write_cut(&self, enable: bool) {
+        *self.0.fail_reads_after_write_cut.borrow_mut() = enable;
+    }
 }
 
 impl BlockDevice for SharedDisk {
@@ -112,6 +119,13 @@ impl BlockDevice for RamDisk {
             if let Some(from) = *self.fail_reads_from.borrow() {
                 if *seen >= from {
                     return Err(DiskError);
+                }
+            }
+            if *self.fail_reads_after_write_cut.borrow() {
+                if let Some(write_from) = *self.fail_writes_from.borrow() {
+                    if *self.writes_seen.borrow() >= write_from {
+                        return Err(DiskError);
+                    }
                 }
             }
         }
@@ -200,6 +214,7 @@ pub fn new_card() -> SharedDisk {
         cut_mode: RefCell::new(CutMode::BeforeWrite),
         writes_seen: RefCell::new(0),
         fail_reads_from: RefCell::new(None),
+        fail_reads_after_write_cut: RefCell::new(false),
         reads_seen: RefCell::new(0),
     }))
 }
