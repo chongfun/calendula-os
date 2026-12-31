@@ -419,7 +419,7 @@ pub async fn run(card: RamCard, panel: SharedPanel) {
                     held_restore.completed();
                 } else {
                     let (display_event, power_event) =
-                        app_core::display_refresh_outcome(true, cursor);
+                        app_core::display_refresh_outcome(true, cursor, None);
                     send_display_event(&display_event);
                     let _ = POWER_EVENTS.try_send(power_event);
                 }
