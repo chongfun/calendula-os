@@ -1740,10 +1740,13 @@ impl WebEmulator {
     }
 
     fn touch_down(&mut self, x: u32, y: u32, now: f64) {
-        if self.sleeping || self.touch_open_pending() {
+        if self.sleeping {
             return;
         }
         self.show_pending = None;
+        if self.touch_open_pending() {
+            return;
+        }
         let fw = self.fb.frame_width();
         let fh = self.fb.frame_height();
         if (x as usize) >= fw || (y as usize) >= fh {
@@ -5313,6 +5316,14 @@ mod tests {
         let mut emu = unfetched();
         assert!(emu.show(Screen::Type, 100.0));
         emu.home_tap(150.0);
+        settle(&mut emu, 150.0);
+        assert_eq!(emu.state.view, AppView::Reading);
+        assert_eq!(emu.state.reading_overlay, ReadingOverlay::None);
+
+        // So does a tap, though the page is not ready to act on it.
+        let mut emu = unfetched();
+        assert!(emu.show(Screen::Type, 100.0));
+        emu.touch_down(240, 400, 150.0);
         settle(&mut emu, 150.0);
         assert_eq!(emu.state.view, AppView::Reading);
         assert_eq!(emu.state.reading_overlay, ReadingOverlay::None);

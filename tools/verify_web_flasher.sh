@@ -50,7 +50,8 @@ BOARDS = {
 # own port on the X4 Pro, a WCH serial bridge on the Sticky.
 PORT_FILTER = (
     'const USB_VENDOR={"x4-pro":0x303a, sticky:0x1a86};',
-    "navigator.serial.requestPort=options=>askForPort(options||portFilter());",
+    "const dev=chosen, port=await askForPort(options||portFilter());",
+    "if(chosen!==dev){",
 )
 
 

@@ -714,7 +714,7 @@
             <li>Tap and swipe every screen.</li>
             <li>Tap the middle of a page for chapters, the Library and type settings.</li>
             <li>The reading menu marks where each chapter starts.</li>
-            <li>Reading text drawn in gray, for smoother letters.</li>
+            <li>Reading text drawn in gray, for smoother letters. Not on a Sticky with the SSD2677 screen controller.</li>
             <li>A clock you set on the reader, in 12 or 24 hours.</li>
             <li>The page keys turn pages as well.</li>
             <li>X4 Pro only: a frontlight. Slide a finger along the left edge for brightness and the right edge for warmth, or use the sliders in the reading menu.</li>
@@ -1490,7 +1490,21 @@
     return vendor ? {filters:[{usbVendorId:vendor}]} : {};
   }
   const askForPort=hasSerial ? navigator.serial.requestPort.bind(navigator.serial) : null;
-  if(hasSerial) navigator.serial.requestPort=options=>askForPort(options||portFilter());
+  if(hasSerial) navigator.serial.requestPort=async options=>{
+    const dev=chosen, port=await askForPort(options||portFilter());
+    // The installer reads the manifest once the port has opened. Another board
+    // chosen by then would put its image on this port's reader. The browser
+    // hands out the same port object each time, so the check removes itself.
+    port.open=async settings=>{
+      delete port.open;
+      await port.open(settings);
+      if(chosen!==dev){
+        await port.close();
+        throw new Error("You chose another device while connecting. Click Flash again.");
+      }
+    };
+    return port;
+  };
 
   function gate(){
     const ready=hasSerial&&chosen;
