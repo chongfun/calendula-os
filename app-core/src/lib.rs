@@ -4231,11 +4231,14 @@ pub const DISPLAY_EVENT_SLOTS: usize = 8;
 /// render, and servicing renders is exactly what frees the app to drain the
 /// channel this event is waiting for.
 ///
-/// RAM: one `Option<DisplayEvent>` — 280 bytes, sized by the `Library`
-/// variant. Sits in the firmware's `.bss`, not on a stack.
+/// RAM: one `Option<DisplayEvent>` plus one `Option<u8>` for a standalone
+/// `FirmwarePromptShown` so a held prompt notification can never occupy or
+/// drop a terminal render acknowledgement (`Settled` / `RefreshFailed`), and
+/// vice versa. Sits in the firmware's `.bss`, not on a stack.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DisplayEventHolder {
     held: Option<DisplayEvent>,
+    held_prompt: Option<u8>,
 }
 
 /// What [`DisplayEventHolder::hold`] did with the event.
@@ -4253,42 +4256,79 @@ pub enum DisplayHoldOutcome {
 
 impl DisplayEventHolder {
     pub const fn new() -> Self {
-        Self { held: None }
+        Self {
+            held: None,
+            held_prompt: None,
+        }
     }
 
     /// The acknowledgement awaiting a slot, if any. Peeking, not taking: it
-    /// stays held until [`Self::placed`] says it landed, so a cancelled send
-    /// cannot lose it.
+    /// stays held until [`Self::placed_event`] says it landed, so a cancelled
+    /// send cannot lose it.
+    ///
+    /// Terminal render acknowledgements (`held`) take priority over a
+    /// standalone `FirmwarePromptShown` so the app's render lock clears first.
     pub const fn pending(&self) -> Option<DisplayEvent> {
-        self.held
+        if let Some(event) = self.held {
+            Some(event)
+        } else if let Some(prompt_id) = self.held_prompt {
+            Some(DisplayEvent::FirmwarePromptShown(prompt_id))
+        } else {
+            None
+        }
     }
 
     /// Take responsibility for an acknowledgement the channel refused.
+    ///
+    /// `FirmwarePromptShown` uses its own slot so neither ordering with
+    /// `Settled` / `RefreshFailed` can block, mutate, or drop the other.
     pub fn hold(&mut self, event: &DisplayEvent) -> DisplayHoldOutcome {
         if !event.must_be_delivered() {
             return DisplayHoldOutcome::NotRequired;
         }
-        if let (
-            Some(DisplayEvent::Settled {
-                firmware_prompt: slot @ None,
-                ..
-            }),
-            DisplayEvent::FirmwarePromptShown(prompt_id),
-        ) = (&mut self.held, *event)
+        match *event {
+            DisplayEvent::FirmwarePromptShown(prompt_id) => {
+                if self.held_prompt.is_some() {
+                    return DisplayHoldOutcome::Occupied;
+                }
+                self.held_prompt = Some(prompt_id);
+                DisplayHoldOutcome::Held
+            }
+            DisplayEvent::Settled { .. } | DisplayEvent::RefreshFailed => {
+                if self.held.is_some() {
+                    return DisplayHoldOutcome::Occupied;
+                }
+                self.held = Some(*event);
+                DisplayHoldOutcome::Held
+            }
+            DisplayEvent::Asleep | DisplayEvent::SleepFailed => DisplayHoldOutcome::NotRequired,
+        }
+    }
+
+    /// Clear the slot matching the event that actually finished sending, so a
+    /// terminal acknowledgement arriving while a `FirmwarePromptShown` send was
+    /// suspended is never cleared by mistake.
+    pub fn placed_event(&mut self, sent: DisplayEvent) -> Option<DisplayEvent> {
+        if self.held == Some(sent) {
+            self.held.take()
+        } else if let (Some(held_id), DisplayEvent::FirmwarePromptShown(sent_id)) =
+            (self.held_prompt, sent)
         {
-            *slot = Some(prompt_id);
-            return DisplayHoldOutcome::Held;
+            if held_id == sent_id {
+                self.held_prompt
+                    .take()
+                    .map(DisplayEvent::FirmwarePromptShown)
+            } else {
+                None
+            }
+        } else {
+            None
         }
-        if self.held.is_some() {
-            return DisplayHoldOutcome::Occupied;
-        }
-        self.held = Some(*event);
-        DisplayHoldOutcome::Held
     }
 
     /// The held event reached the channel.
     pub fn placed(&mut self) -> Option<DisplayEvent> {
-        self.held.take()
+        self.pending().and_then(|event| self.placed_event(event))
     }
 }
 
@@ -7147,9 +7187,15 @@ impl ReaderState {
     }
 
     fn reset_wireless_session(&mut self) {
+        self.firmware_prompt_shown = false;
+        if matches!(
+            self.sync_status,
+            SyncStatus::ServingError(_, SyncError::FirmwareArmed)
+        ) {
+            return;
+        }
         self.sync_status = self.wireless_entry_status();
         self.sync_hotspot = false;
-        self.firmware_prompt_shown = false;
     }
 
     /// Return the session command that `self` requests and `previous`
@@ -10075,9 +10121,34 @@ mod tests {
             retry_restart.sync_command_since(&armed_blocked),
             Some(SyncCommand::RestartForFirmware)
         );
+        // Leaving Wireless keeps the armed notice until reset succeeds, even
+        // if a second exit barrier fails while Home is active.
         let exited = armed_blocked.apply_input(ctx, press(Button::Back));
         assert_eq!(exited.view, AppView::Home);
-        assert_eq!(exited.sync_status, SyncStatus::NotConfigured);
+        assert_eq!(
+            exited.sync_status,
+            SyncStatus::ServingError(address, SyncError::FirmwareArmed)
+        );
+        let failed_again = exited.apply_sync_event(SyncEvent::Failed(SyncError::FirmwareArmed));
+        assert_eq!(
+            failed_again.sync_status,
+            SyncStatus::ServingError(address, SyncError::FirmwareArmed)
+        );
+        let reentered = failed_again.apply_input(ctx, press(Button::Previous));
+        assert_eq!(reentered.view, AppView::Wireless);
+        assert_eq!(
+            reentered.sync_status,
+            SyncStatus::ServingError(address, SyncError::FirmwareArmed)
+        );
+        let retry_after_reentry = reentered.apply_input(ctx, press(Button::Confirm));
+        assert_eq!(
+            retry_after_reentry.sync_status,
+            SyncStatus::InstallingFirmware(address)
+        );
+        assert_eq!(
+            retry_after_reentry.sync_command_since(&reentered),
+            Some(SyncCommand::RestartForFirmware)
+        );
     }
 
     /// "Not now" and Install on a touch board require the question frame first.
@@ -10157,6 +10228,31 @@ mod tests {
         );
         assert_eq!(
             retry_restart.sync_command_since(&armed_blocked),
+            Some(SyncCommand::RestartForFirmware)
+        );
+
+        // Leaving and re-entering Wireless by touch preserves FirmwareArmed
+        // even across a second restart-barrier failure on Home.
+        let exited = tap(armed_blocked, touch::UiAction::Back);
+        assert_eq!(exited.view, AppView::Home);
+        assert_eq!(
+            exited.sync_status,
+            SyncStatus::ServingError(address, SyncError::FirmwareArmed)
+        );
+        let failed_again = exited.apply_sync_event(SyncEvent::Failed(SyncError::FirmwareArmed));
+        let reentered = tap(failed_again, touch::UiAction::OpenView(AppView::Wireless));
+        assert_eq!(reentered.view, AppView::Wireless);
+        assert_eq!(
+            reentered.sync_status,
+            SyncStatus::ServingError(address, SyncError::FirmwareArmed)
+        );
+        let retry_after_reentry = tap(reentered, touch::UiAction::StartPortal);
+        assert_eq!(
+            retry_after_reentry.sync_status,
+            SyncStatus::InstallingFirmware(address)
+        );
+        assert_eq!(
+            retry_after_reentry.sync_command_since(&reentered),
             Some(SyncCommand::RestartForFirmware)
         );
     }
@@ -12929,7 +13025,8 @@ mod tests {
     }
 
     #[test]
-    fn holder_merges_firmware_prompt_shown_into_held_settled() {
+    fn holder_keeps_firmware_prompt_and_render_ack_independently() {
+        // 1. Settled held first, then FirmwarePromptShown: both stay deliverable.
         let mut holder = DisplayEventHolder::new();
         let initial = settled();
         assert_eq!(holder.hold(&initial), DisplayHoldOutcome::Held);
@@ -12937,18 +13034,57 @@ mod tests {
             holder.hold(&DisplayEvent::FirmwarePromptShown(4)),
             DisplayHoldOutcome::Held
         );
-        assert_eq!(
-            holder.pending(),
-            Some(DisplayEvent::Settled {
-                chapter_cursor: None,
-                firmware_prompt: Some(4),
-            })
-        );
-        // A second prompt does not overwrite the merged slot.
+        // Second prompt does not overwrite the held prompt slot.
         assert_eq!(
             holder.hold(&DisplayEvent::FirmwarePromptShown(5)),
             DisplayHoldOutcome::Occupied
         );
+        assert_eq!(holder.pending(), Some(initial));
+        assert_eq!(holder.placed_event(initial), Some(initial));
+        assert_eq!(holder.pending(), Some(DisplayEvent::FirmwarePromptShown(4)));
+        assert_eq!(
+            holder.placed_event(DisplayEvent::FirmwarePromptShown(4)),
+            Some(DisplayEvent::FirmwarePromptShown(4))
+        );
+        assert_eq!(holder.pending(), None);
+
+        // 2. FirmwarePromptShown held first, then Settled: Settled is NOT
+        //    dropped and takes priority; completing a suspended prompt send
+        //    does not clear Settled.
+        assert_eq!(
+            holder.hold(&DisplayEvent::FirmwarePromptShown(7)),
+            DisplayHoldOutcome::Held
+        );
+        assert_eq!(holder.hold(&initial), DisplayHoldOutcome::Held);
+        assert_eq!(holder.pending(), Some(initial));
+        assert_eq!(
+            holder.placed_event(DisplayEvent::FirmwarePromptShown(7)),
+            Some(DisplayEvent::FirmwarePromptShown(7))
+        );
+        assert_eq!(holder.pending(), Some(initial));
+        assert_eq!(holder.placed_event(initial), Some(initial));
+        assert_eq!(holder.pending(), None);
+
+        // 3. FirmwarePromptShown held first, then RefreshFailed: both survive.
+        assert_eq!(
+            holder.hold(&DisplayEvent::FirmwarePromptShown(9)),
+            DisplayHoldOutcome::Held
+        );
+        assert_eq!(
+            holder.hold(&DisplayEvent::RefreshFailed),
+            DisplayHoldOutcome::Held
+        );
+        assert_eq!(holder.pending(), Some(DisplayEvent::RefreshFailed));
+        assert_eq!(
+            holder.placed_event(DisplayEvent::RefreshFailed),
+            Some(DisplayEvent::RefreshFailed)
+        );
+        assert_eq!(holder.pending(), Some(DisplayEvent::FirmwarePromptShown(9)));
+        assert_eq!(
+            holder.placed_event(DisplayEvent::FirmwarePromptShown(9)),
+            Some(DisplayEvent::FirmwarePromptShown(9))
+        );
+        assert_eq!(holder.pending(), None);
     }
 
     /// The gates are one rule read from three unrelated places, and the

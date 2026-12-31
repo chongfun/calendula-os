@@ -3190,4 +3190,57 @@ mod tests {
 
         drain();
     }
+
+    #[test]
+    fn held_prompt_shown_does_not_drop_following_render_ack() {
+        let _global_guard = channels::test_global_lock();
+        let drain = || {
+            while INPUT_EVENTS.try_receive().is_ok() {}
+            while DISPLAY_COMMANDS.try_receive().is_ok() {}
+            while DISPLAY_EVENTS.try_receive().is_ok() {}
+            while STORAGE_COMMANDS.try_receive().is_ok() {}
+            while LIBRARY_EVENTS.try_receive().is_ok() {}
+            while POWER_EVENTS.try_receive().is_ok() {}
+            while SYNC_EVENTS.try_receive().is_ok() {}
+            while SYNC_COMMANDS.try_receive().is_ok() {}
+            while channels::display_event_holder().pending().is_some() {
+                let _ = DISPLAY_EVENTS.try_receive();
+                let mut placer = pin!(channels::place_held_display_event());
+                let mut cx = Context::from_waker(Waker::noop());
+                let _ = placer.as_mut().poll(&mut cx);
+            }
+        };
+        drain();
+
+        // Fill DISPLAY_EVENTS with non-settling notifications so both the
+        // held-restore prompt ack and the queued render ack spill into the
+        // holder.
+        for _ in 0..app_core::DISPLAY_EVENT_SLOTS {
+            DISPLAY_EVENTS.try_send(DisplayEvent::Asleep).unwrap();
+        }
+        let ack = DisplayEvent::Settled {
+            chapter_cursor: None,
+            firmware_prompt: None,
+        };
+        channels::send_display_event(&DisplayEvent::FirmwarePromptShown(4));
+        channels::send_display_event(&ack);
+
+        // Drain the channel and deliver held events via the real placer.
+        let mut received = heapless::Vec::<DisplayEvent, 16>::new();
+        while DISPLAY_EVENTS.try_receive().is_ok() {}
+        while channels::display_event_holder().pending().is_some() {
+            let mut placer = pin!(channels::place_held_display_event());
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(matches!(placer.as_mut().poll(&mut cx), Poll::Ready(())));
+            while let Ok(ev) = DISPLAY_EVENTS.try_receive() {
+                received.push(ev).unwrap();
+            }
+        }
+        assert_eq!(
+            received.as_slice(),
+            &[ack, DisplayEvent::FirmwarePromptShown(4)]
+        );
+
+        drain();
+    }
 }

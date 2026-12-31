@@ -941,8 +941,10 @@ pub async fn place_held_display_event() {
     DISPLAY_EVENTS.send(event).await;
     // Nothing awaits between the send completing and this, so the holder
     // cannot be observed empty with the event still unsent, or cleared for a
-    // send that a cancellation abandoned.
-    let _ = with_display_event_holder(DisplayEventHolder::placed);
+    // send that a cancellation abandoned. Clearing only `event` ensures a
+    // terminal acknowledgement arriving while a standalone prompt send was
+    // suspended is never cleared by mistake.
+    let _ = with_display_event_holder(|holder| holder.placed_event(event));
 }
 
 /// The waker of the task awaiting this, without yielding.

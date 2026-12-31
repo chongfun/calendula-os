@@ -291,8 +291,11 @@ open so Continue returns to Serving and a re-upload can recover; if arming
 fails and rollback cannot confirm the trigger is absent, the reader reports
 that the update state is unknown instead of a plain write failure. If arming
 succeeds but the exit durability barrier refuses to restart, the reader
-preserves the armed state and offers a restart retry instead of asking for
-another upload. Failed discards are reported the same way.
+preserves the armed state (including across leaving and re-entering Wireless)
+and offers a restart retry instead of asking for another upload. A failed
+discard produces `SyncError::Storage` and displays "card write failed" while
+keeping the shelf session open (it does not report an unknown update state or
+offer a restart retry).
 
 The hash shows that a file arrived whole, not who made it. Permission comes
 from the session's address and from the person who presses Install.
