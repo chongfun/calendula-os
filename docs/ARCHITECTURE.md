@@ -3471,12 +3471,14 @@ column beside it in a wide window. Each button calls `x4_show(screen, now)`.
 The call starts from Home as a wake leaves it, then walks to the screen with
 the reducer's own inputs: touch actions on the touch shell, the positional
 Home keys and Confirm on the key boards. The steps on the way draw nothing,
-so one button is one frame. No step turns a page or picks a book, so the
-saved places stay as they were. A book not read yet takes its first page as
-its place, as Continue gives it. A type choice still on the Type sheet is
-kept and a Wi-Fi session ends, as before a sleep. When the page is still
-fetching the book's text, the walk waits for it, and a key, tap or Home press
-in the meantime drops it. `x4_can_show(screen)` says whether the board has
+so one button is one frame when the book's text is already loaded. No step
+turns a page or picks a book, so the saved places stay as they were. A book
+not read yet takes its first page as its place, as Continue gives it. A type
+choice still on the Type sheet is kept and a Wi-Fi session ends, as before a
+sleep. When the page is still fetching the book's text, that first call draws
+the loading frame and the walk waits; once the text arrives it draws the
+destination in a second frame, and a key, tap or Home press in the meantime
+drops it. `x4_can_show(screen)` says whether the board has
 the screen, and the page hides the buttons it lacks. The row is hidden while a
 visitor's own book is open, because that module has no `x4_show`.
 
