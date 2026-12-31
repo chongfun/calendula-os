@@ -454,6 +454,7 @@
   header{ max-width:920px; align-items:center; }   /* line up with the device below; center logo + link */
   header a{ font-family:var(--body); font-size:14px; letter-spacing:0; text-transform:none; border-bottom:0; color:var(--label); }
   header a:hover{ color:var(--cal); }
+  header nav{ display:flex; flex-wrap:wrap; justify-content:flex-end; gap:4px 18px; }
   header .name{ font-family:var(--body); font-size:17px; color:inherit; letter-spacing:.01em; display:inline-flex; align-items:center; gap:9px; }
   header .name .mk{ width:34px; height:34px; }
   /* no hairline strokes in the page chrome - but the device + its key hints keep theirs */
@@ -626,7 +627,10 @@
 
 <header>
   <span class="name"><img class="mk" src="calendula.svg" alt=""> CalendulaOS</span>
-  <a href="https://github.com/chongfun/calendula-os">GitHub</a>
+  <nav aria-label="Site">
+    <a href="fonts.html">Convert a font</a>
+    <a href="https://github.com/chongfun/calendula-os">GitHub</a>
+  </nav>
 </header>
 
 <div class="intro">
@@ -708,6 +712,10 @@
       The buttons by the reader take it straight to a screen. They do not
       move your place in any book. The emulator runs the newest code, so it
       can be a step ahead of the release below.
+    </p>
+    <p>
+      You can also read in a font of your own. <a href="fonts.html">Convert a
+      font for your reader</a>.
     </p>
 
     <section class="features" id="features" aria-labelledby="features-title">
@@ -899,7 +907,7 @@
 </div>
 
 <footer class="foot">
-  MIT · <a href="https://github.com/chongfun/calendula-os">GitHub</a> · <a href="https://github.com/chongfun/calendula-os/tree/main/docs">Docs</a> · a fork of <a href="https://github.com/Jon-Vii/marigold-os">MarigoldOS</a>
+  MIT · <a href="https://github.com/chongfun/calendula-os">GitHub</a> · <a href="https://github.com/chongfun/calendula-os/tree/main/docs">Docs</a> · <a href="fonts.html">Convert a font</a> · a fork of <a href="https://github.com/Jon-Vii/marigold-os">MarigoldOS</a>
 </footer>
 
 <script>
