@@ -275,11 +275,11 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
 [docs/FLASHING.md](docs/FLASHING.md).
 
 `tools/build-web.sh` builds one emulator wasm per panel geometry. The X4 Pro
-runs the X4 build with the touch-first input model:
+and the Sticky run the X4 build with the touch-first input model:
 
 ```sh
 tools/build-web.sh _site                # X4 + X3 wasm + index.html into _site/
-python3 -m http.server -d _site 8000    # http://localhost:8000 opens the X4 Pro; ?board=x4 or ?board=x3 for the others
+python3 -m http.server -d _site 8000    # http://localhost:8000 opens the X4 Pro; ?board=x4, x3 or sticky for the others
 ```
 
 `.github/workflows/pages.yml` publishes on push to `main`.

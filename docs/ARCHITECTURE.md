@@ -1582,7 +1582,9 @@ frame, described with the hub's light rows above.
 Both native (`--input-model touch-first`)
 and web (`?model=touch-first`) emulators expose explicit model selection alongside
 the `BezelKeys` default. The web page opens on `?board=x4-pro`, which loads the
-X4 build and selects `TouchFirst` with the frontlight available. An unchanged-layout Library or Settings return
+X4 build and selects `TouchFirst` with the frontlight available.
+`?board=sticky` does the same without the frontlight or the Home key, and its OK
+key clicks as Confirm and holds as Power. An unchanged-layout Library or Settings return
 preserves the exact requested position, including chapter/page zero:
 `resume_at_start: false` prevents the open sequence from interpreting zero
 as a request to load an older saved place. The exact return also preserves
@@ -3406,8 +3408,8 @@ When `-places-v2` is absent, legacy `-places-v1` paragraph block indices are
 restored lazily per book without overwriting `-places-v1`.
 
 Buttons by the reader take it to a screen: Home, Library, a page of the book,
-Contents, Wireless and Settings on every board, plus the Type sheet and the
-hub's light tracks on the X4 Pro. They sit in a row under the reader, or in a
+Contents, Wireless and Settings on every board, plus the Type sheet on the
+touch boards and the hub's light tracks on the X4 Pro. They sit in a row under the reader, or in a
 column beside it in a wide window. Each button calls `x4_show(screen, now)`.
 The call starts from Home as a wake leaves it, then walks to the screen with
 the reducer's own inputs: touch actions on the touch shell, the positional
@@ -3445,7 +3447,7 @@ Build, check, and deploy:
 
 ```sh
 tools/build-web.sh _site          # page, books, and one wasm per board
-python3 -m http.server -d _site   # local check; X4 Pro by default, ?board=x4 or ?board=x3 for the others
+python3 -m http.server -d _site   # local check; X4 Pro by default, ?board=x4, x3 or sticky for the others
 tools/check.sh web-emulator       # fmt, clippy, and host tests, both boards
 ```
 

@@ -5,7 +5,8 @@
 # The panel geometry is compile-time in the firmware, so each geometry is a
 # separate wasm build. The crate always emits x4_web_emulator.wasm, so this
 # script builds each one in turn and copies it under a per-board name.
-# index.html picks one from ?board=. The default, x4-pro, loads the X4 build.
+# index.html picks one from ?board=. The default, x4-pro, and sticky load the X4
+# build.
 #
 # Usage: tools/build-web.sh [OUT_DIR]     (default: _site)
 set -euo pipefail

@@ -20,8 +20,8 @@
 <meta name="twitter:image" content="https://chongfun.github.io/calendula-os/home.png">
 <script>
 // The board wasm is picked by ?board= at runtime, so a static preload can't
-// name it. The X4 Pro (the default) shares the X4's panel geometry and runs
-// the X4 build, so only ?board=x3 loads the other one. Kick the multi-megabyte
+// name it. The X4 Pro (the default) and the Sticky share the X4's panel
+// geometry and run the X4 build, so only ?board=x3 loads the other one. Kick the multi-megabyte
 // download off during HTML parse instead of
 // waiting for the module script at the bottom of the page. `crossorigin`
 // makes the preload's request mode match the fetch() the module script
@@ -172,7 +172,8 @@
     width: clamp(150px, 25vw, 230px);
   }
   .device.x3 .pagerocker,
-  .device.x4-pro .pagerocker { display: none; }
+  .device.x4-pro .pagerocker,
+  .device.sticky .pagerocker { display: none; }
   
   .edgetab.powertab {
     right: clamp(28px, 5vw, 56px);
@@ -283,6 +284,19 @@
   }
   .device.x4-pro .homepad:active { background: var(--key); }
   .homepad:focus-visible { outline: 2px solid var(--led); outline-offset: 2px; }
+  /* The Sticky is 106 x 65.5 mm with no front keys. Its frame is as wide on
+     the sides as at the top, and nearly twice that below the screen. OK, Up
+     and Down run down the right side. Sizes are shares of the 106 mm. */
+  .device.sticky {
+    --side: calc(min(920px, 100%) * .065 - clamp(7px, 1.1vw, 11px));
+    padding: var(--side);
+    padding-left: calc(min(920px, 100%) * .1175 - clamp(7px, 1.1vw, 11px));
+  }
+  .device.sticky .body { gap: 0; }
+  .device.sticky .sidekeys { display: none; }
+  .device.sticky .powertab { right: 10.1%; width: 7.2%; }
+  .device.sticky .side-left { right: 21.8%; width: 9.9%; }
+  .device.sticky .side-right { right: 32.6%; width: 9.9%; }
   .rocker {
     position: relative;
     width: 100%;
@@ -417,6 +431,7 @@
      rule above still wins for the keyboard hints. */
   body:not(.touch-first) .hints .touchonly { display: none; }
   body.touch-first .hints .keysonly { display: none; }
+  body.no-home .hints .homeonly { display: none; }
   :root{ --card:#f4f0e7; --well:#ece6d7; --line:#a29a86; }
   /* Text on the cards uses --strong, not --ink. --ink is the e-ink panel's
      black and stays dark in both themes, so on a dark card it disappears. */
@@ -658,12 +673,12 @@
 </div>
 
 <div class="hints">
-  <span class="boardswitch">board: <a id="sw-x4-pro" href="?board=x4-pro">X4 Pro</a> <a id="sw-x4" href="?board=x4">X4</a> <a id="sw-x3" href="?board=x3">X3</a></span>
+  <span class="boardswitch">board: <a id="sw-x4-pro" href="?board=x4-pro">X4 Pro</a> <a id="sw-x4" href="?board=x4">X4</a> <a id="sw-x3" href="?board=x3">X3</a> <a id="sw-sticky" href="?board=sticky">Sticky</a></span>
   <span class="touchonly">tap or swipe the screen</span>
   <span class="kbonly"><kbd>←</kbd> <kbd>→</kbd> turn pages</span>
   <span class="kbonly keysonly"><kbd>Enter</kbd> confirm</span>
   <span class="kbonly keysonly"><kbd>Esc</kbd> back</span>
-  <span class="kbonly touchonly"><kbd>H</kbd> home</span>
+  <span class="kbonly touchonly homeonly"><kbd>H</kbd> home</span>
   <span class="kbonly"><kbd>Q</kbd> sleep</span>
 </div>
 
@@ -672,7 +687,8 @@
       The emulator above runs the app and rendering code of CalendulaOS,
       compiled to WebAssembly, in a simulated e-ink panel. It starts as an
       X4 Pro, so you can tap and swipe the screen as you would on the reader.
-      The X4 and X3 run the same firmware with their front keys.
+      The Sticky works by touch too. The X4 and X3 run the same firmware with
+      their front keys.
     </p>
     <p>
       The buttons by the reader take it straight to a screen. They do not
@@ -876,7 +892,8 @@
 (async function () {
   // Board via ?board= (default x4-pro). The X4 Pro has the X4's panel
   // geometry, so it runs the X4 wasm with the touch-first input model and a
-  // frontlight. The X3 is a separate wasm build.
+  // frontlight. So does the Sticky, without the light or a Home key. The X3 is
+  // a separate wasm build.
   const BOARDS = {
     "x4-pro": { name: "Xteink X4 Pro", short: "X4 Pro", w: 800, h: 480,
           wasm: "x4_web_emulator.wasm", panel: "UC8279 · 800 × 480 · 1-bit · touch", res: "800 × 480",
@@ -887,6 +904,10 @@
     x3: { name: "Xteink X3", short: "X3", w: 792, h: 528,
           wasm: "x3_web_emulator.wasm", panel: "UC8253 · 792 × 528 · 1-bit", res: "792 × 528",
           pageTurn: "~424 ms measured, 379 ms panel busy", busyMs: 379 },
+    sticky: { name: "Seeed reTerminal Sticky", short: "Sticky", w: 800, h: 480,
+          wasm: "x4_web_emulator.wasm", panel: "SSD1677 · 800 × 480 · 1-bit · touch", res: "800 × 480",
+          pageTurn: "~559 ms measured, 469 ms panel busy", busyMs: 469, touchFirst: true,
+          noFrontlight: true, noHomeKey: true, okIsPower: true },
   };
   const searchParams = new URLSearchParams(location.search);
   const boardParam = searchParams.get("board");
@@ -902,7 +923,7 @@
   );
   if (touchEnabled || modelParam) {
     const touchParam = searchParams.get("touch");
-    for (const id of ["sw-x4-pro", "sw-x4", "sw-x3"]) {
+    for (const id of ["sw-x4-pro", "sw-x4", "sw-x3", "sw-sticky"]) {
       const link = document.getElementById(id);
       if (!link) continue;
       const url = new URL(link.getAttribute("href"), location.href);
@@ -936,6 +957,7 @@
   document.getElementById("sw-" + board).classList.add("active");
   device.classList.add(board);
   document.body.classList.toggle("touch-first", touchFirstModel);
+  document.body.classList.toggle("no-home", !!cfg.noHomeKey);
 
   // All frame compositing happens on an offscreen canvas at the panel's
   // native resolution (WIDTH x HEIGHT); present() then scales it onto the
@@ -1006,10 +1028,10 @@
   wasm.x4_boot();
   if (touchFirstModel && typeof wasm.x4_set_input_model === "function") {
     wasm.x4_set_input_model(1);
-    if (typeof wasm.x4_set_frontlight_available === "function") {
+    if (!cfg.noFrontlight && typeof wasm.x4_set_frontlight_available === "function") {
       wasm.x4_set_frontlight_available(1);
     }
-    // The X4 Pro has a clock. Start it at the visitor's local time, which
+    // The touch boards have a clock. Start it at the visitor's local time, which
     // they can change in Settings as they would on the device.
     if (typeof wasm.x4_set_clock === "function") {
       const clockNow = new Date();
@@ -1389,12 +1411,39 @@
   }
 
   for (const [id, code] of [
-    ["k-power", BTN.power], ["k-back", BTN.back], ["k-ok", BTN.ok],
+    ["k-back", BTN.back], ["k-ok", BTN.ok],
     ["k-prev", BTN.prev], ["k-next", BTN.next],
     ["p-prev", BTN.pagePrev], ["p-next", BTN.pageNext],
     ["s-left", BTN.pagePrev], ["s-right", BTN.pageNext],
   ]) {
     document.getElementById(id).addEventListener("click", () => press(code));
+  }
+  // The Sticky's OK key is also its Power key: a click is Confirm, a 400 ms
+  // hold is Power, and any press wakes the reader.
+  const okPress = () => press(wasm.x4_sleeping() ? BTN.power : BTN.ok);
+  const powerKey = document.getElementById("k-power");
+  if (cfg.okIsPower) {
+    let holdTimer = 0, held = false;
+    powerKey.title = "OK - hold to sleep";
+    powerKey.setAttribute("aria-label", "OK, hold to sleep");
+    powerKey.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
+      held = false;
+      clearTimeout(holdTimer);
+      holdTimer = setTimeout(() => { held = true; press(BTN.power); }, 400);
+    });
+    for (const type of ["pointerup", "pointerleave", "pointercancel"]) {
+      powerKey.addEventListener(type, () => clearTimeout(holdTimer));
+    }
+    // A long press on a phone would open the browser's menu.
+    powerKey.addEventListener("contextmenu", (event) => event.preventDefault());
+    // A keyboard click has no pointerdown before it, and its detail is 0.
+    powerKey.addEventListener("click", (event) => {
+      if (!held || event.detail === 0) okPress();
+      held = false;
+    });
+  } else {
+    powerKey.addEventListener("click", () => press(BTN.power));
   }
   // The X4 Pro's capacitive Home pad and the H key both call this.
   function homeTap() {
@@ -1433,7 +1482,12 @@
       ArrowLeft: BTN.pagePrev, ArrowRight: BTN.pageNext, Enter: BTN.ok,
       Escape: BTN.back, q: BTN.power, Q: BTN.power,
     };
-    if (touchFirstModel && (event.key === "h" || event.key === "H") &&
+    if (cfg.okIsPower && event.key === "Enter") {
+      event.preventDefault();
+      okPress();
+      return;
+    }
+    if (touchFirstModel && !cfg.noHomeKey && (event.key === "h" || event.key === "H") &&
         typeof wasm.x4_home_tap === "function") {
       event.preventDefault();
       homeTap();
