@@ -507,6 +507,7 @@
   .detectbtn[disabled]{ opacity:.7; cursor:default; }
   .detectnote{ font-size:13.5px; color:var(--label); margin-top:10px; line-height:1.55; }
   .detectnote.bad{ color:var(--warn); }
+  .detectnote.found{ font-size:15px; font-weight:600; color:var(--strong); }
   .afterflash{ margin-top:22px; font-size:14px; color:var(--prose); line-height:1.6; }
   .afterflash h3{ font-size:14px; font-weight:600; color:var(--strong); margin-bottom:4px; }
   .afterflash p + h3{ margin-top:14px; }
@@ -815,7 +816,7 @@
     </ol>
     </div>
     <div data-boards="sticky" hidden>
-    <p class="txt">For a Sticky that already runs CalendulaOS from its first slot, which is where the button above puts it. A first install goes over USB. Nobody has tried this update on a Sticky yet.</p>
+    <p class="txt">For a Sticky that already runs CalendulaOS from its first slot, which is where the button above puts it. A first install goes over USB. The update takes about a minute.</p>
     <ol class="sdsteps">
       <li><span class="n" aria-hidden="true">1</span><span>Download the SD image.</span></li>
       <li><span class="n" aria-hidden="true">2</span><span>Copy it to the root of the SD card as <code>FWUPDSTK.BIN</code>.</span></li>
@@ -1569,10 +1570,11 @@
   const S3_BOARD=/s3-boot: [^\n]*\bboard=([\w-]+)\s/;
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 
-  function say(text,bad){
+  function say(text,bad,found){
     if(!note) return;
     note.textContent=text;
     note.classList.toggle("bad",!!bad);
+    note.classList.toggle("found",!!found);
   }
 
   async function readVerdict(port,ms){
@@ -1642,7 +1644,7 @@
       const board=s3 || {X3Confirmed:"x3", X4Confirmed:"x4"}[found.verdict];
       if(board){
         set(board);
-        say("Found: "+NAME[board]+". It is selected above.");
+        say("\u2713 Found: "+NAME[board]+". It is selected above.",false,true);
       }else if(found.verdict){
         // The reader answered, and the answer was "I am not sure" -- which is
         // a real verdict from current firmware, not an old one. It boots

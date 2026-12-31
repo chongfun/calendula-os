@@ -231,9 +231,10 @@ Calendula's recovery check.
 
 ## Seeed reTerminal Sticky
 
-The Sticky has been flashed and used on a device with the SSD1677 panel. Updating
-from `FWUPDSTK.BIN` on the card has not been tested, and neither has a unit with
-the SSD2677 panel.
+The Sticky has been flashed and used on a device with the SSD1677 panel. On that
+unit the web flasher installed to `app0`, and an update from `FWUPDSTK.BIN` on the
+card then wrote `app1` and started it (2026-12-30). An update that starts from
+`app1` has not been tested, and neither has a unit with the SSD2677 panel.
 
 The Sticky has 32 MB of flash and a different layout (`partitions-sticky.csv`):
 `otadata` at `0x86000`, `app0` at `0x90000` and `app1` at `0x690000`, 6 MB each.
@@ -250,7 +251,7 @@ esptool --chip esp32s3 erase-region 0x86000 0x2000
 The [web flasher](https://chongfun.github.io/calendula-os/) does the same two
 writes from `manifest-sticky.json`: the release image to `0x90000`, then
 `otadata-blank.bin`, 8 KB of `0xFF`, to `0x86000`. It runs at 115200 baud, so
-expect about four minutes. It has not been run on a Sticky yet.
+expect about four minutes.
 
 Do not write another board's image to a Sticky. An X4 Pro image goes to `0x10000`,
 which on a Sticky is the stock `nvs`.
