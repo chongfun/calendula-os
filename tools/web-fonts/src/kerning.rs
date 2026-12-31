@@ -191,19 +191,30 @@ fn read_gpos(gpos: Table, glyphs: &Glyphs, out: &mut Adjustments) -> Option<()> 
             }
         }
     }
+    const MAX_PAIR_WORK: usize = 2_000_000;
+    let mut work = MAX_PAIR_WORK;
     for index in wanted {
         let lookup = lookups.follow(2 + index * 2)?;
         let kind = lookup.u16(0)?;
+        let mut seen_subtables = std::collections::BTreeSet::new();
         for i in 0..lookup.size(4)? {
-            let subtable = lookup.follow(6 + i * 2)?;
+            if work == 0 {
+                return None;
+            }
+            work -= 1;
+            let offset = lookup.size(6 + i * 2)?;
+            if !seen_subtables.insert(offset) {
+                continue;
+            }
+            let subtable = lookup.from(offset)?;
             match kind {
                 2 => {
-                    let _ = read_pairs(subtable, glyphs, out);
+                    let _ = read_pairs(subtable, glyphs, out, &mut work);
                 }
                 // An extension record around a pair subtable.
                 9 if subtable.u16(0)? == 1 && subtable.u16(2)? == 2 => {
                     let far = subtable.size(4)? << 16 | subtable.size(6)?;
-                    let _ = read_pairs(subtable.from(far)?, glyphs, out);
+                    let _ = read_pairs(subtable.from(far)?, glyphs, out, &mut work);
                 }
                 _ => {}
             }
@@ -219,7 +230,12 @@ fn value_record(format: u16) -> (usize, Option<usize>) {
     (bytes(format), advance)
 }
 
-fn read_pairs(table: Table, glyphs: &Glyphs, out: &mut Adjustments) -> Option<()> {
+fn read_pairs(
+    table: Table,
+    glyphs: &Glyphs,
+    out: &mut Adjustments,
+    work: &mut usize,
+) -> Option<()> {
     let coverage = table.follow(2)?;
     let (first_len, advance) = value_record(table.u16(4)?);
     let (second_len, _) = value_record(table.u16(6)?);
@@ -237,6 +253,10 @@ fn read_pairs(table: Table, glyphs: &Glyphs, out: &mut Adjustments) -> Option<()
                 }
                 let set = table.follow(10 + index * 2)?;
                 for i in 0..set.size(0)? {
+                    if *work == 0 {
+                        return None;
+                    }
+                    *work -= 1;
                     let at = 2 + i * (2 + first_len + second_len);
                     let value = set.i16(at + 2 + advance)?;
                     insert(glyphs, out, (first, set.u16(at)?), value);
@@ -262,6 +282,10 @@ fn read_pairs(table: Table, glyphs: &Glyphs, out: &mut Adjustments) -> Option<()
                     continue;
                 }
                 for &(second, class2) in &second_classes {
+                    if *work == 0 {
+                        return None;
+                    }
+                    *work -= 1;
                     let cell = class1
                         .checked_mul(count2)?
                         .checked_add(class2)?
@@ -354,7 +378,36 @@ mod tests {
         pos.extend_from_slice(&[0, 1, 0, 1, 0, 1, 0xFF, 0xFE]);
         // classDef2 at 32: format 1, start=2, count=1, class=0xFFFE
         pos.extend_from_slice(&[0, 1, 0, 2, 0, 1, 0xFF, 0xFE]);
-        assert_eq!(read_pairs(Table(&pos), &glyphs, &mut out), None);
+        let mut work = 100;
+        assert_eq!(read_pairs(Table(&pos), &glyphs, &mut out, &mut work), None);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn gpos_pair_work_budget_stops_repeated_scans() {
+        let mut glyphs = Glyphs::new();
+        glyphs.insert(1, vec![b'A' as u16]);
+        glyphs.insert(2, vec![b'V' as u16]);
+        let mut out = Adjustments::new();
+
+        // Format 1 PairPos with a PairSet claiming 1000 pairs and a budget of 4.
+        let mut pos = Vec::new();
+        pos.extend_from_slice(&1u16.to_be_bytes()); // format 1
+        pos.extend_from_slice(&12u16.to_be_bytes()); // coverage offset
+        pos.extend_from_slice(&0x0004u16.to_be_bytes()); // valueFormat1 (xAdvance)
+        pos.extend_from_slice(&0u16.to_be_bytes()); // valueFormat2
+        pos.extend_from_slice(&1u16.to_be_bytes()); // pairSetCount
+        pos.extend_from_slice(&18u16.to_be_bytes()); // pairSetOffset
+                                                     // coverage at 12: format 1, glyph 1
+        pos.extend_from_slice(&[0, 1, 0, 1, 0, 1]);
+        // pairSet at 18: 1000 records of (second=99, xAdvance=0)
+        pos.extend_from_slice(&1000u16.to_be_bytes());
+        for _ in 0..1000 {
+            pos.extend_from_slice(&[0, 99, 0, 0]);
+        }
+        let mut work = 4;
+        assert_eq!(read_pairs(Table(&pos), &glyphs, &mut out, &mut work), None);
+        assert_eq!(work, 0);
         assert!(out.is_empty());
     }
 

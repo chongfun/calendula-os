@@ -178,9 +178,10 @@ their page cache.
 To compare them on another font, build a pack with each and run:
 
 ```sh
+HOST="$(rustc -vV | sed -n 's/^host: //p')"
 cd tools/web-fonts
-cargo run --release --example build -- WEB.FNT Regular.ttf
-cargo run --release --example build -- --compare TOOL.FNT WEB.FNT
+cargo run --release --target "$HOST" --example build -- WEB.FNT Regular.ttf
+cargo run --release --target "$HOST" --example build -- --compare TOOL.FNT WEB.FNT
 ```
 
 ## Developer compile-in path
