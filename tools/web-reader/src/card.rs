@@ -133,7 +133,9 @@ impl RamCard {
             let mut alias = None;
             books
                 .iterate_dir_lfn(&mut names, |entry, found| {
-                    if found == Some(long.as_str()) || entry.name.to_string() == long {
+                    if found == Some(long.as_str())
+                        || (found.is_none() && entry.name.to_string().eq_ignore_ascii_case(&long))
+                    {
                         alias = Some(entry.name.to_string());
                     }
                     core::ops::ControlFlow::Continue(())
@@ -256,6 +258,13 @@ mod tests {
         assert_eq!(book_file_name("\u{672c}.epub"), "\u{672c}.epub");
         let long = book_file_name(&"\u{e9}".repeat(300));
         assert!(long.len() <= MAX_STEM_BYTES + 5 && long.ends_with(".epub"));
+    }
+
+    #[test]
+    fn a_short_name_book_is_created_and_found() {
+        let mut card = RamCard::blank();
+        let alias = card.create_book("Emma.epub").unwrap();
+        assert!(!alias.is_empty());
     }
 
     #[test]

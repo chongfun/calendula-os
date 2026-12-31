@@ -293,8 +293,8 @@ pub extern "C" fn x4_sleeping() -> u32 {
 #[no_mangle]
 pub extern "C" fn x4_snapshot_ptr() -> *const u32 {
     module(|module| {
-        if let Some(shown) = module.device.as_ref().and_then(|d| d.panel().shown) {
-            module.snapshot[3] = shown.orientation as u32;
+        if let Some(orientation) = module.device.as_ref().and_then(|d| d.panel().orientation) {
+            module.snapshot[3] = orientation as u32;
         }
         module.snapshot.as_ptr()
     })

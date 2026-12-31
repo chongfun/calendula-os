@@ -260,8 +260,10 @@ fn claiming_size(png: &[u8], side: u32) -> Vec<u8> {
 
 #[test]
 fn a_picture_is_drawn_and_one_past_the_size_limit_does_not_stop_the_book() {
-    // The checksum helper leaves a true header as it was.
+    // Check the generated IHDR CRC independently before restoring the header bytes.
+    // Independently computed with zlib.crc32 for PLATE_PNG's IHDR with 1x1 dimensions.
     let mut same = claiming_size(PLATE_PNG, 1);
+    assert_eq!(&same[29..33], &0x3a7e_9b55u32.to_be_bytes());
     same[16..33].copy_from_slice(&PLATE_PNG[16..33]);
     assert!(same == PLATE_PNG);
 

@@ -11,8 +11,9 @@ use app_core::storage_loop::{
     owed_work, owed_work_delay_ms, Drained, OwedWork, SleepAction, SleepSequence,
 };
 use app_core::{
-    AppView, ChapterCursor, DisplayCommand, DisplayEvent, LibraryEvent, PowerEvent, ReaderSource,
-    RefreshPlanner, RenderRequest, StorageCommand, SyncSession, UiInputModel,
+    AppView, ChapterCursor, DisplayCommand, DisplayEvent, DisplayOrientation, LibraryEvent,
+    PowerEvent, ReaderSource, RefreshPlanner, RenderRequest, StorageCommand, SyncSession,
+    UiInputModel,
 };
 use display::epd::RefreshMode;
 use display::fb::Framebuffer;
@@ -48,6 +49,9 @@ pub struct Panel {
     pub frontlight: (u8, u8),
     /// The request behind the frame. `None` until one is drawn.
     pub shown: Option<RenderRequest>,
+    /// Orientation published alongside `rgba` and `present_seq`, so the snapshot
+    /// agrees with the frame even while a refresh wait is still running.
+    pub orientation: Option<DisplayOrientation>,
     /// Whether the frame is a book's own page, not a plate standing in for it.
     pub shows_page: bool,
     pub fault: Option<ReaderFault>,
@@ -63,6 +67,7 @@ impl Panel {
             asleep: false,
             frontlight: (0, 0),
             shown: None,
+            orientation: None,
             shows_page: false,
             fault: None,
         }
@@ -92,10 +97,18 @@ struct Screen {
 }
 
 impl Screen {
-    fn commit_frame(&mut self, mode: RefreshMode, keep_touch_frame: bool) {
+    fn commit_frame(
+        &mut self,
+        mode: RefreshMode,
+        orientation: Option<DisplayOrientation>,
+        keep_touch_frame: bool,
+    ) {
         {
             let mut panel = self.panel.borrow_mut();
             canvas::blit(&self.fb, &mut panel.rgba);
+            if let Some(orientation) = orientation {
+                panel.orientation = Some(orientation);
+            }
             panel.last_refresh = mode as u32 + 1;
             panel.present_seq = panel.present_seq.wrapping_add(1);
             if !keep_touch_frame {
@@ -105,18 +118,24 @@ impl Screen {
         self.prev.copy_from(&self.fb);
     }
 
-    async fn flush(&mut self, mode: RefreshMode, keep_touch_frame: bool) {
-        self.commit_frame(mode, keep_touch_frame);
+    async fn flush(
+        &mut self,
+        mode: RefreshMode,
+        orientation: Option<DisplayOrientation>,
+        keep_touch_frame: bool,
+    ) {
+        self.commit_frame(mode, orientation, keep_touch_frame);
         Timer::after(Duration::from_millis(busy_ms(mode))).await;
     }
 
     async fn flush_with_light(
         &mut self,
         mode: RefreshMode,
+        orientation: Option<DisplayOrientation>,
         keep_touch_frame: bool,
         frontlight: &mut FrontlightHardwareTracker,
     ) {
-        self.commit_frame(mode, keep_touch_frame);
+        self.commit_frame(mode, orientation, keep_touch_frame);
         let mut wait = core::pin::pin!(Timer::after(Duration::from_millis(busy_ms(mode))));
         loop {
             let light = fw_common::wait_frontlight_pwm_change(
@@ -147,7 +166,7 @@ impl Screen {
         let mode = self.planner.mode_for_frame(request, false);
         if !self.unchanged(mode) {
             fw_common::invalidate_touch_frame();
-            self.flush(mode, false).await;
+            self.flush(mode, Some(request.orientation), false).await;
             if request.view == AppView::Reading {
                 self.planner.record_loading_plate(request, mode);
             } else {
@@ -559,10 +578,12 @@ async fn render(
             let keep_touch_frame = touch_frame_carried && light_repaint;
             if light_repaint {
                 screen
-                    .flush_with_light(mode, keep_touch_frame, frontlight)
+                    .flush_with_light(mode, Some(request.orientation), keep_touch_frame, frontlight)
                     .await;
             } else {
-                screen.flush(mode, keep_touch_frame).await;
+                screen
+                    .flush(mode, Some(request.orientation), keep_touch_frame)
+                    .await;
             }
             if shows_plate {
                 screen.planner.record_loading_plate(request, mode);
@@ -692,7 +713,7 @@ async fn sleep(
         None => views::render_sleep_blank(&mut screen.fb),
     }
     screen.panel.borrow_mut().asleep = true;
-    screen.flush(RefreshMode::Full, false).await;
+    screen.flush(RefreshMode::Full, None, false).await;
     screen.planner.record_sleep(true);
     screen.planner.hold_sleep_frame();
     true
