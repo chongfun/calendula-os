@@ -578,7 +578,12 @@ async fn render(
             let keep_touch_frame = touch_frame_carried && light_repaint;
             if light_repaint {
                 screen
-                    .flush_with_light(mode, Some(request.orientation), keep_touch_frame, frontlight)
+                    .flush_with_light(
+                        mode,
+                        Some(request.orientation),
+                        keep_touch_frame,
+                        frontlight,
+                    )
                     .await;
             } else {
                 screen
