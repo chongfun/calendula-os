@@ -755,6 +755,16 @@ pub static UPLOAD_FRONTLIGHT_SAVE_FAILED: portable_atomic::AtomicBool =
 /// sleep resets before anything reads it. Wireless Exit doesn't raise it —
 /// that path ends in a reset behind the UPLOAD_STOPPED handshake.
 pub static UPLOAD_INTERRUPTS: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// The answer to the firmware question on the Wireless screen. The book server
+/// takes it between requests, because it owns the way to the card's writer.
+pub static FIRMWARE_ANSWERS: Signal<CriticalSectionRawMutex, FirmwareAnswer> = Signal::new();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirmwareAnswer {
+    Install,
+    Discard,
+}
+
 /// Whether a StoreWifiCredentials write landed AND read back identically
 /// through the boot-time read path; the portal waits on this before it
 /// may show the success page.
@@ -931,8 +941,10 @@ pub async fn place_held_display_event() {
     DISPLAY_EVENTS.send(event).await;
     // Nothing awaits between the send completing and this, so the holder
     // cannot be observed empty with the event still unsent, or cleared for a
-    // send that a cancellation abandoned.
-    let _ = with_display_event_holder(DisplayEventHolder::placed);
+    // send that a cancellation abandoned. Clearing only `event` ensures a
+    // terminal acknowledgement arriving while a standalone prompt send was
+    // suspended is never cleared by mistake.
+    let _ = with_display_event_holder(|holder| holder.placed_event(event));
 }
 
 /// The waker of the task awaiting this, without yielding.

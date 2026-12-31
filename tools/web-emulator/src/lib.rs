@@ -639,7 +639,7 @@ impl WebEmulator {
             );
         }
 
-        let sync_start = self.state.sync_start_since(&previous);
+        let sync_start = self.state.sync_command_since(&previous);
         if sync_start.is_some()
             || (previous.sync_status == SyncStatus::ForgetPending
                 && self.state.sync_status == SyncStatus::NotConfigured
@@ -1494,6 +1494,9 @@ impl WebEmulator {
         self.present_seq = self.present_seq.wrapping_add(1);
         if !carried {
             self.frame_seq = self.frame_seq.wrapping_add(1);
+        }
+        if let Some(prompt_id) = request.firmware_prompt_id() {
+            self.state = self.state.apply_firmware_prompt_shown(prompt_id);
         }
     }
 
