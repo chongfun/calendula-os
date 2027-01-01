@@ -4,7 +4,7 @@
 
 ### SD session
 
-A short-lived board I/O operation that borrows the shared SPI bus, deselects the display, prepares the microSD card, opens the FAT root directory, runs one storage action, closes the session, and restores display-speed SPI before returning.
+A short-lived board I/O operation that borrows the shared SPI bus, deselects the display, prepares the microSD card, opens the FAT root directory, runs one storage action or a short run of them, closes the session, and restores display-speed SPI before returning.
 
 Use this term for the shared storage access module in firmware. Avoid re-describing the low-level SPI/card setup ritual at each catalog, cache, or progress-write caller.
 

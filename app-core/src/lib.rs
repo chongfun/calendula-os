@@ -6256,6 +6256,48 @@ impl ReaderState {
         self
     }
 
+    /// The layout a boot opens the restored book at, by the same rules the
+    /// app follows when it takes in `restored`. `None` for any other event.
+    pub fn layout_after_restore(
+        restored: &LibraryEvent,
+        font_pack_count: u8,
+    ) -> Option<(TypeSettings, bool)> {
+        let LibraryEvent::Restored {
+            reading_orientation,
+            refresh_policy,
+            font_size,
+            line_spacing,
+            font_weight,
+            font_family,
+            front_buttons,
+            alignment,
+            image_mode,
+            margins,
+            clock_format,
+            ..
+        } = *restored
+        else {
+            return None;
+        };
+        let mut state = Self::boot();
+        state.custom_font_available = font_pack_count > 0;
+        state.font_pack_count = font_pack_count;
+        state.adopt_saved_settings(
+            reading_orientation,
+            refresh_policy,
+            font_size,
+            line_spacing,
+            font_weight,
+            font_family,
+            front_buttons,
+            alignment,
+            image_mode,
+            margins,
+            clock_format,
+        );
+        Some((state.type_settings(), is_portrait(state.orientation)))
+    }
+
     /// Adopt the saved reading settings, skipping any that do not decode.
     #[allow(clippy::too_many_arguments)] // One per setting the record carries, decoded here and nowhere else.
     fn adopt_saved_settings(
@@ -16885,6 +16927,65 @@ mod tests {
         assert_eq!(
             planner.mode_for(state.render_request(RenderKind::Page)),
             RefreshMode::FastClean
+        );
+    }
+
+    /// The boot lays the page out before the app has seen the settings, so
+    /// both have to read the same record the same way.
+    #[test]
+    fn the_layout_after_a_restore_is_the_one_the_app_adopts() {
+        for count in [0u8, 1, 2] {
+            for (font_family, value) in [
+                (FontFamily::Literata as u8, 0),
+                (display::font::typeface_to_u8(FontFamily::Custom, 0), 1),
+                (display::font::typeface_to_u8(FontFamily::Custom, 1), 2),
+                (FontFamily::Literata as u8, u8::MAX),
+            ] {
+                let restored = LibraryEvent::Restored {
+                    book_id: ReaderSource::sd(1).book_id(),
+                    catalog_epoch: 0,
+                    chapter: 0,
+                    page: 0,
+                    page_count: 10,
+                    reading_orientation: value,
+                    refresh_policy: value,
+                    font_size: value,
+                    line_spacing: value,
+                    font_weight: value,
+                    font_family,
+                    front_buttons: value,
+                    alignment: value,
+                    image_mode: value,
+                    margins: value,
+                    clock_format: value,
+                };
+                let app = ReaderState::boot_into_reading()
+                    .apply_library_event(
+                        CTX,
+                        LibraryEvent::CustomFont {
+                            count,
+                            kept: 0,
+                            list: 1,
+                        },
+                    )
+                    .apply_library_event(CTX, restored);
+                assert_eq!(
+                    ReaderState::layout_after_restore(&restored, count),
+                    Some((app.type_settings(), is_portrait(app.orientation))),
+                    "count {count}, font_family {font_family}, value {value}"
+                );
+            }
+        }
+        assert_eq!(
+            ReaderState::layout_after_restore(
+                &LibraryEvent::CustomFont {
+                    count: 1,
+                    kept: 0,
+                    list: 1,
+                },
+                1,
+            ),
+            None
         );
     }
 

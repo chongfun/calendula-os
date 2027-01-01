@@ -9,14 +9,13 @@
 //! Plain text on purpose: the reader is a person with the card in a laptop,
 //! not a tool.
 
-use crate::display_flush::{self, Epd};
+use crate::display_flush;
 use crate::epd_probe::ProbeDiag;
 use crate::library_sd::{open_or_make_dir, CATALOG_ROOT_DIR};
-use crate::sd_session;
+use crate::sd_session::SdRoot;
 use core::fmt::Write as _;
 use display::epd::probe::MTP_BYTES;
 use embedded_sdmmc::Mode;
-use esp_hal::gpio::Output;
 
 const REPORT_FILE: &str = "PROBE.TXT";
 
@@ -25,24 +24,24 @@ const REPORT_FILE: &str = "PROBE.TXT";
 /// to spare. Overflow truncates rather than failing (see `render`).
 const REPORT_BYTES: usize = 640;
 
-/// Write `READER/PROBE.TXT` from this boot's probe.
+/// Write `READER/PROBE.TXT` from this boot's probe, in the caller's session.
 ///
 /// Best effort: the report is diagnostics, so a card that is absent, full, or
 /// read-only costs a log line and nothing else.
-pub(crate) fn write(epd: &mut Epd, sd_cs: &mut Output<'static>, diag: &ProbeDiag) {
+#[inline(never)]
+pub(crate) fn write(root: &SdRoot, diag: &ProbeDiag) {
     let mut text = heapless::String::<REPORT_BYTES>::new();
     render(&mut text, diag);
-    let written = sd_session::with_root(epd, sd_cs, |root| {
+    let written = (|| {
         let dir = open_or_make_dir(root, CATALOG_ROOT_DIR)?;
         let file = dir
             .open_file_in_dir(REPORT_FILE, Mode::ReadWriteCreateOrTruncate)
             .map_err(|_| ())?;
         file.write(text.as_bytes()).map_err(|_| ())
-    });
+    })();
     match written {
-        Ok(Ok(())) => esp_println::println!("probe: wrote {}/{}", CATALOG_ROOT_DIR, REPORT_FILE),
-        Ok(Err(())) => esp_println::println!("probe: report write failed"),
-        Err(error) => esp_println::println!("probe: report skipped: {:?}", error),
+        Ok(()) => esp_println::println!("probe: wrote {}/{}", CATALOG_ROOT_DIR, REPORT_FILE),
+        Err(()) => esp_println::println!("probe: report write failed"),
     }
 }
 
