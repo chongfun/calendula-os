@@ -33,7 +33,6 @@ mod board;
 mod display_flush;
 #[cfg(feature = "x4-pro")]
 mod epd_probe;
-#[cfg(feature = "x4-pro")]
 mod font_guard;
 #[cfg(feature = "font-selftest")]
 mod font_selftest;

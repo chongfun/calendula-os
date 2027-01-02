@@ -3249,20 +3249,22 @@ cleans as the frame after a picture page does.
 ### Gray faces
 
 `display::gray` holds black, gray and white shapes of the same reading faces for
-the X4 Pro. They are auto-hinted, and they keep the 1-bit faces' advances,
-kerning and line heights, so gray text paginates the same and shares its caches.
-Hinting moves the ink off the outline, so each glyph also stores how far, and
-`EvenSpacing` uses that to round letters to whole pixels without uneven gaps.
+the X4 Pro and the Sticky. They are auto-hinted, and they keep the 1-bit faces'
+advances, kerning and line heights, so gray text paginates the same and shares
+its caches. Hinting moves the ink off the outline, so each glyph also stores how
+far, and `EvenSpacing` uses that to round letters to whole pixels without uneven
+gaps.
 
 `tools/generate_gray.py` writes one file per face to `display/src/gray/`. It uses
 the FreeType inside `freetype-py`, pinned to `2.13.2`, because Pillow cannot
 ask for the auto-hinter. `display/tests/gray_tables.rs` pins the result.
 
-On an X4 Pro with PSRAM and a UC8279 panel, reading text is drawn in these
-shapes. Each frame there carries a second plane for its gray pixels
-(`display/src/fb/gray_layer.rs`), and drawing white erases gray, so a sheet over
-a page covers it. TTF and OTF fonts from the card are drawn in gray too. Menus,
-pictures, the page footer and font packs stay 1-bit.
+On an X4 Pro with a UC8279 panel, and on a Sticky with an SSD1677, reading text
+is drawn in these shapes. Both need their PSRAM for it. Each frame there carries
+a second plane for its gray pixels (`display/src/fb/gray_layer.rs`), and drawing
+white erases gray, so a sheet over a page covers it. TTF and OTF fonts from the
+card are drawn in gray too. Menus, pictures, the page footer and font packs stay
+1-bit.
 Without PSRAM or with another panel, no plane is attached and text is 1-bit.
 
 `fw_s3::display_flush` picks the refresh from what the two frames hold:
@@ -3288,7 +3290,7 @@ turn, and the normal turn showed no ghost of the picture on the X4 Pro.
 `outline-font` draws letters from a TTF or OTF file in the same three tones and
 the same packed format as the gray faces. `storage::outline_fonts` finds the
 files on the card and loads them, on boards with PSRAM (#538). Font packs stay
-1-bit.
+1-bit. The library behind it takes about 440 KB of the Sticky's 6 MB app slot.
 
 - The outlines and the auto-hinter come from `skrifa`. The crate's own rasterizer
   counts coverage in whole numbers as FreeType does, because hinted stems often
