@@ -474,7 +474,7 @@ fn render_request_inner(
         #[cfg(feature = "touch-ui")]
         clock: request.clock,
         #[cfg(feature = "touch-ui")]
-        clock_draft: request.clock_draft.minute_of_day(),
+        settings_screen: request.settings_screen.screen(),
         #[cfg(feature = "touch-ui")]
         clock_format: request.clock_format,
     };

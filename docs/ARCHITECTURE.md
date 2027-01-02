@@ -1567,8 +1567,42 @@ the latest reading in with `ReaderState::with_clock` before each input, and
 `send_render` stamps the request with the reading at that moment.
 `app_core::touch_clock_set` names the one input that sets the clock, and the
 app task passes its time to `fw_common::request_wall_clock_set`. A frame
-carries the draft as `ClockDraft`, two bytes, which keeps `RenderRequest` at
-128 bytes under `touch-ui`.
+carries the draft in `PackedSettingsScreen`, two bytes that say which screen
+Settings shows, which keeps `RenderRequest` at 128 bytes under `touch-ui`.
+
+Auto warmth (`app_core::auto_warmth`) makes the light warmer in the evening.
+On a board with a light and a clock the Warmth row has an `Auto` button,
+filled while the schedule is on. It opens the Auto warmth screen
+(`ReaderState::auto_warmth_open`), which replaces the Settings list as the Set
+clock screen does. Its settings are on or off, the hour the light starts to
+warm (16:00 to 23:00), the hour it is warmest (1 to 4 hours later) and that
+warmth. `AutoWarmth` packs them into one byte. Between the two hours the light
+goes through the `FRONTLIGHT_WARMTHS` levels above the daytime warmth, evenly
+spaced, and it goes back at `AUTO_WARMTH_MORNING_HOUR` (7:00). While the clock
+has no time the schedule does nothing, and the screen says so.
+
+`ReaderState::frontlight_warmth` is the light's own warmth, and
+`ReaderState::day_warmth` the one the reader set by day. Only the second is
+saved (`ReaderState::saved_light`). `with_clock` moves the first to the
+schedule's step for the time. By day, a change by hand sets both. In the
+evening it changes the light until the next step (`warmth_held_step`) and is
+not saved, so a wake goes back to the schedule. A change to the schedule
+applies at once.
+
+While the schedule is on and no slide is in progress, the app task waits on
+`wait_wall_clock_tick`, which fires when the clock's reading changes. A step
+publishes the PWM value and writes nothing to the card. It repaints only a
+screen that shows the warmth (`ReaderState::touch_screen_shows_warmth`). On a
+wake, `FrontlightRestored` brings the saved light in and the app reads the
+clock first, so the light comes on at the scheduled warmth. A change the
+reader makes before that event arrives goes on top of it
+(`with_late_saved_light`) and is saved again with the schedule.
+
+`SavedLight` holds the brightness, the daytime warmth and the schedule, on
+`StorageCommand::StoreFrontlight`, `LibraryEvent::FrontlightRestored` and the
+value the upload teardown saves. On the card the schedule is byte 7 of
+`FrontlightRecord`, which older firmware wrote as zero and does not read. Zero
+is off, so the record keeps its version and its length.
 
 `fw_common::clock` is the cell between the two tasks. The X4 Pro input task
 owns the BM8563 because it owns I2C0. Each poll `InputRuntime::poll_clock`
@@ -1588,7 +1622,7 @@ The desktop emulator takes a scenario-wide `clock = "9:41"` or `"unset"` and
 has no clock without it; its window gives a touch board a clock with no time
 set, at start and on a switch to that board. A scenario's
 `clock_format = "12-hour"` starts it with that format saved, and `[expect]`
-can check `clock_format`. The web emulator starts a touch board at the
+can check `clock_format` and `frontlight_warmth`. The web emulator starts a touch board at the
 visitor's local time (`x4_set_clock`) and keeps the format in its snapshot.
 
 The desktop emulator has no card, so a scenario stands in for the cover file:

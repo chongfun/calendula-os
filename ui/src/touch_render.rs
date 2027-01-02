@@ -20,9 +20,9 @@ use crate::{
 };
 use app_core::touch::{HitMap, HitTarget, SwipePolicy, TouchModal, UiAction};
 use app_core::{
-    AppView, ClockField, ClockFormat, DisplayOrientation, ReadingOverlay, RenderRequest,
-    ReturnOrigin, SettingKey, SettingValue, TouchHomeContinue, FRONTLIGHT_LEVELS,
-    FRONTLIGHT_WARMTHS, LIBRARY_ACTIONS,
+    AppView, AutoWarmth, AutoWarmthField, ClockField, ClockFormat, DisplayOrientation,
+    ReadingOverlay, RenderRequest, ReturnOrigin, SettingKey, SettingValue, SettingsScreen,
+    TouchHomeContinue, FRONTLIGHT_LEVELS, FRONTLIGHT_WARMTHS, LIBRARY_ACTIONS,
 };
 use display::fb::{FbFrame, Framebuffer};
 use display::font::{
@@ -1890,6 +1890,20 @@ struct SettingsRowMetrics {
 }
 
 impl SettingsRowMetrics {
+    fn control_width(layout: TouchLayout) -> i16 {
+        (layout.content_width() - 144).min(344)
+    }
+
+    /// Where the control of the row at `index` sits, at the right edge.
+    fn control_rect(self, layout: TouchLayout, index: usize, width: i16) -> Rect {
+        Rect::new(
+            (layout.content_right - width) as u16,
+            (self.first_top + index as i16 * self.step + self.control_top) as u16,
+            width as u16,
+            ROW_H as u16,
+        )
+    }
+
     const fn for_list(portrait: bool, total_rows: usize) -> Self {
         let dense = total_rows > app_core::TOUCH_SETTINGS_ROOMY_ROWS;
         match (portrait, dense) {
@@ -1931,9 +1945,16 @@ fn render_settings(
     layout: TouchLayout,
     hit_map: &mut Option<&mut HitMap>,
 ) {
-    if let Some(draft) = shell.clock_draft {
-        render_clock_set(fb, shell, layout, draft, hit_map);
-        return;
+    match shell.settings_screen {
+        SettingsScreen::SetClock(draft) => {
+            render_clock_set(fb, shell, layout, draft, hit_map);
+            return;
+        }
+        SettingsScreen::AutoWarmth(settings) => {
+            render_auto_warmth(fb, shell, layout, settings, hit_map);
+            return;
+        }
+        SettingsScreen::List(_) => {}
     }
     let total_rows = app_core::touch_settings_row_count(shell.frontlight_available, shell.clock);
     let visible_rows = app_core::touch_settings_visible_rows(layout.portrait, total_rows);
@@ -1980,14 +2001,15 @@ fn render_settings(
         }
         let ctrl_w = match key {
             Some(SettingKey::RefreshPolicy) => (layout.content_width() - 96).min(436),
-            _ => (layout.content_width() - 144).min(344),
+            // The Auto button stands beside the stepper where there is room,
+            // and takes some of the stepper's width where there is not.
+            Some(SettingKey::FrontlightWarmth) if shell.clock.available() => {
+                let stepper = SettingsRowMetrics::control_width(layout);
+                (layout.content_width() - 144).min(stepper + AUTO_BUTTON_W + AUTO_BUTTON_GAP)
+            }
+            _ => SettingsRowMetrics::control_width(layout),
         };
-        let ctrl_rect = Rect::new(
-            (layout.content_right - ctrl_w) as u16,
-            (row_top + rows.control_top) as u16,
-            ctrl_w as u16,
-            ROW_H as u16,
-        );
+        let ctrl_rect = rows.control_rect(layout, visible_idx, ctrl_w);
         match key {
             Some(key) => draw_setting_control(fb, shell, key, ctrl_rect, hit_map),
             None => {
@@ -2274,6 +2296,149 @@ fn render_clock_set(
     );
 }
 
+/// The button on the Warmth row that opens the Auto warmth screen.
+const AUTO_BUTTON_W: i16 = 64;
+const AUTO_BUTTON_GAP: i16 = 8;
+
+/// The rows of the Auto warmth screen under its On and Off choice.
+const AUTO_WARMTH_ROWS: [(&str, AutoWarmthField); 3] = [
+    ("Starts at", AutoWarmthField::Start),
+    ("Warmest by", AutoWarmthField::Peak),
+    ("Up to", AutoWarmthField::Warmest),
+];
+
+/// The Auto warmth screen, drawn in place of the Settings list. Each choice
+/// holds as soon as it is tapped, and the footer goes back to the list.
+fn render_auto_warmth(
+    fb: &mut Framebuffer,
+    shell: &UiShell<'_>,
+    layout: TouchLayout,
+    settings: AutoWarmth,
+    hit_map: &mut Option<&mut HitMap>,
+) {
+    let row_count = 1 + AUTO_WARMTH_ROWS.len();
+    let rows = SettingsRowMetrics::for_list(layout.portrait, row_count);
+    let ctrl_w = SettingsRowMetrics::control_width(layout);
+    let labels = core::iter::once("Schedule").chain(AUTO_WARMTH_ROWS.map(|(label, _)| label));
+    for (index, label) in labels.enumerate() {
+        let row_top = rows.first_top + index as i16 * rows.step;
+        draw_text(
+            fb,
+            literata(FontStyle::Regular),
+            label,
+            layout.content_x,
+            row_top + rows.label_baseline,
+            false,
+        );
+        if layout.portrait && index + 1 < row_count {
+            hline(
+                fb,
+                layout.content_x,
+                row_top + rows.rule,
+                layout.content_width(),
+            );
+        }
+    }
+
+    let switch = rows.control_rect(layout, 0, ctrl_w);
+    let gap = 8;
+    let half = (switch.w - gap) / 2;
+    for (index, (label, on)) in [("Off", false), ("On", true)].into_iter().enumerate() {
+        let x = switch.x + index as u16 * (half + gap);
+        let rect = Rect::new(x, switch.y, half, switch.h);
+        let chosen = settings.is_on() == on;
+        draw_box_button(
+            fb,
+            rect,
+            literata_small(FontStyle::Regular),
+            label,
+            chosen,
+            false,
+        );
+        if !chosen {
+            push_target(
+                hit_map,
+                HitTarget::tap_only(rect, UiAction::SetAutoWarmth(on)),
+            );
+        }
+    }
+
+    for (index, (_, field)) in AUTO_WARMTH_ROWS.into_iter().enumerate() {
+        let mut buf = [0u8; 8];
+        let on_the_hour = |hour: u8| u16::from(hour) * 60;
+        let value = match field {
+            AutoWarmthField::Start => format_clock(
+                on_the_hour(settings.start_hour()),
+                shell.clock_format,
+                &mut buf,
+            ),
+            AutoWarmthField::Peak => format_clock(
+                on_the_hour(settings.peak_hour()),
+                shell.clock_format,
+                &mut buf,
+            ),
+            AutoWarmthField::Warmest => frontlight_warmth_label(settings.warmest(), &mut buf),
+        };
+        draw_stepper(
+            fb,
+            rows.control_rect(layout, index + 1, ctrl_w),
+            value,
+            StepperEnds::auto_warmth(settings, field),
+            hit_map,
+        );
+    }
+
+    let mut morning = [0u8; 64];
+    let mut cursor = 0;
+    push_str(&mut morning, &mut cursor, "At ");
+    let mut hour = [0u8; 8];
+    push_str(
+        &mut morning,
+        &mut cursor,
+        format_clock(
+            u16::from(app_core::AUTO_WARMTH_MORNING_HOUR) * 60,
+            shell.clock_format,
+            &mut hour,
+        ),
+    );
+    push_str(
+        &mut morning,
+        &mut cursor,
+        " it goes back to your daytime warmth.",
+    );
+    let notes = if shell.clock.minute_of_day().is_some() {
+        [
+            "The light warms in steps between these hours.",
+            text_in(&morning, cursor),
+        ]
+    } else {
+        [
+            "The clock is not set, so this does nothing yet.",
+            "Set the clock at the end of Settings.",
+        ]
+    };
+    let notes_top = rows.first_top + row_count as i16 * rows.step;
+    for (line, note) in notes.into_iter().enumerate() {
+        draw_text_centered(
+            fb,
+            literata_small(FontStyle::Italic),
+            note,
+            layout.heading_cx,
+            notes_top + 36 + line as i16 * 32,
+        );
+    }
+
+    draw_list_navigation(
+        fb,
+        layout,
+        "Auto warmth",
+        shell.battery_percent,
+        ("settings", UiAction::Back),
+        None,
+        hit_map,
+    );
+}
+
 const fn setting_row_label(key: SettingKey) -> &'static str {
     match key {
         SettingKey::FontFamily => "Typeface",
@@ -2408,6 +2573,23 @@ fn draw_setting_control(
             );
         }
         SettingKey::FrontlightWarmth => {
+            // The schedule needs a clock, so a board without one has no way
+            // in to its screen. The button is filled while the schedule is on.
+            let rect = if shell.clock.available() {
+                let auto_on =
+                    matches!(shell.settings_screen, SettingsScreen::List(auto) if auto.is_on());
+                let button = Rect::new(rect.x, rect.y, AUTO_BUTTON_W as u16, rect.h);
+                let small = literata_small(FontStyle::Regular);
+                draw_box_button(fb, button, small, "Auto", auto_on, false);
+                push_target(
+                    hit_map,
+                    HitTarget::tap_only(button, UiAction::OpenAutoWarmth),
+                );
+                let taken = button.w + AUTO_BUTTON_GAP as u16;
+                Rect::new(rect.x + taken, rect.y, rect.w - taken, rect.h)
+            } else {
+                rect
+            };
             let mut buf = [0u8; 8];
             let (prev, next) = u8_step_neighbors(shell.frontlight_warmth, &FRONTLIGHT_WARMTHS);
             draw_stepper(
@@ -2862,6 +3044,21 @@ impl StepperEnds {
             } else {
                 None
             },
+            prev_glyph: "\u{2013}",
+            next_glyph: "+",
+        }
+    }
+
+    /// Minus and plus for an hour or the level on the Auto warmth screen.
+    fn auto_warmth(settings: AutoWarmth, field: AutoWarmthField) -> Self {
+        let step = |up| {
+            settings
+                .stepped(field, up)
+                .map(|_| UiAction::StepAutoWarmth { field, up })
+        };
+        Self {
+            prev: step(false),
+            next: step(true),
             prev_glyph: "\u{2013}",
             next_glyph: "+",
         }
@@ -4758,7 +4955,7 @@ mod tests {
             touch_library_in_folder: false,
             touch_viewport_start: 0,
             clock: WallClock::ABSENT,
-            clock_draft: None,
+            settings_screen: SettingsScreen::LIST,
             clock_format: ClockFormat::TwentyFourHour,
             key_sheet: true,
         }
@@ -4962,6 +5159,89 @@ mod tests {
         }
     }
 
+    /// Auto warmth needs a light and a clock. Its button stands on the Warmth
+    /// row, and its screen has one target for each way a setting can move.
+    #[test]
+    fn auto_warmth_has_a_button_on_the_warmth_row_and_a_screen_of_its_own() {
+        let mut fb = Framebuffer::new();
+        let mut map = HitMap::EMPTY;
+        let bounds = |map: &HitMap, action: UiAction| {
+            let found: Vec<Rect> = map
+                .targets()
+                .iter()
+                .filter(|t| t.tap == Some(action))
+                .map(|t| t.bounds)
+                .collect();
+            assert!(found.len() <= 1, "{action:?} has one target");
+            found.first().copied()
+        };
+        let warmer = UiAction::StepFrontlight {
+            warmth: true,
+            up: true,
+        };
+        for orientation in ALL_ORIENTATIONS {
+            fb.set_frame(frame_for(orientation));
+            let layout = TouchLayout::for_orientation(orientation);
+            let mut shell = base_touch_shell(orientation);
+            shell.view = UiView::Settings;
+            shell.frontlight_available = true;
+            if !layout.portrait {
+                shell.touch_viewport_start = 6;
+            }
+            crate::render::render_shell_with_hit_map(&mut fb, &shell, &mut map);
+            assert!(bounds(&map, warmer).is_some());
+            assert_eq!(bounds(&map, UiAction::OpenAutoWarmth), None);
+
+            shell.clock = WallClock::at(20 * 60);
+            crate::render::render_shell_with_hit_map(&mut fb, &shell, &mut map);
+            assert_map_invariants(&map, "settings with Auto warmth");
+            let button = bounds(&map, UiAction::OpenAutoWarmth).unwrap();
+            assert_eq!(button.y, bounds(&map, warmer).unwrap().y);
+            let off_ink = ink_in(&fb, button);
+            let schedule = AutoWarmth::OFF.with_on(true);
+            shell.settings_screen = SettingsScreen::List(schedule);
+            crate::render::render_shell_with_hit_map(&mut fb, &shell, &mut map);
+            assert!(ink_in(&fb, button) > off_ink * 2, "on fills the button");
+
+            let step = |field, up| UiAction::StepAutoWarmth { field, up };
+            let fields = [
+                AutoWarmthField::Start,
+                AutoWarmthField::Peak,
+                AutoWarmthField::Warmest,
+            ];
+            for clock in [WallClock::at(20 * 60), WallClock::UNSET] {
+                for format in [ClockFormat::TwentyFourHour, ClockFormat::TwelveHour] {
+                    shell.clock = clock;
+                    shell.clock_format = format;
+                    shell.settings_screen = SettingsScreen::AutoWarmth(schedule);
+                    crate::render::render_shell_with_hit_map(&mut fb, &shell, &mut map);
+                    assert_map_invariants(&map, "auto warmth");
+                    assert!(bounds(&map, UiAction::SetAutoWarmth(false)).is_some());
+                    assert_eq!(bounds(&map, UiAction::SetAutoWarmth(true)), None);
+                    assert!(bounds(&map, UiAction::Back).is_some());
+                    for field in fields {
+                        let minus = bounds(&map, step(field, false)).unwrap();
+                        let plus = bounds(&map, step(field, true)).unwrap();
+                        assert_eq!(minus.y, plus.y);
+                        // The label ends before the control begins.
+                        let gap = Rect::new(minus.x - 12, minus.y, 10, minus.h);
+                        assert_eq!(ink_in(&fb, gap), 0, "{orientation:?} {field:?}");
+                    }
+                }
+            }
+
+            // A setting at the end of its range offers only the way back.
+            let mut latest = schedule;
+            while let Some(next) = latest.stepped(AutoWarmthField::Warmest, true) {
+                latest = next;
+            }
+            shell.settings_screen = SettingsScreen::AutoWarmth(latest);
+            crate::render::render_shell_with_hit_map(&mut fb, &shell, &mut map);
+            assert_eq!(bounds(&map, step(AutoWarmthField::Warmest, true)), None);
+            assert!(bounds(&map, step(AutoWarmthField::Warmest, false)).is_some());
+        }
+    }
+
     /// A board with a clock gets one more Settings row. The rows close up to
     /// hold it, so portrait stays one page and every target keeps its size.
     #[test]
@@ -5057,7 +5337,7 @@ mod tests {
             shell.view = UiView::Settings;
             shell.frontlight_available = true;
             shell.clock = WallClock::UNSET;
-            shell.clock_draft = Some(app_core::CLOCK_DRAFT_START);
+            shell.settings_screen = SettingsScreen::SetClock(app_core::CLOCK_DRAFT_START);
             crate::render::render_shell_with_hit_map(&mut fb, &shell, &mut map);
             assert_map_invariants(&map, "set clock");
 
@@ -5116,7 +5396,7 @@ mod tests {
                 minus(ClockField::Hour).y - plus(ClockField::Hour).y - plus(ClockField::Hour).h,
             );
             let noon_ink = ink_in(&fb, digits);
-            shell.clock_draft = Some(11 * 60 + 11);
+            shell.settings_screen = SettingsScreen::SetClock(11 * 60 + 11);
             crate::render::render_shell_with_hit_map(&mut fb, &shell, &mut map);
             assert_eq!(map, before);
             assert_ne!(ink_in(&fb, digits), noon_ink);
@@ -5155,7 +5435,7 @@ mod tests {
             // 11:11 in the morning and at night differ only in AM and PM.
             let before = map;
             let morning_ink = ink_in(&fb, digits);
-            shell.clock_draft = Some(23 * 60 + 11);
+            shell.settings_screen = SettingsScreen::SetClock(23 * 60 + 11);
             crate::render::render_shell_with_hit_map(&mut fb, &shell, &mut map);
             assert_eq!(map, before);
             assert_ne!(ink_in(&fb, digits), morning_ink);

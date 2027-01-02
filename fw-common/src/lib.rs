@@ -75,6 +75,8 @@ extern crate std;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "touch-ui")]
+    use crate::channels::saved_light;
     use core::{
         future::Future,
         pin::pin,
@@ -151,10 +153,11 @@ mod tests {
         // metadata must not release the initial paint while Home is a
         // boot-time placeholder.
         LIBRARY_EVENTS
-            .try_send(LibraryEvent::FrontlightRestored {
+            .try_send(LibraryEvent::FrontlightRestored(SavedLight {
                 brightness: 30,
                 warmth: 50,
-            })
+                auto_warmth: AutoWarmth::OFF,
+            }))
             .unwrap();
         assert!(matches!(wake_task.as_mut().poll(&mut cx), Poll::Pending));
         assert!(DISPLAY_COMMANDS.try_receive().is_err());
@@ -797,6 +800,190 @@ mod tests {
     }
 
     #[cfg(feature = "touch-ui")]
+    #[test]
+    fn auto_warmth_follows_the_clock_without_a_save_or_a_refresh() {
+        use app_core::touch::{HitMap, TouchModal, UiAction};
+        use app_core::{UiInputModel, WallClock};
+
+        let _global_guard = channels::test_global_lock();
+        let mut cx = Context::from_waker(Waker::noop());
+        drain_all_fw_common_channels();
+        clock::reset_wall_clock_for_test();
+        let at = |hour: u16, minute: u16| WallClock::at(hour * 60 + minute);
+        let light = || {
+            let pwm = latest_frontlight_pwm();
+            (pwm.brightness, pwm.warmth)
+        };
+        let settle = || {
+            DISPLAY_EVENTS
+                .try_send(DisplayEvent::Settled {
+                    chapter_cursor: None,
+                    firmware_prompt: None,
+                })
+                .unwrap();
+        };
+        let saved = SavedLight {
+            brightness: 50,
+            warmth: 0,
+            auto_warmth: AutoWarmth::OFF.with_on(true),
+        };
+
+        publish_wall_clock_reading(at(19, 0));
+        let mut task = pin!(app::run_with_input_model(
+            None,
+            true,
+            false,
+            UiInputModel::TouchFirst
+        ));
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+        INPUT_EVENTS
+            .try_send(InputEvent::Sample {
+                button: None,
+                battery_percent: 80,
+            })
+            .unwrap();
+        LIBRARY_EVENTS
+            .try_send(LibraryEvent::FrontlightRestored(saved))
+            .unwrap();
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+        // The light comes on at the evening's warmth, in one change.
+        assert_eq!(light(), (50, 25));
+        assert_eq!(latest_frontlight_pwm().generation, 1);
+        LIBRARY_EVENTS
+            .try_send(LibraryEvent::Scanned {
+                count: 0,
+                catalog_epoch: 1,
+            })
+            .unwrap();
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+        let DisplayCommand::Render(home) = DISPLAY_COMMANDS.try_receive().unwrap() else {
+            panic!("Home render expected");
+        };
+        assert_eq!(home.view, AppView::Home);
+        let mut map = HitMap::EMPTY;
+        map.reset(
+            DisplayOrientation::PortraitButtonsLeft,
+            AppView::Home,
+            TouchModal::None,
+        );
+        publish_touch_frame(&map);
+        settle();
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+        while STORAGE_COMMANDS.try_receive().is_ok() {}
+
+        // A minute inside a step changes nothing. The next step changes the
+        // light alone.
+        publish_wall_clock_reading(at(20, 29));
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(latest_frontlight_pwm().generation, 1);
+        publish_wall_clock_reading(at(20, 30));
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(light(), (50, 50));
+        assert!(DISPLAY_COMMANDS.try_receive().is_err());
+        assert!(STORAGE_COMMANDS.try_receive().is_err());
+        assert_eq!(latest_frontlight_change(), None);
+
+        // A clock that lost its time gives the daytime warmth back.
+        publish_wall_clock_reading(WallClock::UNSET);
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(light(), (50, 0));
+        publish_wall_clock_reading(at(22, 0));
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(light(), (50, 75));
+
+        // Turning it off from its screen saves the setting, and the daytime
+        // warmth with it.
+        for action in [
+            UiAction::OpenView(AppView::Settings),
+            UiAction::OpenAutoWarmth,
+            UiAction::SetAutoWarmth(false),
+        ] {
+            INPUT_EVENTS
+                .try_send(InputEvent::Touch {
+                    action,
+                    frame_epoch: published_touch_frame_meta().epoch,
+                })
+                .unwrap();
+            assert!(task.as_mut().poll(&mut cx).is_pending());
+            assert!(matches!(
+                DISPLAY_COMMANDS.try_receive(),
+                Ok(DisplayCommand::Render(_))
+            ));
+            map.reset(
+                DisplayOrientation::PortraitButtonsLeft,
+                AppView::Settings,
+                TouchModal::None,
+            );
+            publish_touch_frame(&map);
+            settle();
+            assert!(task.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(light(), (50, 0));
+        let off = SavedLight {
+            auto_warmth: AutoWarmth::OFF,
+            ..saved
+        };
+        assert_eq!(
+            STORAGE_COMMANDS.try_receive(),
+            Ok(StorageCommand::StoreFrontlight(off))
+        );
+        assert!(STORAGE_COMMANDS.try_receive().is_err());
+        clock::reset_wall_clock_for_test();
+        drain_all_fw_common_channels();
+    }
+
+    /// The Auto warmth settings are not loaded yet when a reader turns the
+    /// light on in the first moments of a wake. That save must not lose them.
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn a_light_change_before_the_restore_keeps_the_auto_warmth_settings() {
+        use app_core::{UiInputModel, WallClock};
+
+        let _global_guard = channels::test_global_lock();
+        let mut cx = Context::from_waker(Waker::noop());
+        drain_all_fw_common_channels();
+        clock::reset_wall_clock_for_test();
+        publish_wall_clock_reading(WallClock::at(22 * 60));
+        let mut task = pin!(app::run_with_input_model(
+            None,
+            true,
+            false,
+            UiInputModel::TouchFirst
+        ));
+        INPUT_EVENTS
+            .try_send(InputEvent::ToggleFrontlight {
+                battery_percent: 80,
+            })
+            .unwrap();
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+        let by_hand = latest_frontlight_pwm().brightness;
+        assert_ne!(by_hand, 0);
+        let saved = SavedLight {
+            brightness: 0,
+            warmth: 10,
+            auto_warmth: AutoWarmth::OFF.with_on(true),
+        };
+        LIBRARY_EVENTS
+            .try_send(LibraryEvent::FrontlightRestored(saved))
+            .unwrap();
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+        let pwm = latest_frontlight_pwm();
+        assert_eq!((pwm.brightness, pwm.warmth), (by_hand, 75));
+        let merged = SavedLight {
+            brightness: by_hand,
+            ..saved
+        };
+        assert_eq!(latest_frontlight_change(), Some(merged));
+        let mut last = None;
+        while let Ok(command) = STORAGE_COMMANDS.try_receive() {
+            last = Some(command);
+        }
+        assert_eq!(last, Some(StorageCommand::StoreFrontlight(merged)));
+        clock::reset_wall_clock_for_test();
+        drain_all_fw_common_channels();
+    }
+
+    #[cfg(feature = "touch-ui")]
     fn drain_all_fw_common_channels() {
         while INPUT_EVENTS.try_receive().is_ok() {}
         while DISPLAY_COMMANDS.try_receive().is_ok() {}
@@ -881,10 +1068,11 @@ mod tests {
 
         // Late FrontlightRestored before any light change updates initial live PWM.
         LIBRARY_EVENTS
-            .try_send(LibraryEvent::FrontlightRestored {
+            .try_send(LibraryEvent::FrontlightRestored(SavedLight {
                 brightness: 25,
                 warmth: 50,
-            })
+                auto_warmth: AutoWarmth::OFF,
+            }))
             .unwrap();
         assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
         let pwm = latest_frontlight_pwm();
@@ -919,7 +1107,7 @@ mod tests {
         // 1. Saturated DISPLAY_COMMANDS & STORAGE_COMMANDS:
         //    Start -> Update -> Update -> End(Released) before app drains ->
         //    live PWM updates immediately, 0 intermediate repaints/progress/settings saves,
-        //    finalized once (StoreFrontlight { 75, 50 }).
+        //    finalized once (StoreFrontlight of 75, 50).
         for _ in 0..DISPLAY_COMMANDS.capacity() {
             DISPLAY_COMMANDS
                 .try_send(DisplayCommand::SetFrontlight {
@@ -976,15 +1164,15 @@ mod tests {
         assert!(!edge_slide_mailbox_pending());
         let pwm = latest_frontlight_pwm();
         assert_eq!((pwm.brightness, pwm.warmth), (75, 50));
-        assert_eq!(latest_frontlight_change(), Some((75, 50)));
-        // Free storage queue placeholders -> exactly 1 StoreFrontlight { 75, 50 } lands; zero Progress/Settings.
+        assert_eq!(latest_frontlight_change(), Some(saved_light(75, 50)));
+        // Free storage queue placeholders -> exactly one StoreFrontlight of (75, 50) lands; zero Progress/Settings.
         while STORAGE_COMMANDS.try_receive().is_ok() {}
         assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
         let mut store_frontlight_count = 0usize;
         while let Ok(cmd) = STORAGE_COMMANDS.try_receive() {
             match cmd {
-                StorageCommand::StoreFrontlight { brightness, warmth } => {
-                    assert_eq!((brightness, warmth), (75, 50));
+                StorageCommand::StoreFrontlight(light) => {
+                    assert_eq!(light, saved_light(75, 50));
                     store_frontlight_count += 1;
                 }
                 other => panic!("unexpected storage command during edge slide: {other:?}"),
@@ -1053,10 +1241,11 @@ mod tests {
 
         // Late FrontlightRestored during an active slide must NOT clobber state.
         LIBRARY_EVENTS
-            .try_send(LibraryEvent::FrontlightRestored {
+            .try_send(LibraryEvent::FrontlightRestored(SavedLight {
                 brightness: 10,
                 warmth: 0,
-            })
+                auto_warmth: AutoWarmth::OFF,
+            }))
             .unwrap();
         assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
         assert_eq!(
@@ -1077,7 +1266,7 @@ mod tests {
             .unwrap();
         assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
         // Finalized ahead of Power, parked in ParkedStorage, SleepGate holds SleepNow.
-        assert_eq!(latest_frontlight_change(), Some((75, 75)));
+        assert_eq!(latest_frontlight_change(), Some(saved_light(75, 75)));
         while let Ok(pev) = POWER_EVENTS.try_receive() {
             assert!(
                 !matches!(pev, PowerEvent::SleepNow { .. }),
@@ -1088,10 +1277,11 @@ mod tests {
         assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
         assert_eq!(
             STORAGE_COMMANDS.try_receive(),
-            Ok(StorageCommand::StoreFrontlight {
+            Ok(StorageCommand::StoreFrontlight(SavedLight {
                 brightness: 75,
                 warmth: 75,
-            })
+                auto_warmth: AutoWarmth::OFF
+            }))
         );
         let mut saw_sleep_now = false;
         while let Ok(pev) = POWER_EVENTS.try_receive() {
@@ -1164,7 +1354,7 @@ mod tests {
             ),
             (0, 75)
         );
-        assert_eq!(latest_frontlight_change(), Some((0, 75)));
+        assert_eq!(latest_frontlight_change(), Some(saved_light(0, 75)));
         while INPUT_EVENTS.try_receive().is_ok() {}
         while STORAGE_COMMANDS.try_receive().is_ok() {}
         // Second ToggleFrontlight restores remembered brightness = 25 (from finalized c5)!
@@ -1215,7 +1405,7 @@ mod tests {
             ),
             (10, 75)
         );
-        assert_eq!(latest_frontlight_change(), Some((10, 75)));
+        assert_eq!(latest_frontlight_change(), Some(saved_light(10, 75)));
         assert!(DISPLAY_COMMANDS.try_receive().is_err());
         while STORAGE_COMMANDS.try_receive().is_ok() {}
         while POWER_EVENTS.try_receive().is_ok() {}
@@ -1242,13 +1432,14 @@ mod tests {
             }));
         }
         assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
-        assert_eq!(latest_frontlight_change(), Some((25, 75)));
+        assert_eq!(latest_frontlight_change(), Some(saved_light(25, 75)));
         assert_eq!(
             STORAGE_COMMANDS.try_receive(),
-            Ok(StorageCommand::StoreFrontlight {
+            Ok(StorageCommand::StoreFrontlight(SavedLight {
                 brightness: 25,
                 warmth: 75,
-            })
+                auto_warmth: AutoWarmth::OFF
+            }))
         );
         while let Ok(event) = POWER_EVENTS.try_receive() {
             assert!(!matches!(event, PowerEvent::SleepNow { .. }));
@@ -1280,16 +1471,17 @@ mod tests {
             .try_send(InputEvent::button(Button::Power))
             .unwrap();
         assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
-        assert_eq!(latest_frontlight_change(), Some((50, 75)));
+        assert_eq!(latest_frontlight_change(), Some(saved_light(50, 75)));
         note_physical_input_activity(AppView::Reading);
         while STORAGE_COMMANDS.try_receive().is_ok() {}
         assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
         assert_eq!(
             STORAGE_COMMANDS.try_receive(),
-            Ok(StorageCommand::StoreFrontlight {
+            Ok(StorageCommand::StoreFrontlight(SavedLight {
                 brightness: 50,
                 warmth: 75,
-            })
+                auto_warmth: AutoWarmth::OFF
+            }))
         );
         while let Ok(event) = POWER_EVENTS.try_receive() {
             assert!(!matches!(event, PowerEvent::SleepNow { .. }));
@@ -1318,13 +1510,14 @@ mod tests {
             })
             .unwrap();
         assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
-        assert_eq!(latest_frontlight_change(), Some((75, 75)));
+        assert_eq!(latest_frontlight_change(), Some(saved_light(75, 75)));
         assert_eq!(
             STORAGE_COMMANDS.try_receive(),
-            Ok(StorageCommand::StoreFrontlight {
+            Ok(StorageCommand::StoreFrontlight(SavedLight {
                 brightness: 75,
                 warmth: 75,
-            })
+                auto_warmth: AutoWarmth::OFF
+            }))
         );
         let DisplayCommand::Render(battery_req) = DISPLAY_COMMANDS.try_receive().unwrap() else {
             panic!("battery sample must repaint");
@@ -1387,7 +1580,7 @@ mod tests {
             ),
             (100, 75)
         );
-        assert_eq!(latest_frontlight_change(), Some((100, 75)));
+        assert_eq!(latest_frontlight_change(), Some(saved_light(100, 75)));
         let DisplayCommand::Render(updated_settings) = DISPLAY_COMMANDS.try_receive().unwrap()
         else {
             panic!("Settings edit must repaint Settings");
@@ -1395,10 +1588,11 @@ mod tests {
         assert_eq!(updated_settings.frontlight_brightness, 100);
         assert_eq!(
             STORAGE_COMMANDS.try_receive(),
-            Ok(StorageCommand::StoreFrontlight {
+            Ok(StorageCommand::StoreFrontlight(SavedLight {
                 brightness: 100,
                 warmth: 75,
-            })
+                auto_warmth: AutoWarmth::OFF
+            }))
         );
         drain_all_fw_common_channels();
 
@@ -1488,10 +1682,11 @@ mod tests {
         );
         // Late FrontlightRestored arrives during active slide -> deferred, not applied yet.
         LIBRARY_EVENTS
-            .try_send(LibraryEvent::FrontlightRestored {
+            .try_send(LibraryEvent::FrontlightRestored(SavedLight {
                 brightness: 25,
                 warmth: 50,
-            })
+                auto_warmth: AutoWarmth::OFF,
+            }))
             .unwrap();
         assert!(matches!(task_defer.as_mut().poll(cx), Poll::Pending));
         assert_eq!(
@@ -1588,10 +1783,11 @@ mod tests {
             }));
             assert!(matches!(task_merge.as_mut().poll(cx), Poll::Pending));
             LIBRARY_EVENTS
-                .try_send(LibraryEvent::FrontlightRestored {
+                .try_send(LibraryEvent::FrontlightRestored(SavedLight {
                     brightness: 25,
                     warmth: 50,
-                })
+                    auto_warmth: AutoWarmth::OFF,
+                }))
                 .unwrap();
             assert!(matches!(task_merge.as_mut().poll(cx), Poll::Pending));
             assert_eq!(latest_frontlight_pwm().generation, 0);
@@ -1609,13 +1805,11 @@ mod tests {
                 ),
                 expected
             );
+            let expected = saved_light(expected.0, expected.1);
             assert_eq!(latest_frontlight_change(), Some(expected));
             assert_eq!(
                 STORAGE_COMMANDS.try_receive(),
-                Ok(StorageCommand::StoreFrontlight {
-                    brightness: expected.0,
-                    warmth: expected.1,
-                })
+                Ok(StorageCommand::StoreFrontlight(expected))
             );
         }
         drain_all_fw_common_channels();
@@ -1944,7 +2138,7 @@ mod tests {
         assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
         assert!(matches!(
             STORAGE_COMMANDS.try_receive(),
-            Ok(StorageCommand::StoreFrontlight { .. })
+            Ok(StorageCommand::StoreFrontlight(_))
         ));
 
         // Remapped position on a different page must NOT trigger ExtendSection or StoreProgress.
@@ -2246,10 +2440,11 @@ mod tests {
             assert_eq!(latest_frontlight_pwm().brightness, 90);
             assert_eq!(
                 STORAGE_COMMANDS.try_receive(),
-                Ok(StorageCommand::StoreFrontlight {
+                Ok(StorageCommand::StoreFrontlight(SavedLight {
                     brightness: 90,
                     warmth: 0,
-                })
+                    auto_warmth: AutoWarmth::OFF
+                }))
             );
             assert_eq!(take_render(), None);
             end_repaint();
@@ -2372,10 +2567,11 @@ mod tests {
 
             assert_eq!(
                 STORAGE_COMMANDS.try_receive(),
-                Ok(StorageCommand::StoreFrontlight {
+                Ok(StorageCommand::StoreFrontlight(SavedLight {
                     brightness: 50,
                     warmth: 0,
-                })
+                    auto_warmth: AutoWarmth::OFF
+                }))
             );
             let mut saw_sleep = false;
             while let Ok(pev) = POWER_EVENTS.try_receive() {
@@ -2458,10 +2654,11 @@ mod tests {
             assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
             assert_eq!(
                 STORAGE_COMMANDS.try_receive(),
-                Ok(StorageCommand::StoreFrontlight {
+                Ok(StorageCommand::StoreFrontlight(SavedLight {
                     brightness: 50,
                     warmth: 0,
-                })
+                    auto_warmth: AutoWarmth::OFF
+                }))
             );
             let mut saw_sleep = false;
             while let Ok(pev) = POWER_EVENTS.try_receive() {
@@ -2486,10 +2683,11 @@ mod tests {
             ));
             let _hub_ep = open_hub(&mut task, &mut cx);
             LIBRARY_EVENTS
-                .try_send(LibraryEvent::FrontlightRestored {
+                .try_send(LibraryEvent::FrontlightRestored(SavedLight {
                     brightness: 50,
                     warmth: 75,
-                })
+                    auto_warmth: AutoWarmth::OFF,
+                }))
                 .unwrap();
             assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
             let DisplayCommand::Render(req) = DISPLAY_COMMANDS.try_receive().unwrap() else {
@@ -2534,10 +2732,11 @@ mod tests {
                 .unwrap();
             assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
             LIBRARY_EVENTS
-                .try_send(LibraryEvent::FrontlightRestored {
+                .try_send(LibraryEvent::FrontlightRestored(SavedLight {
                     brightness: 50,
                     warmth: 75,
-                })
+                    auto_warmth: AutoWarmth::OFF,
+                }))
                 .unwrap();
             assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
             assert!(DISPLAY_COMMANDS.try_receive().is_err());
@@ -2755,10 +2954,11 @@ mod tests {
             assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
             assert_eq!(
                 STORAGE_COMMANDS.try_receive(),
-                Ok(StorageCommand::StoreFrontlight {
+                Ok(StorageCommand::StoreFrontlight(SavedLight {
                     brightness: 50,
                     warmth: 0,
-                })
+                    auto_warmth: AutoWarmth::OFF
+                }))
             );
             while let Ok(pev) = POWER_EVENTS.try_receive() {
                 assert!(
@@ -2809,10 +3009,11 @@ mod tests {
                 .unwrap();
             assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
             LIBRARY_EVENTS
-                .try_send(LibraryEvent::FrontlightRestored {
+                .try_send(LibraryEvent::FrontlightRestored(SavedLight {
                     brightness: 40,
                     warmth: 75,
-                })
+                    auto_warmth: AutoWarmth::OFF,
+                }))
                 .unwrap();
             assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
             assert!(DISPLAY_COMMANDS.try_receive().is_err());
@@ -2828,10 +3029,11 @@ mod tests {
             );
             assert_eq!(
                 STORAGE_COMMANDS.try_receive(),
-                Ok(StorageCommand::StoreFrontlight {
+                Ok(StorageCommand::StoreFrontlight(SavedLight {
                     brightness: 50,
                     warmth: 75,
-                })
+                    auto_warmth: AutoWarmth::OFF
+                }))
             );
 
             DISPLAY_EVENTS
@@ -2908,10 +3110,11 @@ mod tests {
                 .unwrap();
             assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
             LIBRARY_EVENTS
-                .try_send(LibraryEvent::FrontlightRestored {
+                .try_send(LibraryEvent::FrontlightRestored(SavedLight {
                     brightness: 40,
                     warmth: 75,
-                })
+                    auto_warmth: AutoWarmth::OFF,
+                }))
                 .unwrap();
             assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
             assert!(DISPLAY_COMMANDS.try_receive().is_err());
@@ -2988,10 +3191,11 @@ mod tests {
             );
             assert_eq!(
                 STORAGE_COMMANDS.try_receive(),
-                Ok(StorageCommand::StoreFrontlight {
+                Ok(StorageCommand::StoreFrontlight(SavedLight {
                     brightness: 50,
                     warmth: 0,
-                })
+                    auto_warmth: AutoWarmth::OFF
+                }))
             );
 
             DISPLAY_EVENTS

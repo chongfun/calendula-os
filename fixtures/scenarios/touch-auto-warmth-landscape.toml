@@ -1,0 +1,49 @@
+# TouchFirst Auto warmth screen in landscape with a clock that has no time:
+# the schedule is off and the screen says why it would do nothing.
+input_model = "touch-first"
+frontlight = true
+clock = "unset"
+
+# Home dock: Settings.
+[[steps]]
+touch = "down"
+x = 400
+y = 768
+advance_ms = 200
+
+[[steps]]
+touch = "up"
+x = 400
+y = 768
+advance_ms = 40
+
+# Orientation row: landscape, which keeps that row's page.
+[[steps]]
+touch = "down"
+x = 320
+y = 463
+advance_ms = 200
+
+[[steps]]
+touch = "up"
+x = 320
+y = 463
+advance_ms = 40
+
+# Warmth row: Auto.
+[[steps]]
+touch = "down"
+x = 360
+y = 270
+advance_ms = 200
+
+[[steps]]
+touch = "up"
+x = 360
+y = 270
+advance_ms = 40
+
+[expect]
+view = "Settings"
+orientation = "landscape-bottom"
+frontlight_warmth = 0

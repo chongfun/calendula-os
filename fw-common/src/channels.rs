@@ -201,24 +201,29 @@ pub static POWER_EVENTS: Channel<CriticalSectionRawMutex, PowerEvent, 4> = Chann
 /// Only finalized user/restore values may call [`note_frontlight_change`];
 /// live in-flight drag PWM samples use [`publish_frontlight_pwm`] instead so
 /// queued writes and upload teardown can never persist an unfinalized sample.
-const FRONTLIGHT_CHANGE_PRESENT: u32 = 1 << 16;
+const FRONTLIGHT_CHANGE_PRESENT: u32 = 1 << 24;
 static FRONTLIGHT_CHANGE: portable_atomic::AtomicU32 = portable_atomic::AtomicU32::new(0);
 
-pub fn note_frontlight_change(brightness: u8, warmth: u8) {
+pub fn note_frontlight_change(light: SavedLight) {
     FRONTLIGHT_CHANGE.store(
         FRONTLIGHT_CHANGE_PRESENT
-            | u32::from(brightness.min(100))
-            | (u32::from(warmth.min(100)) << 8),
+            | u32::from(light.brightness.min(100))
+            | (u32::from(light.warmth.min(100)) << 8)
+            | (u32::from(light.auto_warmth.as_u8()) << 16),
         portable_atomic::Ordering::Release,
     );
 }
 
-pub fn latest_frontlight_change() -> Option<(u8, u8)> {
+pub fn latest_frontlight_change() -> Option<SavedLight> {
     let packed = FRONTLIGHT_CHANGE.load(portable_atomic::Ordering::Acquire);
     if packed & FRONTLIGHT_CHANGE_PRESENT == 0 {
         return None;
     }
-    Some((packed as u8, (packed >> 8) as u8))
+    Some(SavedLight {
+        brightness: packed as u8,
+        warmth: (packed >> 8) as u8,
+        auto_warmth: AutoWarmth::from_u8((packed >> 16) as u8),
+    })
 }
 
 #[cfg(test)]
@@ -226,6 +231,16 @@ pub(crate) fn test_global_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The saved light with Auto warmth off.
+#[cfg(test)]
+pub(crate) fn saved_light(brightness: u8, warmth: u8) -> SavedLight {
+    SavedLight {
+        brightness,
+        warmth,
+        auto_warmth: AutoWarmth::OFF,
+    }
 }
 
 #[cfg(all(test, feature = "touch-ui"))]
@@ -445,12 +460,10 @@ impl FrontlightHardwareTracker {
 /// never letting an old queued command roll that value backwards.
 pub fn current_frontlight_command(
     command: StorageCommand,
-    latest: Option<(u8, u8)>,
+    latest: Option<SavedLight>,
 ) -> StorageCommand {
     match (command, latest) {
-        (StorageCommand::StoreFrontlight { .. }, Some((brightness, warmth))) => {
-            StorageCommand::StoreFrontlight { brightness, warmth }
-        }
+        (StorageCommand::StoreFrontlight(_), Some(light)) => StorageCommand::StoreFrontlight(light),
         _ => command,
     }
 }
@@ -1036,19 +1049,24 @@ mod tests {
 
     #[test]
     fn buffered_light_write_does_not_undo_newer_teardown_save() {
-        let older = StorageCommand::StoreFrontlight {
+        let older = StorageCommand::StoreFrontlight(SavedLight {
             brightness: 25,
             warmth: 0,
-        };
-        let newest = StorageCommand::StoreFrontlight {
+            auto_warmth: AutoWarmth::OFF,
+        });
+        let newest = StorageCommand::StoreFrontlight(SavedLight {
             brightness: 75,
             warmth: 50,
-        };
-        assert_eq!(current_frontlight_command(older, Some((75, 50))), newest);
+            auto_warmth: AutoWarmth::OFF,
+        });
+        assert_eq!(
+            current_frontlight_command(older, Some(saved_light(75, 50))),
+            newest
+        );
         assert_eq!(current_frontlight_command(older, None), older);
         let non_light = StorageCommand::RefreshCatalog;
         assert_eq!(
-            current_frontlight_command(non_light, Some((75, 50))),
+            current_frontlight_command(non_light, Some(saved_light(75, 50))),
             non_light
         );
     }
@@ -1058,10 +1076,10 @@ mod tests {
         let _guard = test_global_lock();
         // A Home-key toggle is followed by brightness/warmth edits in
         // Settings before the upload session terminates and writes LIGHTA/B.
-        note_frontlight_change(25, 0);
-        assert_eq!(latest_frontlight_change(), Some((25, 0)));
-        note_frontlight_change(75, 50);
-        assert_eq!(latest_frontlight_change(), Some((75, 50)));
+        note_frontlight_change(saved_light(25, 0));
+        assert_eq!(latest_frontlight_change(), Some(saved_light(25, 0)));
+        note_frontlight_change(saved_light(75, 50));
+        assert_eq!(latest_frontlight_change(), Some(saved_light(75, 50)));
         FRONTLIGHT_CHANGE.store(0, portable_atomic::Ordering::Release);
     }
 

@@ -264,7 +264,7 @@ impl WebEmulator {
         self.wall_clock = clock;
         self.wall_clock_set_at = set_at;
         self.latest_now = self.latest_now.max(set_at);
-        self.state = self.state.with_clock(self.wall_clock_now());
+        self.read_wall_clock();
         if had_clock != clock.available()
             && !self.sleeping
             && self.touch_jump_pending.is_none()
@@ -315,14 +315,47 @@ impl WebEmulator {
         }
     }
 
+    /// Count what a change from `previous` does to the light: its new level,
+    /// and a save when a saved setting changed. Returns whether the light
+    /// itself changed.
+    fn record_light_change(&mut self, previous: &app_core::ReaderState) -> bool {
+        if !self.state.frontlight_available {
+            return false;
+        }
+        let light =
+            |state: &app_core::ReaderState| (state.frontlight_brightness, state.frontlight_warmth);
+        let now = light(&self.state);
+        let changed = light(previous) != now;
+        if changed {
+            self.frontlight_pwm_count += 1;
+            self.last_frontlight_pwm = Some(now);
+        }
+        if previous.saved_light() != self.state.saved_light() {
+            self.record_light_save(self.state.saved_light());
+        }
+        changed
+    }
+
+    fn record_light_save(&mut self, light: app_core::SavedLight) {
+        self.frontlight_save_count += 1;
+        self.last_frontlight_save = Some((light.brightness, light.warmth));
+    }
+
+    /// Bring the clock's reading into the state, which can move the light
+    /// when Auto warmth is on. Returns whether it did.
+    fn read_wall_clock(&mut self) -> bool {
+        let previous = self.state;
+        self.state = self.state.with_clock(self.wall_clock_now());
+        self.record_light_change(&previous)
+    }
+
     fn record_edge_slide_effect(&mut self, eff: EdgeSlideEffect, now: f64) {
         if let Some((brightness, warmth)) = eff.pwm_changed {
             self.frontlight_pwm_count += 1;
             self.last_frontlight_pwm = Some((brightness, warmth));
         }
-        if let Some((brightness, warmth)) = eff.finalized_save {
-            self.frontlight_save_count += 1;
-            self.last_frontlight_save = Some((brightness, warmth));
+        if let Some(light) = eff.finalized_save {
+            self.record_light_save(light);
         }
         // The knob follows the finger, so a drag repaints the hub as it goes.
         if eff.pwm_changed.is_some()
@@ -372,24 +405,12 @@ impl WebEmulator {
                 battery_percent: 87,
             },
         );
-        if self.state.frontlight_available
-            && (previous.frontlight_brightness != self.state.frontlight_brightness
-                || previous.frontlight_warmth != self.state.frontlight_warmth)
+        if self.record_light_change(&previous)
+            && self.state.touch_step_repaint_surface()
+            && self.touch_jump_pending.is_none()
+            && self.type_relayout_pending.is_none()
         {
-            let pair = (
-                self.state.frontlight_brightness,
-                self.state.frontlight_warmth,
-            );
-            self.frontlight_pwm_count += 1;
-            self.last_frontlight_pwm = Some(pair);
-            self.frontlight_save_count += 1;
-            self.last_frontlight_save = Some(pair);
-            if self.state.touch_step_repaint_surface()
-                && self.touch_jump_pending.is_none()
-                && self.type_relayout_pending.is_none()
-            {
-                self.render(RenderKind::Page);
-            }
+            self.render(RenderKind::Page);
         }
     }
 
@@ -490,26 +511,14 @@ impl WebEmulator {
         }
         // As the firmware's app task does, read the board clock before the
         // reducer runs, so the Set clock screen starts from the time now.
-        self.state = self.state.with_clock(self.wall_clock_now());
+        self.read_wall_clock();
         let previous = self.state;
         self.state = self.state.apply_input(self.ctx, event);
         if app_core::touch_clock_set(event, &previous, &self.state).is_some() {
             self.wall_clock = self.state.clock;
             self.wall_clock_set_at = now;
         }
-        if self.state.frontlight_available
-            && (previous.frontlight_brightness != self.state.frontlight_brightness
-                || previous.frontlight_warmth != self.state.frontlight_warmth)
-        {
-            let pair = (
-                self.state.frontlight_brightness,
-                self.state.frontlight_warmth,
-            );
-            self.frontlight_pwm_count += 1;
-            self.last_frontlight_pwm = Some(pair);
-            self.frontlight_save_count += 1;
-            self.last_frontlight_save = Some(pair);
-        }
+        self.record_light_change(&previous);
         // A Library pick waits for storage to say what the row is. The shelf
         // answers at once, before the open below is read off the transition:
         // a row that is a book moves the reader into Reading, and that move
@@ -1045,6 +1054,13 @@ impl WebEmulator {
     fn tick(&mut self, now: f64) {
         self.latest_now = self.latest_now.max(now);
         if !self.sleeping {
+            // A slide keeps the light until the finger lifts.
+            if !self.edge_slide.is_active()
+                && self.read_wall_clock()
+                && self.state.touch_screen_shows_warmth()
+            {
+                self.render(RenderKind::Page);
+            }
             if let Some(ev) = self.touch.tick(now_ms_u32(now)) {
                 let down_map = if self.touch.is_active() {
                     self.down_hit_map
@@ -1628,7 +1644,7 @@ impl WebEmulator {
         self.ops.retain(|(_, op)| !matches!(op, Op::StepRepaint));
         self.sync_resident_toc();
         // The firmware stamps the clock's reading where it sends a render.
-        self.state = self.state.with_clock(self.wall_clock_now());
+        self.read_wall_clock();
         let request = self.state.render_request(kind);
         // The firmware keeps the frame through a hub repaint that changes
         // only the light, so a finger on a light track keeps its drag.

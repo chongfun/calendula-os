@@ -416,18 +416,17 @@ async fn finish_upload_session<T: StorageTransport>(
     const FRONTLIGHT_SAVE_ATTEMPTS: u8 = 3;
     let mut frontlight_saved = true;
     for attempt in 0..FRONTLIGHT_SAVE_ATTEMPTS {
-        let Some((brightness, warmth)) = fw_common::latest_frontlight_change() else {
+        let Some(light) = fw_common::latest_frontlight_change() else {
             break;
         };
-        let record = proto::nvm::FrontlightRecord { brightness, warmth };
         if storage::card::with_transport_session(transport, None::<&mut NoProgress>, |root, _| {
-            storage::book_build::store_frontlight_in_root(root, record)
+            storage::book_build::store_frontlight_in_root(root, light.record())
         })
         .unwrap_or(false)
         {
             // If a later Home/Settings edit landed during the write, retry
             // its value instead of acknowledging an obsolete snapshot.
-            if fw_common::latest_frontlight_change() == Some((brightness, warmth)) {
+            if fw_common::latest_frontlight_change() == Some(light) {
                 frontlight_saved = true;
                 break;
             }

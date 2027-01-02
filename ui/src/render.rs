@@ -5170,7 +5170,7 @@ mod tests {
             #[cfg(feature = "touch-ui")]
             clock: app_core::WallClock::ABSENT,
             #[cfg(feature = "touch-ui")]
-            clock_draft: None,
+            settings_screen: app_core::SettingsScreen::LIST,
             #[cfg(feature = "touch-ui")]
             clock_format: app_core::ClockFormat::TwentyFourHour,
             key_sheet: true,

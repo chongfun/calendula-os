@@ -3,7 +3,7 @@
 
 pub use app_core::LibraryMenu;
 #[cfg(feature = "touch-ui")]
-pub use app_core::{ClockFormat, UiInputModel, WallClock};
+pub use app_core::{ClockFormat, SettingsScreen, UiInputModel, WallClock};
 use app_core::{PortalPsk, PortalSsid, ShelfAddress};
 
 pub mod app_render;
@@ -260,10 +260,9 @@ pub struct UiShell<'a> {
     /// The board clock's reading for this frame; see [`app_core::WallClock`].
     #[cfg(feature = "touch-ui")]
     pub clock: app_core::WallClock,
-    /// The time the Set clock screen is composing, in minutes past
-    /// midnight. `Some` draws that screen in place of the Settings list.
+    /// Whether Settings draws its list or one of the screens it opens.
     #[cfg(feature = "touch-ui")]
-    pub clock_draft: Option<u16>,
+    pub settings_screen: app_core::SettingsScreen,
     /// How this frame writes a time: 24-hour, or 12-hour with AM and PM.
     #[cfg(feature = "touch-ui")]
     pub clock_format: app_core::ClockFormat,
@@ -342,7 +341,7 @@ mod tests {
             #[cfg(feature = "touch-ui")]
             clock: app_core::WallClock::ABSENT,
             #[cfg(feature = "touch-ui")]
-            clock_draft: None,
+            settings_screen: app_core::SettingsScreen::LIST,
             #[cfg(feature = "touch-ui")]
             clock_format: app_core::ClockFormat::TwentyFourHour,
             key_sheet: true,
