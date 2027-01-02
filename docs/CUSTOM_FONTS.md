@@ -4,7 +4,8 @@ CalendulaOS supports up to eight optional custom reader typefaces. There are two
 ways to add one:
 
 - **On the X4 Pro and the Sticky**, copy the TTF or OTF files to the card. Text is
-  drawn in gray, as it is in the built-in typefaces.
+  drawn in gray, as it is in the built-in typefaces. A Sticky with the SSD2677
+  screen controller draws both in black and white.
 - **On any reader**, convert the font into a font pack, a `.FNT` file. Text is
   drawn in black and white. The X3 and X4 do not have the memory to open TTF and
   OTF files, so this is the only way there.
