@@ -13,7 +13,7 @@ use crate::metadata::{self, MetadataDiscovery, ProbeOutcome};
 use app_core::storage_loop::{OpenAction, OpenSequence};
 use app_core::{
     book_open_outcome, AppView, LibraryEvent, PersistedAppState, ReaderSource, RenderRequest,
-    StorageCommand, SyncSession, WifiSsid,
+    SavedLight, StorageCommand, SyncSession, WifiSsid,
 };
 use embassy_time::Instant;
 use proto::nvm::AppStateRecord;
@@ -160,44 +160,34 @@ pub struct StorageTask {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrontlightPersist {
-    saved: Option<(u8, u8)>,
-    pending: Option<proto::nvm::FrontlightRecord>,
+    saved: Option<SavedLight>,
+    pending: Option<SavedLight>,
 }
 
 impl FrontlightPersist {
-    fn sync_values(&mut self, card: &mut impl Card, brightness: u8, warmth: u8, explicit: bool) {
-        let wanted = (brightness.min(100), warmth.min(100));
+    fn sync_values(&mut self, card: &mut impl Card, light: SavedLight, explicit: bool) {
         let needs_write = self.pending.is_some()
             || self
                 .saved
-                .map(|prev| prev != wanted)
-                .unwrap_or(explicit || wanted != (0, 0));
+                .map(|prev| prev != light)
+                .unwrap_or(explicit || light != SavedLight::default());
         if !needs_write {
             return;
         }
-        let record = proto::nvm::FrontlightRecord {
-            brightness: wanted.0,
-            warmth: wanted.1,
-        };
-        if book_build::store_frontlight(card, record) {
-            self.saved = Some(wanted);
-            self.pending = None;
-        } else {
-            self.pending = Some(record);
-        }
+        self.pending = Some(light);
+        let _ = self.flush(card);
     }
 
     fn flush(&mut self, card: &mut impl Card) -> bool {
-        let Some(record) = self.pending else {
+        let Some(light) = self.pending else {
             return true;
         };
-        if book_build::store_frontlight(card, record) {
-            self.saved = Some((record.brightness, record.warmth));
-            self.pending = None;
-            true
-        } else {
-            false
+        if !book_build::store_frontlight(card, light.record()) {
+            return false;
         }
+        self.saved = Some(light);
+        self.pending = None;
+        true
     }
 }
 
@@ -209,12 +199,10 @@ fn restore_or_flush_frontlight(
     if frontlight.pending.is_some() {
         let _ = frontlight.flush(card);
     } else if frontlight.saved.is_none() {
-        if let Some(light) = book_build::load_frontlight(card) {
-            frontlight.saved = Some((light.brightness, light.warmth));
-            host.send_required(&LibraryEvent::FrontlightRestored {
-                brightness: light.brightness,
-                warmth: light.warmth,
-            });
+        if let Some(record) = book_build::load_frontlight(card) {
+            let light = SavedLight::from_record(record);
+            frontlight.saved = Some(light);
+            host.send_required(&LibraryEvent::FrontlightRestored(light));
         }
     }
 }
@@ -5173,10 +5161,10 @@ pub fn handle_storage_command(
                 None => host.send_required(&LibraryEvent::RowFailed { request_id }),
             }
         }
-        StorageCommand::StoreFrontlight { brightness, warmth } => {
+        StorageCommand::StoreFrontlight(light) => {
             // Frontlight-only writes never create or overwrite book position
             // records, including while boot restore or an open is in flight.
-            frontlight.sync_values(card, brightness, warmth, true);
+            frontlight.sync_values(card, light, true);
         }
         StorageCommand::StoreSettings {
             state: mut settings,
@@ -6063,7 +6051,7 @@ mod tests {
 
     impl Host for SpyHost {
         fn send(&mut self, event: &LibraryEvent) {
-            if matches!(event, LibraryEvent::FrontlightRestored { .. }) {
+            if matches!(event, LibraryEvent::FrontlightRestored(_)) {
                 self.restored += 1;
             }
         }
@@ -6100,6 +6088,14 @@ mod tests {
         fn refuse_sync_loan(&mut self) {}
     }
 
+    fn light(brightness: u8, warmth: u8) -> SavedLight {
+        SavedLight {
+            brightness,
+            warmth,
+            ..SavedLight::default()
+        }
+    }
+
     #[test]
     fn explicit_frontlight_off_writes_even_without_a_loaded_saved_value() {
         let mut persist = FrontlightPersist::default();
@@ -6109,15 +6105,14 @@ mod tests {
         state.frontlight_available = true;
         persist.sync_values(
             &mut card,
-            state.frontlight_brightness,
-            state.frontlight_warmth,
+            light(state.frontlight_brightness, state.frontlight_warmth),
             false,
         );
         assert_eq!(card.sessions, 0);
 
         // In contrast, a user requesting OFF before the restore answer must
         // overwrite the old on-card nonzero record, even if saved=None.
-        persist.sync_values(&mut card, 0, 0, true);
+        persist.sync_values(&mut card, light(0, 0), true);
         assert_eq!(card.sessions, 1);
         assert_eq!(
             persist.pending.map(|p| (p.brightness, p.warmth)),
@@ -6137,22 +6132,17 @@ mod tests {
         // Initial (0, 0) with no saved or pending record avoids a card write.
         persist.sync_values(
             &mut card,
-            state.frontlight_brightness,
-            state.frontlight_warmth,
+            light(state.frontlight_brightness, state.frontlight_warmth),
             false,
         );
         assert_eq!(card.sessions, 0);
         assert!(persist.pending.is_none());
 
         // Simulate a failed write to (0, 0) leaving saved=None and pending=(0, 0).
-        persist.pending = Some(proto::nvm::FrontlightRecord {
-            brightness: 0,
-            warmth: 0,
-        });
+        persist.pending = Some(light(0, 0));
         persist.sync_values(
             &mut card,
-            state.frontlight_brightness,
-            state.frontlight_warmth,
+            light(state.frontlight_brightness, state.frontlight_warmth),
             false,
         );
         assert_eq!(
@@ -6165,8 +6155,7 @@ mod tests {
         state.frontlight_brightness = 25;
         persist.sync_values(
             &mut card,
-            state.frontlight_brightness,
-            state.frontlight_warmth,
+            light(state.frontlight_brightness, state.frontlight_warmth),
             false,
         );
         assert_eq!(card.sessions, 2);
@@ -6183,7 +6172,7 @@ mod tests {
 
         // Once saved (with nothing pending), refresh does not overwrite live state from disk.
         persist.pending = None;
-        persist.saved = Some((25, 0));
+        persist.saved = Some(light(25, 0));
         restore_or_flush_frontlight(&mut card, &mut host, &mut persist);
         assert_eq!(card.sessions, 3);
         assert_eq!(host.restored, 0);

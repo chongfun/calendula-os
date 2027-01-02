@@ -1,0 +1,49 @@
+# TouchFirst Auto warmth screen in portrait, turned on at half past eight in
+# the evening: the light goes to the warmth for that time at once.
+input_model = "touch-first"
+frontlight = true
+clock = "20:30"
+
+# Home dock: Settings.
+[[steps]]
+touch = "down"
+x = 400
+y = 768
+advance_ms = 200
+
+[[steps]]
+touch = "up"
+x = 400
+y = 768
+advance_ms = 40
+
+# Warmth row: Auto.
+[[steps]]
+touch = "down"
+x = 203
+y = 650
+advance_ms = 200
+
+[[steps]]
+touch = "up"
+x = 203
+y = 650
+advance_ms = 40
+
+# Schedule row: On.
+[[steps]]
+touch = "down"
+x = 400
+y = 90
+advance_ms = 200
+
+[[steps]]
+touch = "up"
+x = 400
+y = 90
+advance_ms = 40
+
+[expect]
+view = "Settings"
+orientation = "portrait-left"
+frontlight_warmth = 50

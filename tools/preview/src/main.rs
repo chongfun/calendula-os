@@ -1985,7 +1985,7 @@ fn write_shell_preview(
         #[cfg(feature = "touch-ui")]
         clock: ui::WallClock::ABSENT,
         #[cfg(feature = "touch-ui")]
-        clock_draft: None,
+        settings_screen: ui::SettingsScreen::LIST,
         #[cfg(feature = "touch-ui")]
         clock_format: ui::ClockFormat::TwentyFourHour,
         key_sheet: true,

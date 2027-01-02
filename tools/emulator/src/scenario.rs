@@ -147,6 +147,9 @@ struct Expect {
     clock: Option<String>,
     /// The time on the Set clock screen, or `"closed"` for the Settings list.
     clock_draft: Option<String>,
+    /// The warmth the light has, which Auto warmth can set apart from the
+    /// saved one.
+    frontlight_warmth: Option<u8>,
     /// How many times the Set clock screen set the board clock.
     clock_sets: Option<u64>,
     /// How times are written: `"12-hour"` or `"24-hour"`.
@@ -575,6 +578,9 @@ impl Scenario {
                 parse_wall_clock(expected)?.minute_of_day()
             };
             expect_eq("clock_draft", expected, state.clock_draft)?;
+        }
+        if let Some(expected) = self.expect.frontlight_warmth {
+            expect_eq("frontlight_warmth", expected, state.frontlight_warmth)?;
         }
         if let Some(expected) = self.expect.clock_sets {
             expect_eq("clock_sets", expected, emu.wall_clock_set_count())?;

@@ -9,6 +9,7 @@ use core::cell::Cell;
 
 use app_core::WallClock;
 use embassy_sync::blocking_mutex::{raw::CriticalSectionRawMutex, Mutex};
+use embassy_sync::signal::Signal;
 
 #[derive(Clone, Copy)]
 struct ClockBoard {
@@ -44,6 +45,27 @@ impl ClockBoard {
 static CLOCK: Mutex<CriticalSectionRawMutex, Cell<ClockBoard>> =
     Mutex::new(Cell::new(ClockBoard::new()));
 
+/// Raised when the reading changes, which is once a minute or when the reader
+/// sets the time.
+static CLOCK_TICK: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+fn update_clock(update: impl FnOnce(ClockBoard) -> ClockBoard) {
+    let moved = CLOCK.lock(|cell| {
+        let before = cell.get();
+        let after = update(before);
+        cell.set(after);
+        before.reading != after.reading
+    });
+    if moved {
+        CLOCK_TICK.signal(());
+    }
+}
+
+/// Wait until the clock's reading has changed since the last wait ended.
+pub async fn wait_wall_clock_tick() {
+    CLOCK_TICK.wait().await;
+}
+
 /// The clock's latest reading, or [`WallClock::ABSENT`] on a board that has
 /// published none.
 pub fn wall_clock() -> WallClock {
@@ -52,13 +74,13 @@ pub fn wall_clock() -> WallClock {
 
 /// Publish what the clock chip just read. Called by the task that owns it.
 pub fn publish_wall_clock_reading(reading: WallClock) {
-    CLOCK.lock(|cell| cell.set(cell.get().publish_reading(reading)));
+    update_clock(|board| board.publish_reading(reading));
 }
 
 /// Ask for the clock to be set to `minute_of_day`. Readers see the new time
 /// at once; the chip gets it when its owner next looks.
 pub fn request_wall_clock_set(minute_of_day: u16) {
-    CLOCK.lock(|cell| cell.set(cell.get().request_set(minute_of_day)));
+    update_clock(|board| board.request_set(minute_of_day));
 }
 
 /// The time the reader asked for, if one is waiting. Called by the task that
@@ -107,6 +129,12 @@ impl ClockWrite {
             ..self
         })
     }
+}
+
+#[cfg(all(test, feature = "touch-ui"))]
+pub(crate) fn reset_wall_clock_for_test() {
+    CLOCK.lock(|cell| cell.set(ClockBoard::new()));
+    CLOCK_TICK.reset();
 }
 
 #[cfg(test)]

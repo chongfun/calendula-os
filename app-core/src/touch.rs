@@ -954,6 +954,16 @@ pub enum UiAction {
     SetClock,
     /// Choose how times are written, from the Set clock screen.
     SetClockFormat(crate::ClockFormat),
+    /// Open the Auto warmth screen from the Warmth row.
+    OpenAutoWarmth,
+    /// Turn Auto warmth on or off, from its screen.
+    SetAutoWarmth(bool),
+    /// Step one of the Auto warmth settings. Relative, like
+    /// [`UiAction::StepFrontlight`], so quick taps all count.
+    StepAutoWarmth {
+        field: crate::AutoWarmthField,
+        up: bool,
+    },
     /// Start Wireless portal/sync flow from `NotConfigured` / `Idle` / `Error`.
     StartPortal,
     /// Serve the shelf on the reader's own hotspot, from `NotConfigured` or `Idle`.
@@ -1630,7 +1640,7 @@ pub struct EdgeSlideEffect {
     pub pwm_changed: Option<(u8, u8)>,
     /// Final `(brightness, warmth)` pair to persist once, if the gesture actually
     /// altered the accepted setting before ending.
-    pub finalized_save: Option<(u8, u8)>,
+    pub finalized_save: Option<crate::SavedLight>,
     /// Which edge channel (`Left` = brightness, `Right` = warmth) produced `finalized_save`.
     pub finalized_side: Option<EdgeSide>,
     /// Whether the gesture reached a terminal boundary (`End` or forced finalize).
@@ -1797,8 +1807,7 @@ impl EdgeSlideSession {
                 let slide = self.active.take();
                 self.last_finalized = Some(event.contact);
                 let finalized_slide = slide.filter(|s| s.changed);
-                let finalized_save =
-                    finalized_slide.map(|_| (state.frontlight_brightness, state.frontlight_warmth));
+                let finalized_save = finalized_slide.map(|_| state.saved_light());
                 let finalized_side = finalized_slide.map(|s| s.side);
                 EdgeSlideEffect {
                     pwm_changed,
@@ -1883,9 +1892,7 @@ impl EdgeSlideSession {
         self.last_finalized = Some(slide.contact);
         EdgeSlideEffect {
             pwm_changed: None,
-            finalized_save: slide
-                .changed
-                .then_some((state.frontlight_brightness, state.frontlight_warmth)),
+            finalized_save: slide.changed.then(|| state.saved_light()),
             finalized_side: slide.changed.then_some(slide.side),
             ended: true,
         }
@@ -1951,6 +1958,15 @@ const fn frame_dimensions(orientation: crate::DisplayOrientation) -> (u16, u16) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "touch-ui")]
+    fn saved_light(brightness: u8, warmth: u8) -> crate::SavedLight {
+        crate::SavedLight {
+            brightness,
+            warmth,
+            ..Default::default()
+        }
+    }
 
     fn pt(x: u16, y: u16) -> TouchPoint {
         TouchPoint::new(x, y)
@@ -3080,7 +3096,7 @@ mod tests {
             true,
         );
         assert_eq!(eff.pwm_changed, Some((25, 50)));
-        assert_eq!(eff.finalized_save, Some((25, 50)));
+        assert_eq!(eff.finalized_save, Some(saved_light(25, 50)));
         assert!(eff.ended);
         assert!(!session.is_active());
 
@@ -3162,7 +3178,7 @@ mod tests {
             true,
         );
         assert_eq!(eff.pwm_changed, Some((0, 75)));
-        assert_eq!(eff.finalized_save, Some((0, 75)));
+        assert_eq!(eff.finalized_save, Some(saved_light(0, 75)));
         assert_eq!(state.frontlight_brightness, 0);
         assert_eq!(state.frontlight_warmth, 75);
 
@@ -3854,7 +3870,7 @@ mod tests {
             true,
         );
         assert_eq!(eff.pwm_changed, Some((100, 50)));
-        assert_eq!(eff.finalized_save, Some((100, 50)));
+        assert_eq!(eff.finalized_save, Some(saved_light(100, 50)));
         assert_eq!(eff.finalized_side, Some(side));
         assert!(eff.ended);
         assert!(!session.is_active());
@@ -3889,7 +3905,7 @@ mod tests {
             true,
         );
         assert_eq!(eff.pwm_changed, Some((50, 25)));
-        assert_eq!(eff.finalized_save, Some((50, 25)));
+        assert_eq!(eff.finalized_save, Some(saved_light(50, 25)));
         assert_eq!(eff.finalized_side, Some(EdgeSide::WarmthTrack));
         assert!(eff.ended && !session.is_active());
 
@@ -3921,7 +3937,7 @@ mod tests {
             true,
         );
         assert_eq!(eff.pwm_changed, Some((20, 25)));
-        assert_eq!(eff.finalized_save, Some((20, 25)));
+        assert_eq!(eff.finalized_save, Some(saved_light(20, 25)));
         assert_eq!(state.frontlight_brightness, 20);
     }
 
@@ -4021,7 +4037,7 @@ mod tests {
             track_event(1, side, 0, EdgeSlideKind::End(EdgeSlideEndReason::Released)),
             true,
         );
-        assert_eq!(eff.finalized_save, Some((0, 50)));
+        assert_eq!(eff.finalized_save, Some(saved_light(0, 50)));
         assert_eq!(state.frontlight_brightness, 0);
         assert_eq!(state.frontlight_saved_brightness, 50);
 
@@ -4062,7 +4078,7 @@ mod tests {
             ),
             true,
         );
-        assert_eq!(eff.finalized_save, Some((0, 100)));
+        assert_eq!(eff.finalized_save, Some(saved_light(0, 100)));
         assert_eq!(state.frontlight_brightness, 0);
     }
 
@@ -4090,7 +4106,7 @@ mod tests {
             true,
         );
         assert_eq!(eff.pwm_changed, None);
-        assert_eq!(eff.finalized_save, Some((75, 50)));
+        assert_eq!(eff.finalized_save, Some(saved_light(75, 50)));
         assert_eq!(state.frontlight_brightness, 75);
 
         // The hub closing under the finger stops the drag where it was.
@@ -4111,7 +4127,7 @@ mod tests {
         );
         assert_eq!(eff, EdgeSlideEffect::NONE);
         let eff = session.force_finalize(&state);
-        assert_eq!(eff.finalized_save, Some((75, 50)));
+        assert_eq!(eff.finalized_save, Some(saved_light(75, 50)));
         assert_eq!(eff.finalized_side, Some(side));
         assert!(session.surface_holds(&state), "nothing is left to outlast");
 
@@ -4134,7 +4150,7 @@ mod tests {
             false,
         );
         assert_eq!(eff.pwm_changed, None);
-        assert_eq!(eff.finalized_save, Some((75, 50)));
+        assert_eq!(eff.finalized_save, Some(saved_light(75, 50)));
     }
 
     #[cfg(feature = "touch-ui")]

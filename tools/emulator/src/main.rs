@@ -503,7 +503,7 @@ impl Emulator {
     pub fn set_wall_clock(&mut self, clock: app_core::WallClock) {
         self.wall_clock = clock;
         self.wall_clock_set_at_ms = self.touch_now_ms;
-        self.state = self.state.with_clock(self.wall_clock_now());
+        self.read_wall_clock();
     }
 
     /// Start with `format` as the saved clock format, as a restore would.
@@ -581,15 +581,48 @@ impl Emulator {
         self.last_frontlight_save
     }
 
+    /// Count what a change from `previous` does to the light: its new level,
+    /// and a save when a saved setting changed. Returns whether the light
+    /// itself changed.
+    fn record_light_change(&mut self, previous: &app_core::ReaderState) -> bool {
+        if !self.state.frontlight_available {
+            return false;
+        }
+        let light =
+            |state: &app_core::ReaderState| (state.frontlight_brightness, state.frontlight_warmth);
+        let now = light(&self.state);
+        let changed = light(previous) != now;
+        if changed {
+            self.frontlight_pwm_count += 1;
+            self.last_frontlight_pwm = Some(now);
+        }
+        if previous.saved_light() != self.state.saved_light() {
+            self.record_light_save(self.state.saved_light());
+        }
+        changed
+    }
+
+    fn record_light_save(&mut self, light: app_core::SavedLight) {
+        self.frontlight_save_count += 1;
+        self.last_frontlight_save = Some((light.brightness, light.warmth));
+        self.last_storage = Some(StorageCommand::StoreFrontlight(light));
+    }
+
+    /// Bring the clock's reading into the state, which can move the light
+    /// when Auto warmth is on. Returns whether it did.
+    fn read_wall_clock(&mut self) -> bool {
+        let previous = self.state;
+        self.state = self.state.with_clock(self.wall_clock_now());
+        self.record_light_change(&previous)
+    }
+
     fn record_edge_slide_effect(&mut self, eff: EdgeSlideEffect) {
         if let Some((brightness, warmth)) = eff.pwm_changed {
             self.frontlight_pwm_count += 1;
             self.last_frontlight_pwm = Some((brightness, warmth));
         }
-        if let Some((brightness, warmth)) = eff.finalized_save {
-            self.frontlight_save_count += 1;
-            self.last_frontlight_save = Some((brightness, warmth));
-            self.last_storage = Some(StorageCommand::StoreFrontlight { brightness, warmth });
+        if let Some(light) = eff.finalized_save {
+            self.record_light_save(light);
         }
         // The knob follows the finger, so a drag repaints the hub as it goes.
         if eff.pwm_changed.is_some()
@@ -640,28 +673,12 @@ impl Emulator {
                 battery_percent: self.state.battery_percent,
             },
         );
-        if self.state.frontlight_available
-            && (previous.frontlight_brightness != self.state.frontlight_brightness
-                || previous.frontlight_warmth != self.state.frontlight_warmth)
+        if self.record_light_change(&previous)
+            && self.state.touch_step_repaint_surface()
+            && self.touch_jump_pending.is_none()
+            && self.type_relayout_pending.is_none()
         {
-            let pair = (
-                self.state.frontlight_brightness,
-                self.state.frontlight_warmth,
-            );
-            self.frontlight_pwm_count += 1;
-            self.last_frontlight_pwm = Some(pair);
-            self.frontlight_save_count += 1;
-            self.last_frontlight_save = Some(pair);
-            self.last_storage = Some(StorageCommand::StoreFrontlight {
-                brightness: pair.0,
-                warmth: pair.1,
-            });
-            if self.state.touch_step_repaint_surface()
-                && self.touch_jump_pending.is_none()
-                && self.type_relayout_pending.is_none()
-            {
-                self.render(app_core::RenderKind::Page);
-            }
+            self.render(app_core::RenderKind::Page);
         }
     }
 
@@ -735,7 +752,7 @@ impl Emulator {
         }
         // As the firmware's app task does, read the board clock before the
         // reducer runs, so the Set clock screen starts from the time now.
-        self.state = self.state.with_clock(self.wall_clock_now());
+        self.read_wall_clock();
         let previous = self.state;
         self.state = self.state.apply_input(self.ctx, event);
         if matches!(event, InputEvent::ButtonRepeat { .. }) && self.state == previous {
@@ -766,23 +783,7 @@ impl Emulator {
             };
             self.canonical_place.insert(self.state.book_id, place);
         }
-        if self.state.frontlight_available
-            && (previous.frontlight_brightness != self.state.frontlight_brightness
-                || previous.frontlight_warmth != self.state.frontlight_warmth)
-        {
-            let pair = (
-                self.state.frontlight_brightness,
-                self.state.frontlight_warmth,
-            );
-            self.frontlight_pwm_count += 1;
-            self.last_frontlight_pwm = Some(pair);
-            self.frontlight_save_count += 1;
-            self.last_frontlight_save = Some(pair);
-            self.last_storage = Some(StorageCommand::StoreFrontlight {
-                brightness: pair.0,
-                warmth: pair.1,
-            });
-        }
+        self.record_light_change(&previous);
         if self.state.input_model == UiInputModel::TouchFirst {
             let mut dispatched_any_command = false;
             let mut awaiting_jump_result = false;
@@ -1047,6 +1048,14 @@ impl Emulator {
     /// as it does on the device, where it would drop the tap in progress.
     pub fn advance_clock(&mut self, now_ms: u32) {
         self.touch_now_ms = now_ms;
+        // A slide keeps the light until the finger lifts.
+        if !self.sleeping
+            && !self.edge_slide.is_active()
+            && self.read_wall_clock()
+            && self.state.touch_screen_shows_warmth()
+        {
+            self.step_repaint_at_ms = Some(now_ms);
+        }
         let Some(at_ms) = self.step_repaint_at_ms else {
             return;
         };
@@ -2248,7 +2257,7 @@ impl Emulator {
             Some(StorageCommand::ExtendSection { .. }) => Some("ExtendSection"),
             Some(StorageCommand::StoreProgress { .. }) => Some("StoreProgress"),
             Some(StorageCommand::StoreSettings { .. }) => Some("StoreSettings"),
-            Some(StorageCommand::StoreFrontlight { .. }) => Some("StoreFrontlight"),
+            Some(StorageCommand::StoreFrontlight(_)) => Some("StoreFrontlight"),
             Some(StorageCommand::LoanSyncMemory) => Some("LoanSyncMemory"),
             Some(StorageCommand::StoreWifiCredentials(_)) => Some("StoreWifiCredentials"),
             Some(StorageCommand::StoreWifiApHint { .. }) => Some("StoreWifiApHint"),
@@ -2291,7 +2300,7 @@ impl Emulator {
             self.frame_epoch = self.frame_epoch.wrapping_add(1);
         }
         self.step_repaint_at_ms = None;
-        self.state = self.state.with_clock(self.wall_clock_now());
+        self.read_wall_clock();
         let request = self.state.render_request(kind);
         let loading_plate = request.view == AppView::Reading
             && ReaderSource::from_book_id(request.book_id).is_sd()

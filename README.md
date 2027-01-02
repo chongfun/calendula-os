@@ -85,6 +85,11 @@ lists what the latest release does.
   edge for brightness and the right edge for warmth. Double-tap Home to
   switch the light on or off. Settings has both controls too, where each tap
   on - or + changes the light at once, and the reader remembers them
+- **Auto warmth**: the light can turn warmer by itself in the evening. Tap
+  Auto on the Warmth row in Settings, turn the schedule on, and choose when it
+  starts, when it is warmest and how warm it gets. It goes back at 7:00. A
+  change you make by hand in the evening lasts until the next step. The clock
+  has to be set first
 - **A clock you set on the device**: Settings has a Clock row. Tap Set, step
   the hours and minutes, and tap Set clock. The reading hub then shows the
   time beside the battery. The same screen switches between the 24-hour and

@@ -6,6 +6,8 @@ use display::font::{
     Alignment, FontFamily, FontSize, FontWeight, LineSpacing, Margins, TypeSettings,
 };
 
+/// The evening warmth schedule and the byte its settings are saved in.
+pub mod auto_warmth;
 /// The X4's battery estimate: an ADC voltage filtered and mapped to a charge.
 pub mod battery;
 /// Where the reader is in the library's folder tree.
@@ -17,6 +19,8 @@ pub mod buttons;
 pub mod storage_loop;
 /// Pure single-contact touch gesture recognizer shared by firmware and emulators.
 pub mod touch;
+
+pub use auto_warmth::{AutoWarmth, AutoWarmthField, AUTO_WARMTH_MORNING_HOUR};
 
 pub const SETTINGS_ITEMS: u8 = 10;
 pub const SETTINGS_ITEMS_WITH_FRONTLIGHT: u8 = 12;
@@ -1534,29 +1538,53 @@ impl WallClock {
     }
 }
 
-/// The time being composed on the Set clock screen, as a frame carries it.
-/// It is two bytes so that [`RenderRequest`] stays inside its size budget.
+/// Which screen Settings shows: its list, or one of the two it opens.
 #[cfg(feature = "touch-ui")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ClockDraft(u16);
+pub enum SettingsScreen {
+    /// The list. Its Warmth row shows whether Auto warmth is on.
+    List(AutoWarmth),
+    /// The Set clock screen, with the time being composed.
+    SetClock(u16),
+    AutoWarmth(AutoWarmth),
+}
 
 #[cfg(feature = "touch-ui")]
-impl ClockDraft {
-    /// Settings shows its list and no time is being composed.
-    pub const NONE: Self = Self(u16::MAX);
+impl SettingsScreen {
+    /// The list, with Auto warmth off.
+    pub const LIST: Self = Self::List(AutoWarmth::OFF);
+}
 
-    pub const fn new(minute_of_day: Option<u16>) -> Self {
-        match minute_of_day {
-            Some(minute) => Self(minute % MINUTES_PER_DAY),
-            None => Self::NONE,
+/// A [`SettingsScreen`] as a frame carries it, in two bytes so that
+/// [`RenderRequest`] stays inside its size budget. Values below
+/// [`MINUTES_PER_DAY`] are a time being composed. The others hold the Auto
+/// warmth settings in the low byte.
+#[cfg(feature = "touch-ui")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackedSettingsScreen(u16);
+
+#[cfg(feature = "touch-ui")]
+impl PackedSettingsScreen {
+    const LIST: u16 = 1 << 14;
+    const AUTO_WARMTH: u16 = 1 << 15;
+
+    pub const fn new(screen: SettingsScreen) -> Self {
+        match screen {
+            SettingsScreen::List(auto) => Self(Self::LIST | auto.as_u8() as u16),
+            SettingsScreen::SetClock(minute) => Self(minute % MINUTES_PER_DAY),
+            SettingsScreen::AutoWarmth(auto) => Self(Self::AUTO_WARMTH | auto.as_u8() as u16),
         }
     }
 
-    pub const fn minute_of_day(self) -> Option<u16> {
+    pub const fn screen(self) -> SettingsScreen {
         if self.0 < MINUTES_PER_DAY {
-            Some(self.0)
+            return SettingsScreen::SetClock(self.0);
+        }
+        let auto = AutoWarmth::from_u8(self.0 as u8);
+        if self.0 & Self::AUTO_WARMTH != 0 {
+            SettingsScreen::AutoWarmth(auto)
         } else {
-            None
+            SettingsScreen::List(auto)
         }
     }
 }
@@ -1684,10 +1712,9 @@ pub struct RenderRequest {
     /// The time of day this frame shows, where it shows one.
     #[cfg(feature = "touch-ui")]
     pub clock: WallClock,
-    /// The time being composed on the Set clock screen, or
-    /// [`ClockDraft::NONE`] when Settings shows its list.
+    /// Which of its screens Settings shows, and what is on it.
     #[cfg(feature = "touch-ui")]
-    pub clock_draft: ClockDraft,
+    pub settings_screen: PackedSettingsScreen,
     /// How this frame writes a time.
     #[cfg(feature = "touch-ui")]
     pub clock_format: ClockFormat,
@@ -1968,10 +1995,7 @@ pub enum StorageCommand {
     },
     /// Save frontlight settings without touching STATEA/B or any book position.
     /// Safe during an unresolved open or before saved reader state is restored.
-    StoreFrontlight {
-        brightness: u8,
-        warmth: u8,
-    },
+    StoreFrontlight(SavedLight),
     /// Hand the EPUB scratch to the wifi task as sync-session heap. One
     /// way: after this the display task refuses scratch-using commands
     /// until the session's software reset reboots the reader.
@@ -2257,7 +2281,7 @@ impl ParkedStorage {
         command: StorageCommand,
         try_send: impl FnOnce(StorageCommand) -> bool,
     ) -> StorageDispatch {
-        if matches!(command, StorageCommand::StoreFrontlight { .. }) {
+        if matches!(command, StorageCommand::StoreFrontlight(_)) {
             // Unlike an OpenBook or StoreProgress, a frontlight request
             // supersedes every earlier unsent frontlight request. Keep it
             // outside the two ordered slots so saturation cannot drop the
@@ -3354,7 +3378,7 @@ impl SyncSession {
                 command,
                 StorageCommand::StoreProgress { .. }
                     | StorageCommand::StoreSettings { .. }
-                    | StorageCommand::StoreFrontlight { .. }
+                    | StorageCommand::StoreFrontlight(_)
                     | StorageCommand::StoreWifiCredentials(_)
                     // Learned at the moment of joining, which is inside the
                     // session; refusing it here would drop every hint.
@@ -4053,9 +4077,9 @@ pub enum LibraryEvent {
         margins: u8,
         clock_format: u8,
     },
-    /// Saved dual-channel frontlight brightness and warmth loaded from
-    /// `/READER/LIGHTA.BIN` / `LIGHTB.BIN`.
-    FrontlightRestored { brightness: u8, warmth: u8 },
+    /// The saved light settings, loaded from `/READER/LIGHTA.BIN` /
+    /// `LIGHTB.BIN`.
+    FrontlightRestored(SavedLight),
     /// A `ClearBookCache` settled. `ok` is false when the row was stale (the
     /// catalog changed under it), could not be resolved, its identity did not
     /// match the cache on card, or something rebuildable survived the delete.
@@ -4483,7 +4507,7 @@ impl LibraryEvent {
                 | Self::CacheCleared { .. }
                 | Self::Restored { .. }
                 | Self::SettingsRestored { .. }
-                | Self::FrontlightRestored { .. }
+                | Self::FrontlightRestored(_)
                 | Self::TitleIndexReady { .. }
                 // The three that settle a `LibraryBrowse`. Dropping one
                 // leaves the Library rail waiting on a move that already
@@ -4990,6 +5014,42 @@ pub struct PersistedAppState {
     pub source_size: u32,
 }
 
+/// The light settings the card keeps: the brightness, the warmth the reader
+/// set by day, and the Auto warmth settings. What the schedule itself does
+/// to the light is not among them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SavedLight {
+    pub brightness: u8,
+    pub warmth: u8,
+    pub auto_warmth: AutoWarmth,
+}
+
+impl SavedLight {
+    /// The record the card keeps, with its levels held to 100.
+    pub const fn record(self) -> proto::nvm::FrontlightRecord {
+        const fn level(value: u8) -> u8 {
+            if value > 100 {
+                100
+            } else {
+                value
+            }
+        }
+        proto::nvm::FrontlightRecord {
+            brightness: level(self.brightness),
+            warmth: level(self.warmth),
+            auto_warmth: self.auto_warmth.as_u8(),
+        }
+    }
+
+    pub const fn from_record(record: proto::nvm::FrontlightRecord) -> Self {
+        Self {
+            brightness: record.brightness,
+            warmth: record.warmth,
+            auto_warmth: AutoWarmth::from_u8(record.auto_warmth),
+        }
+    }
+}
+
 /// Non-typography device settings carried by [`StorageCommand::OpenBook`]
 /// when a successful open must point the global state file (`STATEA`/`STATEB`)
 /// at the newly opened book, separate from departing-book close-out.
@@ -5191,10 +5251,23 @@ pub struct ReaderState {
     /// The board clock's reading as of the last input.
     #[cfg(feature = "touch-ui")]
     pub clock: WallClock,
-    /// The time being composed on the Set clock screen; see
-    /// [`RenderRequest::clock_draft`].
+    /// The time being composed on the Set clock screen, which Settings shows
+    /// while there is one.
     #[cfg(feature = "touch-ui")]
     pub clock_draft: Option<u16>,
+    /// Whether Settings shows its Auto warmth screen.
+    #[cfg(feature = "touch-ui")]
+    pub auto_warmth_open: bool,
+    #[cfg(feature = "touch-ui")]
+    pub auto_warmth: AutoWarmth,
+    /// The warmth the reader set by day, which is the one saved. The light
+    /// itself is at [`frontlight_warmth`](Self::frontlight_warmth).
+    #[cfg(feature = "touch-ui")]
+    pub day_warmth: u8,
+    /// The evening step the reader changed the warmth in by hand. The change
+    /// lasts until the schedule gets to another step.
+    #[cfg(feature = "touch-ui")]
+    pub warmth_held_step: Option<u8>,
 }
 
 impl ReaderState {
@@ -5343,6 +5416,14 @@ impl ReaderState {
             clock: WallClock::ABSENT,
             #[cfg(feature = "touch-ui")]
             clock_draft: None,
+            #[cfg(feature = "touch-ui")]
+            auto_warmth_open: false,
+            #[cfg(feature = "touch-ui")]
+            auto_warmth: AutoWarmth::OFF,
+            #[cfg(feature = "touch-ui")]
+            day_warmth: 0,
+            #[cfg(feature = "touch-ui")]
+            warmth_held_step: None,
         }
     }
 
@@ -5360,12 +5441,151 @@ impl ReaderState {
         self
     }
 
-    /// Copies in the board clock's latest reading. The Set clock screen's
-    /// draft is the reader's own and does not follow it.
+    /// Copies in the board clock's latest reading, and moves the warmth to
+    /// the step Auto warmth has for that time. The Set clock screen's draft
+    /// is the reader's own and does not follow the clock.
     #[cfg(feature = "touch-ui")]
     pub const fn with_clock(mut self, clock: WallClock) -> Self {
         self.clock = clock;
+        self.follow_auto_warmth()
+    }
+
+    #[cfg(feature = "touch-ui")]
+    const fn auto_warmth_step(&self) -> auto_warmth::WarmthStep {
+        self.auto_warmth
+            .at(self.clock.minute_of_day(), self.day_warmth)
+    }
+
+    /// Gives the light the scheduled warmth, unless the reader changed it by
+    /// hand in this same step.
+    #[cfg(feature = "touch-ui")]
+    const fn follow_auto_warmth(mut self) -> Self {
+        if !self.frontlight_available {
+            return self;
+        }
+        let now = self.auto_warmth_step();
+        if let Some(held) = self.warmth_held_step {
+            if held == now.step {
+                return self;
+            }
+        }
+        self.warmth_held_step = None;
+        self.frontlight_warmth = now.warmth;
         self
+    }
+
+    /// Changes the Auto warmth settings. The light takes the warmth they ask
+    /// for at once, over a change made by hand.
+    #[cfg(feature = "touch-ui")]
+    const fn set_auto_warmth(mut self, settings: AutoWarmth) -> Self {
+        if !self.frontlight_available {
+            return self;
+        }
+        self.auto_warmth = settings;
+        self.warmth_held_step = None;
+        self.follow_auto_warmth()
+    }
+
+    /// The light settings to save. A step of the schedule changes none of
+    /// them, and neither does a change by hand that lasts only until the
+    /// next step.
+    pub const fn saved_light(&self) -> SavedLight {
+        SavedLight {
+            brightness: self.frontlight_brightness,
+            #[cfg(feature = "touch-ui")]
+            warmth: self.day_warmth,
+            #[cfg(not(feature = "touch-ui"))]
+            warmth: self.frontlight_warmth,
+            #[cfg(feature = "touch-ui")]
+            auto_warmth: self.auto_warmth,
+            #[cfg(not(feature = "touch-ui"))]
+            auto_warmth: AutoWarmth::OFF,
+        }
+    }
+
+    /// Takes the saved light settings, and puts the light at the warmth they
+    /// give for the time in hand.
+    pub const fn with_saved_light(mut self, saved: SavedLight) -> Self {
+        self = self.set_frontlight_brightness(saved.brightness);
+        #[cfg(not(feature = "touch-ui"))]
+        return self.set_frontlight_warmth(saved.warmth);
+        #[cfg(feature = "touch-ui")]
+        {
+            self.day_warmth = if saved.warmth > 100 {
+                100
+            } else {
+                saved.warmth
+            };
+            self.set_auto_warmth(saved.auto_warmth)
+        }
+    }
+
+    /// Takes the saved light settings after the reader has changed the light,
+    /// and puts what they changed on top. Until the settings load, a warmth
+    /// other than zero was set by hand.
+    #[cfg(feature = "touch-ui")]
+    pub const fn with_late_saved_light(self, saved: SavedLight, keep_brightness: bool) -> Self {
+        let next = self.with_saved_light(SavedLight {
+            brightness: if keep_brightness {
+                self.frontlight_brightness
+            } else {
+                saved.brightness
+            },
+            warmth: saved.warmth,
+            auto_warmth: if self.auto_warmth.as_u8() == AutoWarmth::OFF.as_u8() {
+                saved.auto_warmth
+            } else {
+                self.auto_warmth
+            },
+        });
+        if self.frontlight_warmth == 0 {
+            next
+        } else {
+            next.set_frontlight_warmth(self.frontlight_warmth)
+        }
+    }
+
+    /// Puts back the light settings `before` had, so the two can be compared
+    /// for everything else.
+    pub const fn with_light_of(mut self, before: &Self) -> Self {
+        self.frontlight_brightness = before.frontlight_brightness;
+        self.frontlight_warmth = before.frontlight_warmth;
+        #[cfg(feature = "touch-ui")]
+        {
+            self.day_warmth = before.day_warmth;
+            self.auto_warmth = before.auto_warmth;
+            self.warmth_held_step = before.warmth_held_step;
+        }
+        self
+    }
+
+    /// Whether the screen shows the light's warmth, so a scheduled step owes
+    /// it a repaint: the reader hub, or the Settings page with the Warmth row.
+    #[cfg(feature = "touch-ui")]
+    pub fn touch_screen_shows_warmth(&self) -> bool {
+        if self.touch_hub_light_eligible() {
+            return true;
+        }
+        if self.input_model != UiInputModel::TouchFirst
+            || self.view != AppView::Settings
+            || !matches!(self.settings_screen(), SettingsScreen::List(_))
+        {
+            return false;
+        }
+        let total = touch_settings_row_count(self.frontlight_available, self.clock);
+        let rows = touch_settings_visible_rows(is_portrait(self.orientation), total);
+        let start = clamp_page_start(usize::from(self.touch_viewport_start), total, rows);
+        touch_settings_row_for_key(SettingKey::FrontlightWarmth, self.frontlight_available)
+            .is_some_and(|row| (start..start + rows).contains(&row))
+    }
+
+    #[cfg(feature = "touch-ui")]
+    const fn settings_screen(&self) -> SettingsScreen {
+        match self.clock_draft {
+            Some(draft) => SettingsScreen::SetClock(draft),
+            None if self.auto_warmth_open => SettingsScreen::AutoWarmth(self.auto_warmth),
+            None => SettingsScreen::List(self.auto_warmth),
+        }
     }
 
     /// Selects the board-fixed [`UiInputModel`] before boot render or restore.
@@ -5470,10 +5690,11 @@ impl ReaderState {
             if next.view != AppView::Reading {
                 next.touch_relayout_pending = false;
             }
-            // The Set clock screen lives inside Settings. Any input that
-            // opens or leaves Settings closes it.
+            // The Set clock and Auto warmth screens live inside Settings.
+            // Any input that opens or leaves Settings closes them.
             if self.view != AppView::Settings || next.view != AppView::Settings {
                 next.clock_draft = None;
+                next.auto_warmth_open = false;
             }
             next.settle_type_draft();
             if !ReaderSource::from_book_id(next.book_id).is_sd() {
@@ -5497,16 +5718,35 @@ impl ReaderState {
         self
     }
 
+    /// Set the warmth by hand. By day, or with Auto warmth off, it is the
+    /// warmth the light keeps. In the evening it lasts until the schedule's
+    /// next step, and the daytime warmth stays as it was.
     pub const fn set_frontlight_warmth(mut self, warmth: u8) -> Self {
         if self.frontlight_available {
             self.frontlight_warmth = if warmth > 100 { 100 } else { warmth };
+            #[cfg(feature = "touch-ui")]
+            {
+                let step = self.auto_warmth_step().step;
+                if step == 0 {
+                    self.day_warmth = self.frontlight_warmth;
+                    self.warmth_held_step = None;
+                } else {
+                    self.warmth_held_step = Some(step);
+                }
+            }
         }
         self
     }
 
+    /// Set both channels by hand. A warmth the light already has is not a
+    /// change, so it leaves the schedule as it was.
     pub const fn set_frontlight(self, brightness: u8, warmth: u8) -> Self {
-        self.set_frontlight_brightness(brightness)
-            .set_frontlight_warmth(warmth)
+        let next = self.set_frontlight_brightness(brightness);
+        if warmth == next.frontlight_warmth {
+            next
+        } else {
+            next.set_frontlight_warmth(warmth)
+        }
     }
 
     fn apply_frontlight_toggle(mut self) -> Self {
@@ -5764,6 +6004,11 @@ impl ReaderState {
                     // Leaving the Set clock screen drops its draft. The
                     // clock keeps the time it had.
                     self.clock_draft = None;
+                    return self;
+                }
+                #[cfg(feature = "touch-ui")]
+                if self.auto_warmth_open {
+                    self.auto_warmth_open = false;
                     return self;
                 }
                 let mut return_view = match self.settings_return_origin {
@@ -6944,16 +7189,16 @@ impl ReaderState {
                     clock_format,
                 );
             }
-            LibraryEvent::FrontlightRestored { brightness, warmth } => {
+            LibraryEvent::FrontlightRestored(saved) => {
                 if self.frontlight_available {
-                    self = self.set_frontlight(brightness, warmth);
+                    self = self.with_saved_light(saved);
                 } else {
-                    let clamped = brightness.min(100);
+                    let clamped = saved.brightness.min(100);
                     self.frontlight_brightness = clamped;
                     if clamped > 0 {
                         self.frontlight_saved_brightness = clamped;
                     }
-                    self.frontlight_warmth = warmth.min(100);
+                    self.frontlight_warmth = saved.warmth.min(100);
                 }
             }
         }
@@ -7300,7 +7545,7 @@ impl ReaderState {
             #[cfg(feature = "touch-ui")]
             clock: self.clock,
             #[cfg(feature = "touch-ui")]
-            clock_draft: ClockDraft::new(self.clock_draft),
+            settings_screen: PackedSettingsScreen::new(self.settings_screen()),
             #[cfg(feature = "touch-ui")]
             clock_format: self.clock_format,
             sync_status: self.sync_status,
@@ -7393,7 +7638,7 @@ impl ReaderState {
             },
             frontlight_available: self.frontlight_available,
             frontlight_brightness: self.frontlight_brightness,
-            frontlight_warmth: self.frontlight_warmth,
+            frontlight_warmth: self.saved_light().warmth,
             source_hash: 0,
             source_size: 0,
         }
@@ -8381,7 +8626,7 @@ impl ReaderState {
                 self
             }
             AppView::Settings => {
-                if self.clock_draft.is_some() {
+                if self.clock_draft.is_some() || self.auto_warmth_open {
                     return self;
                 }
                 let total = touch_settings_row_count(self.frontlight_available, self.clock);
@@ -8694,6 +8939,20 @@ impl ReaderState {
                 touch::UiAction::StepClock { .. }
                     | touch::UiAction::SetClock
                     | touch::UiAction::SetClockFormat(_)
+                    | touch::UiAction::Back
+                    | touch::UiAction::Home
+                    | touch::UiAction::LegacyButton(Button::Back)
+            )
+        {
+            return self;
+        }
+        // The Auto warmth screen owns Settings in the same way.
+        if self.view == AppView::Settings
+            && self.auto_warmth_open
+            && !matches!(
+                action,
+                touch::UiAction::SetAutoWarmth(_)
+                    | touch::UiAction::StepAutoWarmth { .. }
                     | touch::UiAction::Back
                     | touch::UiAction::Home
                     | touch::UiAction::LegacyButton(Button::Back)
@@ -9034,11 +9293,37 @@ impl ReaderState {
                     if let Some(draft) = self.clock_draft {
                         // The firmware sees the draft close on this action
                         // and writes the time to the board's clock.
-                        next.clock = WallClock::at(draft);
+                        next = next.with_clock(WallClock::at(draft));
                         next.clock_draft = None;
                     }
                 }
                 next
+            }
+            touch::UiAction::OpenAutoWarmth => {
+                let mut next = self;
+                if self.input_model == UiInputModel::TouchFirst
+                    && self.view == AppView::Settings
+                    && self.frontlight_available
+                    && self.clock.available()
+                {
+                    next.auto_warmth_open = true;
+                }
+                next
+            }
+            touch::UiAction::SetAutoWarmth(on) => {
+                if self.view != AppView::Settings || !self.auto_warmth_open {
+                    return self;
+                }
+                self.set_auto_warmth(self.auto_warmth.with_on(on))
+            }
+            touch::UiAction::StepAutoWarmth { field, up } => {
+                if self.view != AppView::Settings || !self.auto_warmth_open {
+                    return self;
+                }
+                match self.auto_warmth.stepped(field, up) {
+                    Some(settings) => self.set_auto_warmth(settings),
+                    None => self,
+                }
             }
             touch::UiAction::StartPortal => self.start_or_retry_sync(),
             touch::UiAction::StartHotspot => self.start_hotspot(),
@@ -9267,8 +9552,8 @@ pub const TOUCH_STEP_REPAINT_QUIET_MS: u32 = 750;
 pub const TOUCH_STEP_REPAINT_CONTACT_RETRY_MS: u32 = 200;
 
 /// Whether an input was a step whose repaint can wait for the taps to stop:
-/// a light row in Settings or the reader hub, or a digit on the Set clock
-/// screen. The steps are relative, so each tap counts before the frame shows
+/// a light row in Settings or the reader hub, a digit on the Set clock
+/// screen, or an hour or level on the Auto warmth screen. The steps are relative, so each tap counts before the frame shows
 /// the last one. If the step changed anything else, the repaint does not wait.
 #[cfg(feature = "touch-ui")]
 pub fn touch_step_defers_repaint(
@@ -9298,6 +9583,9 @@ pub fn touch_step_defers_repaint(
             let mut stepped = *previous;
             stepped.clock_draft = next.clock_draft;
             stepped
+        }
+        touch::UiAction::StepAutoWarmth { .. } if previous.auto_warmth != next.auto_warmth => {
+            previous.set_auto_warmth(next.auto_warmth)
         }
         _ => return false,
     };
@@ -9356,6 +9644,7 @@ pub fn render_is_hub_light_repaint(shown: &RenderRequest, next: &RenderRequest) 
     relit.last_button = next.last_button;
     relit.frontlight_brightness = next.frontlight_brightness;
     relit.frontlight_warmth = next.frontlight_warmth;
+    relit.settings_screen = next.settings_screen;
     relit.clock = next.clock;
     relit.battery_percent = next.battery_percent;
     relit.requested_at_ms = next.requested_at_ms;
@@ -10892,14 +11181,16 @@ mod tests {
         );
         assert_eq!(parked.len(), PARKED_STORAGE_SLOTS);
 
-        let first = StorageCommand::StoreFrontlight {
+        let first = StorageCommand::StoreFrontlight(SavedLight {
             brightness: 25,
             warmth: 0,
-        };
-        let newest = StorageCommand::StoreFrontlight {
+            auto_warmth: AutoWarmth::OFF,
+        });
+        let newest = StorageCommand::StoreFrontlight(SavedLight {
             brightness: 75,
             warmth: 50,
-        };
+            auto_warmth: AutoWarmth::OFF,
+        });
         assert_eq!(
             parked.dispatch(first, full_channel),
             StorageDispatch::Parked
@@ -10923,10 +11214,11 @@ mod tests {
     fn pending_frontlight_does_not_displace_a_book_open_or_release_sleep_gate() {
         let mut parked = ParkedStorage::new();
         let reader = reading(0, 4, 120);
-        let change = StorageCommand::StoreFrontlight {
+        let change = StorageCommand::StoreFrontlight(SavedLight {
             brightness: 100,
             warmth: 75,
-        };
+            auto_warmth: AutoWarmth::OFF,
+        });
         assert_eq!(
             parked.dispatch(change, full_channel),
             StorageDispatch::Parked
@@ -15645,10 +15937,11 @@ mod tests {
 
         let restored = state.apply_library_event(
             CTX,
-            LibraryEvent::FrontlightRestored {
+            LibraryEvent::FrontlightRestored(SavedLight {
                 brightness: 75,
                 warmth: 100,
-            },
+                auto_warmth: AutoWarmth::OFF,
+            }),
         );
         assert_eq!(restored.frontlight_brightness, 75);
         assert_eq!(restored.frontlight_warmth, 100);
@@ -20545,6 +20838,206 @@ mod tests {
         state
     }
 
+    /// A reader with Auto warmth on from 19:00 to 22:00 up to 75%, who keeps
+    /// the light at 50% and 0% warm by day.
+    #[cfg(feature = "touch-ui")]
+    fn auto_warmth_reader(hour: u16, minute: u16) -> ReaderState {
+        touch_settings_with_clock(WallClock::at(hour * 60 + minute)).with_saved_light(SavedLight {
+            brightness: 50,
+            warmth: 0,
+            auto_warmth: AutoWarmth::OFF.with_on(true),
+        })
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn auto_warmth_moves_the_light_and_nothing_it_saves() {
+        let day = auto_warmth_reader(18, 59);
+        assert_eq!(day.frontlight_warmth, 0);
+        for (hour, minute, warmth) in [
+            (19, 0, 25),
+            (20, 30, 50),
+            (22, 0, 75),
+            (3, 0, 75),
+            (7, 0, 0),
+        ] {
+            let now = day.with_clock(WallClock::at(hour * 60 + minute));
+            assert_eq!(now.frontlight_warmth, warmth, "{hour}:{minute:02}");
+            assert_eq!(now.saved_light(), day.saved_light());
+            assert_eq!(now.persisted(), day.persisted());
+            // A wake at this time restores straight to the same warmth.
+            let woken = auto_warmth_reader(hour, minute);
+            assert_eq!(woken.frontlight_warmth, warmth);
+        }
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn a_warmth_set_by_hand_lasts_until_the_schedule_moves() {
+        let evening = auto_warmth_reader(19, 10);
+        assert_eq!(evening.frontlight_warmth, 25);
+        let by_hand = evening.set_frontlight_warmth(90);
+        let later = by_hand.with_clock(WallClock::at(20 * 60 + 29));
+        assert_eq!(later.frontlight_warmth, 90);
+        assert_eq!(later.saved_light(), evening.saved_light());
+        let stepped = later.with_clock(WallClock::at(20 * 60 + 30));
+        assert_eq!(stepped.frontlight_warmth, 50);
+        // Brightness is not part of the schedule and does not hold it.
+        let brighter = evening.set_frontlight(80, 25);
+        assert_eq!(
+            brighter
+                .with_clock(WallClock::at(20 * 60 + 30))
+                .frontlight_warmth,
+            50
+        );
+
+        // By day a change by hand is the daytime warmth, and it is kept.
+        let day = auto_warmth_reader(12, 0).set_frontlight_warmth(30);
+        assert_eq!(day.saved_light().warmth, 30);
+        let evening = day.with_clock(WallClock::at(19 * 60));
+        assert_eq!(evening.frontlight_warmth, 50);
+        let morning = evening.with_clock(WallClock::at(7 * 60));
+        assert_eq!(morning.frontlight_warmth, 30);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn auto_warmth_waits_for_a_clock_with_a_time() {
+        let evening = auto_warmth_reader(22, 0);
+        let lost = evening.with_clock(WallClock::UNSET);
+        assert_eq!(lost.frontlight_warmth, 0);
+        // With no time to go by, a change by hand is the daytime warmth.
+        let by_hand = lost.set_frontlight_warmth(25);
+        assert_eq!(by_hand.saved_light().warmth, 25);
+        let set = by_hand.with_clock(WallClock::at(22 * 60));
+        assert_eq!(set.frontlight_warmth, 75);
+
+        // Setting the clock from Settings moves the light in the same input.
+        let mut state = touch_action(lost, touch::UiAction::OpenClock);
+        state.clock_draft = Some(20 * 60 + 30);
+        let set = touch_action(state, touch::UiAction::SetClock);
+        assert_eq!(set.frontlight_warmth, 50);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn the_auto_warmth_screen_changes_the_schedule_at_once() {
+        use touch::UiAction;
+        let list = touch_settings_with_clock(WallClock::at(22 * 60)).set_frontlight(50, 10);
+        let step = |field, up| UiAction::StepAutoWarmth { field, up };
+        // The list itself does not take the screen's actions.
+        assert_eq!(touch_action(list, UiAction::SetAutoWarmth(true)), list);
+
+        let open = touch_action(list, UiAction::OpenAutoWarmth);
+        assert!(open.auto_warmth_open);
+        assert_eq!(
+            touch_action(open, UiAction::OpenClock),
+            open,
+            "a tap meant for the list does nothing behind the screen"
+        );
+        let on = touch_action(open, UiAction::SetAutoWarmth(true));
+        assert_eq!(on.frontlight_warmth, 75);
+        assert_eq!(on.saved_light().warmth, 10);
+
+        let warmer = touch_action(on, step(AutoWarmthField::Warmest, true));
+        assert_eq!(warmer.frontlight_warmth, 100);
+        let event = |action| InputEvent::Touch {
+            action,
+            frame_epoch: 0,
+        };
+        assert!(touch_step_defers_repaint(
+            event(step(AutoWarmthField::Warmest, true)),
+            &on,
+            &warmer
+        ));
+        // At the end of its range the step changes nothing.
+        assert_eq!(
+            touch_action(warmer, step(AutoWarmthField::Warmest, true)),
+            warmer
+        );
+
+        // A change to the schedule goes over a warmth set by hand.
+        let held = warmer.set_frontlight_warmth(40);
+        let off = touch_action(held, UiAction::SetAutoWarmth(false));
+        assert_eq!(off.frontlight_warmth, 10);
+        assert_eq!(off.saved_light().auto_warmth.warmest(), 100);
+
+        let back = touch_action(off, UiAction::Back);
+        assert!(!back.auto_warmth_open);
+        assert_eq!(back.view, AppView::Settings);
+        let home = touch_action(open, UiAction::Home);
+        assert!(!home.auto_warmth_open);
+
+        // No light or no clock leaves no way in.
+        let absent = touch_settings_with_clock(WallClock::ABSENT);
+        assert!(!touch_action(absent, UiAction::OpenAutoWarmth).auto_warmth_open);
+        let unlit = list.with_frontlight_available(false);
+        assert!(!touch_action(unlit, UiAction::OpenAutoWarmth).auto_warmth_open);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn a_change_made_before_the_saved_light_loads_goes_on_top_of_it() {
+        let saved = SavedLight {
+            brightness: 75,
+            warmth: 10,
+            auto_warmth: AutoWarmth::OFF.with_on(true),
+        };
+        let evening = touch_settings_with_clock(WallClock::at(22 * 60));
+        let brighter = evening
+            .set_frontlight_brightness(30)
+            .with_late_saved_light(saved, true);
+        assert_eq!(brighter.frontlight_warmth, 75);
+        assert_eq!(
+            brighter.saved_light(),
+            SavedLight {
+                brightness: 30,
+                ..saved
+            }
+        );
+        let warmer = evening
+            .set_frontlight_warmth(40)
+            .with_late_saved_light(saved, false);
+        assert_eq!(warmer.frontlight_warmth, 40);
+        assert_eq!(warmer.saved_light(), saved);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn only_a_screen_with_the_warmth_on_it_owes_a_scheduled_step_a_repaint() {
+        let list = auto_warmth_reader(22, 0);
+        let row = touch_settings_row_for_key(SettingKey::FrontlightWarmth, true).unwrap();
+        let total = touch_settings_row_count(true, list.clock);
+        let rows = touch_settings_visible_rows(is_portrait(list.orientation), total);
+        assert_eq!(list.touch_screen_shows_warmth(), row < rows);
+        let mut scrolled = list;
+        scrolled.touch_viewport_start = row as u16;
+        assert!(scrolled.touch_screen_shows_warmth());
+        let clock = touch_action(scrolled, touch::UiAction::OpenClock);
+        assert!(!clock.touch_screen_shows_warmth());
+        let auto = touch_action(scrolled, touch::UiAction::OpenAutoWarmth);
+        assert!(!auto.touch_screen_shows_warmth());
+        let mut home = list;
+        home.view = AppView::Home;
+        assert!(!home.touch_screen_shows_warmth());
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn a_frame_carries_every_settings_screen_in_two_bytes() {
+        for byte in 0..=u8::MAX {
+            let auto = AutoWarmth::from_u8(byte);
+            for screen in [SettingsScreen::List(auto), SettingsScreen::AutoWarmth(auto)] {
+                assert_eq!(PackedSettingsScreen::new(screen).screen(), screen);
+            }
+        }
+        for minute in 0..MINUTES_PER_DAY {
+            let screen = SettingsScreen::SetClock(minute);
+            assert_eq!(PackedSettingsScreen::new(screen).screen(), screen);
+        }
+        assert_eq!(core::mem::size_of::<PackedSettingsScreen>(), 2);
+    }
+
     #[cfg(feature = "touch-ui")]
     #[test]
     fn clock_digit_groups_wrap_on_their_own() {
@@ -20887,10 +21380,15 @@ mod tests {
         // The frame carries the clock and the draft to the renderer.
         let request = stepped.render_request(RenderKind::Page);
         assert_eq!(request.clock, WallClock::at(600));
-        assert_eq!(request.clock_draft.minute_of_day(), Some(610));
         assert_eq!(
-            back.render_request(RenderKind::Page).clock_draft,
-            ClockDraft::NONE
+            request.settings_screen.screen(),
+            SettingsScreen::SetClock(610)
+        );
+        assert_eq!(
+            back.render_request(RenderKind::Page)
+                .settings_screen
+                .screen(),
+            SettingsScreen::LIST
         );
     }
 

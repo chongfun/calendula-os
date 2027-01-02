@@ -1,0 +1,68 @@
+# TouchFirst Settings in portrait with Auto warmth on: the Auto button on the
+# Warmth row is filled. The schedule gets to its last step while the list is
+# up, and the row is drawn again with the new warmth.
+input_model = "touch-first"
+frontlight = true
+clock = "21:59"
+
+# Home dock: Settings.
+[[steps]]
+touch = "down"
+x = 400
+y = 768
+advance_ms = 200
+
+[[steps]]
+touch = "up"
+x = 400
+y = 768
+advance_ms = 40
+
+# Warmth row: Auto.
+[[steps]]
+touch = "down"
+x = 203
+y = 650
+advance_ms = 200
+
+[[steps]]
+touch = "up"
+x = 203
+y = 650
+advance_ms = 40
+
+# Schedule row: On.
+[[steps]]
+touch = "down"
+x = 400
+y = 90
+advance_ms = 200
+
+[[steps]]
+touch = "up"
+x = 400
+y = 90
+advance_ms = 40
+
+# Footer: back to the list.
+[[steps]]
+touch = "down"
+x = 240
+y = 770
+advance_ms = 200
+
+[[steps]]
+touch = "up"
+x = 240
+y = 770
+advance_ms = 40
+
+# A minute goes by with no touch.
+[[steps]]
+advance_ms = 60000
+
+[expect]
+clock = "22:00"
+view = "Settings"
+orientation = "portrait-left"
+frontlight_warmth = 75

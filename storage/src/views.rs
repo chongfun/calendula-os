@@ -1671,7 +1671,7 @@ pub fn sleep_request_from_saved_state(
         #[cfg(feature = "touch-ui")]
         clock: app_core::WallClock::ABSENT,
         #[cfg(feature = "touch-ui")]
-        clock_draft: app_core::ClockDraft::NONE,
+        settings_screen: app_core::PackedSettingsScreen::new(app_core::SettingsScreen::LIST),
         #[cfg(feature = "touch-ui")]
         clock_format: app_core::ClockFormat::TwentyFourHour,
         sync_status: SyncStatus::NotConfigured,

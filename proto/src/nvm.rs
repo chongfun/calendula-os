@@ -408,7 +408,11 @@ impl WifiApHintRecord {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrontlightRecord {
     pub brightness: u8,
+    /// The warmth the reader set by day.
     pub warmth: u8,
+    /// The Auto warmth settings, packed by `app_core::AutoWarmth`. Zero is
+    /// off. Older firmware wrote zero here and does not read it.
+    pub auto_warmth: u8,
 }
 
 impl FrontlightRecord {
@@ -422,7 +426,7 @@ impl FrontlightRecord {
         out[4] = Self::VERSION;
         out[5] = self.brightness.min(100);
         out[6] = self.warmth.min(100);
-        out[7] = 0;
+        out[7] = self.auto_warmth;
         let checksum = checksum(&out[..8]);
         write_u32(&mut out, 8, checksum);
         out
@@ -441,7 +445,11 @@ impl FrontlightRecord {
         if brightness > 100 || warmth > 100 {
             return None;
         }
-        Some(Self { brightness, warmth })
+        Some(Self {
+            brightness,
+            warmth,
+            auto_warmth: bytes[7],
+        })
     }
 }
 
@@ -1207,9 +1215,23 @@ mod tests {
         let rec = FrontlightRecord {
             brightness: 50,
             warmth: 75,
+            auto_warmth: 0xA5,
         };
         let encoded = rec.encode();
         assert_eq!(FrontlightRecord::decode(&encoded), Some(rec));
+
+        // A card from firmware without Auto warmth has zero in its byte.
+        let mut older = encoded;
+        older[7] = 0;
+        let sum = checksum(&older[..8]);
+        write_u32(&mut older, 8, sum);
+        assert_eq!(
+            FrontlightRecord::decode(&older),
+            Some(FrontlightRecord {
+                auto_warmth: 0,
+                ..rec
+            })
+        );
 
         let mut bad_sum = encoded;
         bad_sum[5] ^= 1;
