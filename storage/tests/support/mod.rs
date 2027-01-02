@@ -90,6 +90,7 @@ pub struct Disk {
     refuse_reads: Rc<Cell<u32>>,
     fail_after: Rc<Cell<Option<u32>>>,
     land_failing: Rc<Cell<bool>>,
+    fail_once: Rc<Cell<bool>>,
     failed: Rc<Cell<bool>>,
     read_fault: Rc<Cell<Option<u32>>>,
     book_reads: Rc<Cell<Option<BookReads>>>,
@@ -143,7 +144,16 @@ impl Disk {
         self.refuse_writes.set(0);
         self.fail_after.set(Some(count));
         self.land_failing.set(false);
+        self.fail_once.set(false);
         self.failed.set(false);
+    }
+
+    /// Land the next `count` write commands, then refuse one, landing
+    /// nothing, as a card with a passing fault does. Writes after that one
+    /// land normally.
+    pub fn refuse_write_after(&self, count: u32) {
+        self.fail_after_writes(count);
+        self.fail_once.set(true);
     }
 
     /// Land the next `count` write commands, then land one more and report it
@@ -397,6 +407,9 @@ impl BlockDevice for Disk {
             if left == 0 {
                 self.failed.set(true);
                 if !self.land_failing.get() {
+                    if self.fail_once.get() {
+                        self.fail_after.set(None);
+                    }
                     return Err(DiskError);
                 }
                 self.fail_after.set(None);
@@ -529,6 +542,7 @@ impl Card {
                 refuse_reads: Rc::new(Cell::new(0)),
                 fail_after: Rc::new(Cell::new(None)),
                 land_failing: Rc::new(Cell::new(false)),
+                fail_once: Rc::new(Cell::new(false)),
                 failed: Rc::new(Cell::new(false)),
                 read_fault: Rc::new(Cell::new(None)),
                 book_reads: Rc::default(),

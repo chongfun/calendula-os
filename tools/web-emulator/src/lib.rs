@@ -7,6 +7,7 @@
 #![deny(unsafe_code)]
 
 mod books;
+mod canvas;
 mod library;
 
 use app_core::{
@@ -19,7 +20,7 @@ use app_core::{
 };
 use books::{BookStore, SHELF};
 use display::epd::RefreshMode;
-use display::fb::{FbFrame, Framebuffer};
+use display::fb::Framebuffer;
 use display::font::{draw_text, literata, measure_text, FontStyle, TypeSettings};
 use display::{HEIGHT, WIDTH};
 use library::Row;
@@ -31,9 +32,6 @@ use ui::app_render::{
 use ui::hit_map::HitMap;
 use ui::reading::ReadingBlocks;
 use ui::{UiBook, UiLibraryStatus, UiTocItem};
-
-const PAPER: [u8; 3] = [238, 236, 226];
-const INK: [u8; 3] = [22, 22, 20];
 
 /// Simulated card latencies, in ms of the caller's clock.
 const OPEN_BOOK_MS: f64 = 650.0;
@@ -63,6 +61,38 @@ enum Op {
     /// Repaint the Settings light labels once the steps have stopped, as the
     /// firmware's app task holds it. Any render in between drops it.
     StepRepaint,
+}
+
+/// A screen the page's buttons can put the reader on, through `x4_show`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Screen {
+    Home,
+    Library,
+    /// A page of the book being read.
+    Page,
+    Contents,
+    /// The touch shell's Type sheet, over the page.
+    Type,
+    /// The touch shell's reading hub, which holds the light tracks.
+    Light,
+    Wireless,
+    Settings,
+}
+
+impl Screen {
+    const fn from_word(word: u32) -> Option<Self> {
+        Some(match word {
+            0 => Self::Home,
+            1 => Self::Library,
+            2 => Self::Page,
+            3 => Self::Contents,
+            4 => Self::Type,
+            5 => Self::Light,
+            6 => Self::Wireless,
+            7 => Self::Settings,
+            _ => return None,
+        })
+    }
 }
 
 struct WebTypeRelayout {
@@ -125,6 +155,11 @@ struct WebEmulator {
     light_repaint: bool,
     down_hit_map: Option<HitMap>,
     last_gesture: Option<GestureEvent>,
+    /// A screen `show` is on its way to, waiting for the book to open.
+    show_pending: Option<Screen>,
+    /// Set while `show` walks to a screen: the steps on the way draw
+    /// nothing, and the screen it ends on is the one frame.
+    staging: bool,
 }
 
 impl WebEmulator {
@@ -173,6 +208,8 @@ impl WebEmulator {
             light_repaint: false,
             down_hit_map: None,
             last_gesture: None,
+            show_pending: None,
+            staging: false,
         };
         emu.state = emu.state.apply_library_event(
             emu.ctx,
@@ -357,6 +394,7 @@ impl WebEmulator {
     }
 
     fn home_tap(&mut self, now: f64) {
+        self.show_pending = None;
         self.cancel_active_touch_for_conflict(now);
         if self.sleeping {
             return;
@@ -399,6 +437,7 @@ impl WebEmulator {
     }
 
     fn input(&mut self, button: Button, now: f64) {
+        self.show_pending = None;
         self.cancel_active_touch_for_conflict(now);
         if button == Button::Power {
             if self.sleeping {
@@ -639,7 +678,7 @@ impl WebEmulator {
             );
         }
 
-        let sync_start = self.state.sync_start_since(&previous);
+        let sync_start = self.state.sync_command_since(&previous);
         if sync_start.is_some()
             || (previous.sync_status == SyncStatus::ForgetPending
                 && self.state.sync_status == SyncStatus::NotConfigured
@@ -797,6 +836,12 @@ impl WebEmulator {
     /// and the boot's scan relists the root. Without this the page woke with the reading
     /// key sheet or the actions sheet still up, acting on the next press.
     fn wake(&mut self) {
+        self.reset_to_home();
+        self.render(RenderKind::Page);
+    }
+
+    /// Home as a wake leaves it, with nothing drawn yet.
+    fn reset_to_home(&mut self) {
         let touch_config = self.touch.config();
         self.touch = TouchRecognizer::with_config(touch_config).unwrap_or_default();
         self.down_hit_map = None;
@@ -822,7 +867,179 @@ impl WebEmulator {
                 0,
             ),
         );
+    }
+
+    /// Whether this board has `screen`. The key boards set their type in
+    /// Settings and have no light.
+    fn can_show(&self, screen: Screen) -> bool {
+        let touch_first = self.state.input_model == app_core::UiInputModel::TouchFirst;
+        match screen {
+            Screen::Type => touch_first,
+            Screen::Light => touch_first && self.state.frontlight_available,
+            _ => true,
+        }
+    }
+
+    /// Put the reader on `screen` in one frame. It starts from Home as a wake
+    /// does and goes on with the reader's own inputs, none of which turns a
+    /// page or picks a book. False when the board has no such screen.
+    fn show(&mut self, screen: Screen, now: f64) -> bool {
+        if !self.can_show(screen) {
+            return false;
+        }
+        self.latest_now = self.latest_now.max(now);
+        self.show_pending = None;
+        self.cancel_active_touch_for_conflict(now);
+        self.staging = true;
+        if !self.sleeping {
+            // Keep a type choice still on the sheet and end a Wi-Fi session,
+            // the same steps a sleep takes.
+            self.settle_type_choice(now);
+            self.ops.retain(|(_, op)| !matches!(op, Op::Sync(_)));
+        }
+        self.reset_to_home();
+        match screen {
+            Screen::Home => {}
+            Screen::Library => self.leave_home(AppView::Library, now),
+            Screen::Wireless => self.leave_home(AppView::Wireless, now),
+            Screen::Settings => self.leave_home(AppView::Settings, now),
+            Screen::Page | Screen::Contents | Screen::Type | Screen::Light => {
+                self.leave_home(AppView::Reading, now);
+                self.show_pending = Some(screen);
+                self.land_show(now);
+            }
+        }
+        self.staging = false;
         self.render(RenderKind::Page);
+        true
+    }
+
+    /// Leave Home for `view` the way the reader does: the touch shell's own
+    /// action, or the key that Home gives the view on a key board.
+    fn leave_home(&mut self, view: AppView, now: f64) {
+        let event = if self.state.input_model == app_core::UiInputModel::TouchFirst {
+            InputEvent::Touch {
+                action: UiAction::OpenView(view),
+                frame_epoch: self.frame_seq,
+            }
+        } else {
+            let action = match view {
+                AppView::Library => Button::Back,
+                AppView::Reading => Button::Confirm,
+                AppView::Wireless => Button::Previous,
+                AppView::Settings => Button::Next,
+                AppView::Home | AppView::Chapters => return,
+            };
+            let Some(button) = app_core::physical_key_for(
+                AppView::Home,
+                self.state.orientation,
+                self.state.front_buttons,
+                action,
+            ) else {
+                return;
+            };
+            InputEvent::Sample {
+                button: Some(button),
+                battery_percent: 87,
+            }
+        };
+        self.apply_input_event(event, false, now);
+    }
+
+    /// Open the book at once when its text is here and go on to the screen.
+    /// A book the page is still fetching leaves the rest to `tick`.
+    fn land_show(&mut self, now: f64) {
+        if self.state.view != AppView::Reading {
+            self.show_pending = None;
+            return;
+        }
+        let owed = self
+            .ops
+            .iter()
+            .position(|(_, op)| matches!(op, Op::FinishOpen { .. }));
+        if let Some(index) = owed {
+            let (_, op) = self.ops[index];
+            let Op::FinishOpen {
+                book_index,
+                resume,
+                chapter,
+            } = op
+            else {
+                return;
+            };
+            if !has_book_text(book_index) {
+                return;
+            }
+            self.ops.remove(index);
+            self.finish_open(book_index, resume, chapter);
+        }
+        self.arrive_show(now);
+    }
+
+    /// The last steps of a `show`, from the open book's page.
+    fn arrive_show(&mut self, now: f64) {
+        let Some(screen) = self.show_pending.take() else {
+            return;
+        };
+        if self.sleeping || self.state.view != AppView::Reading {
+            return;
+        }
+        let touch_first = self.state.input_model == app_core::UiInputModel::TouchFirst;
+        let touch = |emu: &mut Self, action: UiAction| {
+            let event = InputEvent::Touch {
+                action,
+                frame_epoch: emu.frame_seq,
+            };
+            emu.apply_input_event(event, false, now);
+        };
+        match screen {
+            Screen::Contents if touch_first => {
+                touch(self, UiAction::OpenView(AppView::Chapters));
+            }
+            Screen::Contents => {
+                // Confirm opens Contents. In portrait the first press only
+                // brings up the key sheet, so it takes two.
+                for _ in 0..2 {
+                    if self.state.view != AppView::Reading {
+                        break;
+                    }
+                    let Some(button) = app_core::physical_key_for(
+                        AppView::Reading,
+                        self.state.orientation,
+                        self.state.front_buttons,
+                        Button::Confirm,
+                    ) else {
+                        break;
+                    };
+                    self.apply_input_event(
+                        InputEvent::Sample {
+                            button: Some(button),
+                            battery_percent: 87,
+                        },
+                        false,
+                        now,
+                    );
+                }
+            }
+            Screen::Light => {
+                touch(
+                    self,
+                    UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
+                );
+            }
+            Screen::Type => {
+                touch(
+                    self,
+                    UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
+                );
+                touch(
+                    self,
+                    UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchTypeSheet),
+                );
+            }
+            Screen::Home | Screen::Library | Screen::Page | Screen::Wireless | Screen::Settings => {
+            }
+        }
     }
 
     fn tick(&mut self, now: f64) {
@@ -857,6 +1074,14 @@ impl WebEmulator {
                         // Body still in flight from the page; keep the
                         // loading plate up and poll again shortly.
                         self.ops.push((now + 50.0, op));
+                    } else if self.show_pending.is_some() {
+                        // The book a `show` was waiting for: its page and
+                        // the rest of the way are one frame.
+                        self.staging = true;
+                        self.finish_open(book_index, resume, chapter);
+                        self.arrive_show(now);
+                        self.staging = false;
+                        self.render(RenderKind::Page);
                     } else {
                         self.finish_open(book_index, resume, chapter)
                     }
@@ -1162,6 +1387,7 @@ impl WebEmulator {
     }
 
     fn restore(&mut self, snapshot: [u32; 11]) {
+        self.show_pending = None;
         self.cancel_touch_jump();
         self.cancel_type_relayout();
         self.cached_layouts.clear();
@@ -1395,7 +1621,8 @@ impl WebEmulator {
         // Async work keeps completing while asleep (a book body arriving for
         // a pending FinishOpen, sync ops); state may hydrate, but nothing
         // may paint over the sleep screen. Waking re-renders explicitly.
-        if self.sleeping {
+        // A `show` on its way draws once, where it ends up.
+        if self.sleeping || self.staging {
             return;
         }
         self.ops.retain(|(_, op)| !matches!(op, Op::StepRepaint));
@@ -1495,6 +1722,9 @@ impl WebEmulator {
         if !carried {
             self.frame_seq = self.frame_seq.wrapping_add(1);
         }
+        if let Some(prompt_id) = request.firmware_prompt_id() {
+            self.state = self.state.apply_firmware_prompt_shown(prompt_id);
+        }
     }
 
     fn touch_open_pending(&self) -> bool {
@@ -1511,7 +1741,11 @@ impl WebEmulator {
     }
 
     fn touch_down(&mut self, x: u32, y: u32, now: f64) {
-        if self.sleeping || self.touch_open_pending() {
+        if self.sleeping {
+            return;
+        }
+        self.show_pending = None;
+        if self.touch_open_pending() {
             return;
         }
         let fw = self.fb.frame_width();
@@ -1782,25 +2016,8 @@ impl WebEmulator {
         }
     }
 
-    /// Convert the panel-mounted framebuffer (rows mirrored for the X4's
-    /// upside-down panel) to viewer-oriented RGBA.
     fn blit(&mut self) {
-        let flip_y = !display::DEVICE_IS_X3;
-        for y in 0..HEIGHT {
-            let src_y = if flip_y { HEIGHT - 1 - y } else { y };
-            for x in 0..WIDTH {
-                let color = if self.fb.native_pixel(x, src_y) {
-                    PAPER
-                } else {
-                    INK
-                };
-                let offset = (y * WIDTH + x) * 4;
-                self.rgba[offset] = color[0];
-                self.rgba[offset + 1] = color[1];
-                self.rgba[offset + 2] = color[2];
-                self.rgba[offset + 3] = 255;
-            }
-        }
+        canvas::blit(&self.fb, &mut self.rgba);
     }
 }
 
@@ -1928,61 +2145,6 @@ fn now_ms_u32(now: f64) -> u32 {
     }
 }
 
-/// Maps normalized visual canvas coordinates `(u, v)` (`0.0..1.0` inside the
-/// CSS-transformed canvas rect) onto logical drawing-frame coordinates, matching
-/// `web/index.html`'s pointer mapper across `.device.portrait`, `.device.buttons-up`,
-/// and X4 `blit()` Y-flip.
-#[cfg(test)]
-pub fn web_client_to_logical(
-    u: f32,
-    v: f32,
-    orientation: DisplayOrientation,
-) -> Option<TouchPoint> {
-    web_client_to_logical_with_clamp(u, v, orientation, false)
-}
-
-/// Maps normalized visual canvas coordinates `(u, v)` into logical frame
-/// coordinates, optionally clamping out-of-range coordinates into `[0, 1)`
-/// during active drag/release tracking.
-pub fn web_client_to_logical_with_clamp(
-    u: f32,
-    v: f32,
-    orientation: DisplayOrientation,
-    clamp: bool,
-) -> Option<TouchPoint> {
-    if !u.is_finite() || !v.is_finite() {
-        return None;
-    }
-    if !clamp && (!(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v)) {
-        return None;
-    }
-    let u = u.clamp(0.0, 0.999_999);
-    let v = v.clamp(0.0, 0.999_999);
-    let (cx, cy) = match orientation {
-        DisplayOrientation::LandscapeButtonsBottom => (u, v),
-        DisplayOrientation::LandscapeButtonsTop => (1.0 - u, 1.0 - v),
-        DisplayOrientation::PortraitButtonsLeft | DisplayOrientation::PortraitButtonsRight => {
-            (1.0 - v, u)
-        }
-    };
-    let nx = ((cx.clamp(0.0, 0.999_999) * WIDTH as f32).floor() as usize).min(WIDTH - 1);
-    let src_y = ((cy.clamp(0.0, 0.999_999) * HEIGHT as f32).floor() as usize).min(HEIGHT - 1);
-    let ny = if display::DEVICE_IS_X3 {
-        src_y
-    } else {
-        HEIGHT - 1 - src_y
-    };
-    let frame = match orientation {
-        DisplayOrientation::LandscapeButtonsBottom => FbFrame::Landscape,
-        DisplayOrientation::LandscapeButtonsTop => FbFrame::LandscapeFlipped,
-        DisplayOrientation::PortraitButtonsLeft | DisplayOrientation::PortraitButtonsRight => {
-            FbFrame::Portrait
-        }
-    };
-    let (lx, ly) = frame.native_to_frame(nx, ny)?;
-    Some(TouchPoint::new(lx as u16, ly as u16))
-}
-
 // ---------------------------------------------------------------------------
 // Raw wasm ABI. Single-threaded in the browser; Mutex keeps the statics safe
 // under `#![deny(unsafe_code)]` and coordinates unit tests. `Box` keeps
@@ -2080,6 +2242,31 @@ pub extern "C" fn x4_home_tap(now_ms: f64) {
     with_emulator(|emu| emu.home_tap(now_ms));
 }
 
+/// Put the reader on a screen, for the page's buttons: 0 Home, 1 Library,
+/// 2 a page of the book, 3 Contents, 4 the Type sheet, 5 the light controls,
+/// 6 Wireless, 7 Settings. Returns 0 when the board has no such screen.
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn x4_show(screen: u32, now_ms: f64) -> u32 {
+    let Some(screen) = Screen::from_word(screen) else {
+        return 0;
+    };
+    with_emulator(|emu| u32::from(emu.show(screen, now_ms)))
+}
+
+/// Whether `x4_show` can reach `screen` on this board, so the page can leave
+/// out a button that would do nothing.
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn x4_can_show(screen: u32) -> u32 {
+    let Some(screen) = Screen::from_word(screen) else {
+        return 0;
+    };
+    with_emulator(|emu| u32::from(emu.can_show(screen)))
+}
+
 // Exported wasm C ABI symbol.
 #[allow(unsafe_code)]
 #[no_mangle]
@@ -2138,17 +2325,7 @@ pub extern "C" fn x4_touch_cancel(now_ms: f64) {
 #[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_canvas_to_logical(u: f32, v: f32, orientation: u32, clamp: u32) -> u32 {
-    let orientation = match orientation {
-        0 => DisplayOrientation::LandscapeButtonsBottom,
-        1 => DisplayOrientation::LandscapeButtonsTop,
-        2 => DisplayOrientation::PortraitButtonsLeft,
-        3 => DisplayOrientation::PortraitButtonsRight,
-        _ => return u32::MAX,
-    };
-    match web_client_to_logical_with_clamp(u, v, orientation, clamp != 0) {
-        Some(pt) => (u32::from(pt.x) << 16) | u32::from(pt.y),
-        None => u32::MAX,
-    }
+    canvas::packed_point(u, v, orientation, clamp != 0)
 }
 
 // Exported wasm C ABI symbol.
@@ -2319,7 +2496,17 @@ pub extern "C" fn x4_book_ready(index: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use canvas::{web_client_to_logical_with_clamp, INK};
+    use display::fb::FbFrame;
     use std::sync::{Mutex, PoisonError};
+
+    fn web_client_to_logical(
+        u: f32,
+        v: f32,
+        orientation: DisplayOrientation,
+    ) -> Option<TouchPoint> {
+        web_client_to_logical_with_clamp(u, v, orientation, false)
+    }
 
     /// The book bodies and the page's delivery buffer are process-wide
     /// statics, so tests take turns.
@@ -4845,5 +5032,308 @@ mod tests {
                 .chapter_ticks,
             ChapterTicks::NONE
         );
+    }
+
+    const SCREENS: [Screen; 8] = [
+        Screen::Home,
+        Screen::Library,
+        Screen::Page,
+        Screen::Contents,
+        Screen::Type,
+        Screen::Light,
+        Screen::Wireless,
+        Screen::Settings,
+    ];
+
+    /// What the page writes to storage after a frame: each book's place and
+    /// the snapshot, whose first three words are the book and its page.
+    fn saved(emu: &mut WebEmulator) -> ([u32; SHELF.len()], [u32; 11]) {
+        emu.refresh_place_words();
+        emu.refresh_snapshot();
+        (emu.place_words, emu.snapshot)
+    }
+
+    /// A touch board, as the page sets one up, with nothing left to load.
+    fn booted_touch() -> (WebEmulator, f64) {
+        let mut emu = booted();
+        emu.set_input_model(app_core::UiInputModel::TouchFirst);
+        emu.set_frontlight_available(true);
+        let now = settle(&mut emu, 3000.0);
+        (emu, now)
+    }
+
+    #[test]
+    fn show_reaches_each_touch_screen_in_one_frame() {
+        use app_core::ReadingOverlay;
+
+        let _turn = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut emu, mut now) = booted_touch();
+        for (screen, view, overlay) in [
+            (Screen::Library, AppView::Library, ReadingOverlay::None),
+            (Screen::Page, AppView::Reading, ReadingOverlay::None),
+            (Screen::Contents, AppView::Chapters, ReadingOverlay::None),
+            (
+                Screen::Type,
+                AppView::Reading,
+                ReadingOverlay::TouchTypeSheet,
+            ),
+            (Screen::Light, AppView::Reading, ReadingOverlay::TouchHub),
+            (Screen::Wireless, AppView::Wireless, ReadingOverlay::None),
+            (Screen::Settings, AppView::Settings, ReadingOverlay::None),
+            (Screen::Home, AppView::Home, ReadingOverlay::None),
+        ] {
+            let frames = emu.present_seq;
+            now += 100.0;
+            assert!(emu.show(screen, now), "{screen:?}");
+            assert_eq!(
+                (emu.state.view, emu.state.reading_overlay),
+                (view, overlay),
+                "{screen:?}"
+            );
+            assert_eq!(emu.present_seq, frames + 1, "{screen:?} is one frame");
+            if screen == Screen::Light {
+                assert!(emu.displayed_hit_map.is_hub_with_light_tracks());
+            }
+            now = settle(&mut emu, now);
+            assert_eq!(
+                (emu.state.view, emu.state.reading_overlay),
+                (view, overlay),
+                "{screen:?} stays"
+            );
+            assert_eq!(
+                emu.present_seq,
+                frames + 1,
+                "{screen:?} draws nothing later"
+            );
+        }
+
+        // The frame a show leaves takes taps like any other.
+        emu.show(Screen::Library, now);
+        tap_target(
+            &mut emu,
+            &mut now,
+            UiAction::ListRow {
+                view: AppView::Library,
+                row: 0,
+                toggle_expand: false,
+            },
+        );
+        assert_eq!(emu.state.view, AppView::Reading);
+    }
+
+    #[test]
+    fn show_leaves_every_saved_place_alone() {
+        let _turn = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        for touch_first in [false, true] {
+            let mut emu = booted();
+            let mut now = 3000.0;
+            press(&mut emu, &mut now, &[Button::Confirm]);
+            turn_pages(&mut emu, &mut now, 20);
+            open_root_row(&mut emu, &mut now, CAROL_ROW);
+            turn_pages(&mut emu, &mut now, 2);
+            // A larger size puts each place inside a page, where reading the
+            // place off the page again would move it.
+            let (places, mut snapshot) = saved(&mut emu);
+            snapshot[5] = (snapshot[5] + 1) % 3;
+            let mut emu = booted();
+            for (index, &word) in places.iter().enumerate() {
+                emu.restore_place(index as u32, word);
+            }
+            emu.restore(snapshot);
+            if touch_first {
+                emu.set_input_model(app_core::UiInputModel::TouchFirst);
+                emu.set_frontlight_available(true);
+            }
+            now = settle(&mut emu, now);
+            let before = saved(&mut emu);
+            assert_eq!(before.0, places);
+            assert_ne!(before.0[0], u32::MAX, "Alice has a place");
+
+            for asleep in [false, true] {
+                for screen in SCREENS {
+                    if asleep {
+                        emu.input(Button::Power, now);
+                        assert!(emu.sleeping);
+                    }
+                    now += 100.0;
+                    let shown = emu.show(screen, now);
+                    assert_eq!(shown, emu.can_show(screen));
+                    // A show wakes the reader, and one it refuses does not.
+                    assert_eq!(emu.sleeping, asleep && !shown);
+                    let what = format!("{screen:?}, touch {touch_first}, asleep {asleep}");
+                    assert_eq!(saved(&mut emu), before, "{what}");
+                    now = settle(&mut emu, now);
+                    assert_eq!(saved(&mut emu), before, "{what}, settled");
+                    if asleep && emu.sleeping {
+                        emu.input(Button::Power, now);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn show_on_a_key_board_uses_its_keys_and_leaves_out_touch_screens() {
+        use app_core::ReadingOverlay;
+
+        let _turn = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        // Both holds, and the front pairs both ways round: Home takes its
+        // keys by position, and portrait Confirm asks twice for Contents.
+        for (orientation, front_buttons) in [(0, 0), (0, 1), (2, 0), (3, 1)] {
+            let mut emu = booted();
+            emu.refresh_snapshot();
+            let mut snapshot = emu.snapshot;
+            snapshot[3] = orientation;
+            snapshot[9] = front_buttons;
+            emu.restore(snapshot);
+            let mut now = settle(&mut emu, 3000.0);
+            for (screen, view) in [
+                (Screen::Library, AppView::Library),
+                (Screen::Page, AppView::Reading),
+                (Screen::Contents, AppView::Chapters),
+                (Screen::Wireless, AppView::Wireless),
+                (Screen::Settings, AppView::Settings),
+                (Screen::Home, AppView::Home),
+            ] {
+                let frames = emu.present_seq;
+                now += 100.0;
+                assert!(emu.show(screen, now));
+                let what = format!("{screen:?}, hold {orientation}, pairs {front_buttons}");
+                assert_eq!(emu.state.view, view, "{what}");
+                assert_eq!(emu.state.reading_overlay, ReadingOverlay::None, "{what}");
+                assert_eq!(emu.present_seq, frames + 1, "{what}");
+                now = settle(&mut emu, now);
+                assert_eq!(emu.state.view, view, "{what}, settled");
+            }
+
+            for screen in [Screen::Type, Screen::Light] {
+                let (state, frames) = (emu.state, emu.present_seq);
+                assert!(!emu.can_show(screen));
+                assert!(!emu.show(screen, now));
+                assert_eq!((emu.state, emu.present_seq), (state, frames));
+            }
+        }
+    }
+
+    #[test]
+    fn show_waits_for_a_book_the_page_is_still_fetching() {
+        use app_core::ReadingOverlay;
+
+        let _turn = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let unfetched = || {
+            let mut texts = BOOK_TEXTS.lock().unwrap_or_else(PoisonError::into_inner);
+            texts[0] = None;
+            drop(texts);
+            WebEmulator::boot_with_options(app_core::UiInputModel::TouchFirst, true)
+        };
+
+        let mut emu = unfetched();
+        assert!(emu.show(Screen::Type, 100.0));
+        assert_eq!(emu.state.view, AppView::Reading);
+        assert_eq!(emu.state.reading_overlay, ReadingOverlay::None);
+        assert_eq!(emu.show_pending, Some(Screen::Type));
+        let frames = emu.present_seq;
+        settle(&mut emu, 100.0);
+        assert_eq!(emu.state.reading_overlay, ReadingOverlay::TouchTypeSheet);
+        assert_eq!(
+            emu.present_seq,
+            frames + 1,
+            "the sheet arrives in one frame"
+        );
+
+        // The visitor's own press in the meantime ends the walk.
+        let mut emu = unfetched();
+        assert!(emu.show(Screen::Type, 100.0));
+        emu.home_tap(150.0);
+        settle(&mut emu, 150.0);
+        assert_eq!(emu.state.view, AppView::Reading);
+        assert_eq!(emu.state.reading_overlay, ReadingOverlay::None);
+
+        // A tap also cancels a pending screen, even before the page is ready
+        // to act on it.
+        let mut emu = unfetched();
+        assert!(emu.show(Screen::Type, 100.0));
+        emu.touch_down(240, 400, 150.0);
+        settle(&mut emu, 150.0);
+        assert_eq!(emu.state.view, AppView::Reading);
+        assert_eq!(emu.state.reading_overlay, ReadingOverlay::None);
+
+        // A screen outside the book stays up when the book arrives later.
+        for screen in [Screen::Library, Screen::Home, Screen::Settings] {
+            let mut emu = unfetched();
+            assert!(emu.show(Screen::Page, 100.0));
+            assert!(emu.show(screen, 150.0));
+            let view = emu.state.view;
+            let (mut places, snapshot) = saved(&mut emu);
+            assert_eq!(places[0], u32::MAX, "the book is not read yet");
+            settle(&mut emu, 150.0);
+            assert_eq!(emu.state.view, view, "{screen:?}");
+            assert_eq!(emu.state.reading_overlay, ReadingOverlay::None);
+            // The open gives the book its first page as its place, as
+            // Continue does, which is where it would open anyway.
+            places[0] = 0;
+            assert_eq!(saved(&mut emu), (places, snapshot), "{screen:?}");
+        }
+    }
+
+    #[test]
+    fn show_starts_over_from_home() {
+        let _turn = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut emu = booted();
+        let mut now = 3000.0;
+
+        // From inside a folder, the Library shows its root.
+        press(
+            &mut emu,
+            &mut now,
+            &[Button::Back, Button::Previous, Button::Confirm],
+        );
+        assert_eq!(emu.library_path, "Science Fiction");
+        assert!(emu.show(Screen::Library, now));
+        assert_eq!(emu.state.view, AppView::Library);
+        assert_eq!(
+            (emu.library_path.as_str(), emu.state.library_depth),
+            ("", 0)
+        );
+
+        // A Wi-Fi session ends, and none of its steps lands later.
+        assert!(emu.show(Screen::Wireless, now));
+        press(&mut emu, &mut now, &[Button::Confirm]);
+        assert_ne!(emu.state.sync_status, SyncStatus::Idle);
+        assert!(emu.show(Screen::Wireless, now));
+        assert_eq!(emu.state.sync_status, SyncStatus::Idle);
+        let frames = emu.present_seq;
+        settle(&mut emu, now);
+        assert_eq!(emu.state.sync_status, SyncStatus::Idle);
+        assert_eq!(emu.present_seq, frames);
+    }
+
+    #[test]
+    fn show_keeps_a_type_choice_left_on_the_sheet() {
+        use app_core::{SettingKey, SettingValue};
+        use display::font::FontSize;
+
+        let _turn = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut emu, mut now) = booted_touch();
+        assert!(emu.show(Screen::Type, now));
+        assert_eq!(emu.state.font_size, FontSize::Medium);
+        tap_setting_target(
+            &mut emu,
+            &mut now,
+            SettingKey::FontSize,
+            SettingValue::FontSize(FontSize::Large),
+        );
+        assert!(emu.state.type_draft.is_some());
+        let before = saved(&mut emu).0;
+
+        assert!(emu.show(Screen::Library, now));
+        assert_eq!(emu.state.view, AppView::Library);
+        assert_eq!(emu.state.font_size, FontSize::Large);
+        assert!(emu.state.type_draft.is_none());
+        assert!(emu.layout_current(), "the book is laid out in the new size");
+        assert_eq!(saved(&mut emu).0, before);
+        settle(&mut emu, now);
+        assert_eq!(emu.state.view, AppView::Library);
+        assert_eq!(emu.state.font_size, FontSize::Large);
     }
 }

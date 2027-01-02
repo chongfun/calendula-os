@@ -58,6 +58,9 @@ pub const BOARD_LOG_NAME: &str = "sticky";
 /// SD root OTA trigger filename.
 pub const OTA_TRIGGER_FILE: &str = "FWUPDSTK.BIN";
 
+/// Size of an app slot in `partitions-sticky.csv`.
+pub const OTA_SLOT_BYTES: u32 = 0x60_0000;
+
 /// ESP-IDF image header `chip_id` expected for ESP32-S3 images.
 pub const CHIP_ID: u16 = proto::ota::CHIP_ID_ESP32S3;
 

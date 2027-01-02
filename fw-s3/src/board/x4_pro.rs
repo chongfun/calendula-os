@@ -49,6 +49,9 @@ pub const BOARD_LOG_NAME: &str = "x4-pro";
 /// SD root OTA trigger filename for X4 Pro.
 pub const OTA_TRIGGER_FILE: &str = "FWUPDX4P.BIN";
 
+/// Size of an app slot in `partitions-x4-pro.csv`.
+pub const OTA_SLOT_BYTES: u32 = 0x7e_0000;
+
 /// ESP-IDF image header `chip_id` expected for ESP32-S3 images.
 pub const CHIP_ID: u16 = proto::ota::CHIP_ID_ESP32S3;
 

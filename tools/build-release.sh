@@ -21,8 +21,9 @@
 #                        Not built for the Sticky, whose stock data it would erase.
 #
 # GitHub releases publish app/SD images: firmware-x4.bin, firmware-x3.bin,
-# firmware-x4-pro.bin, update.bin, update-x3.bin, update-x4-pro.bin,
-# FWUPDATE.BIN, FWUPDX3.BIN, and FWUPDX4P.BIN. full-flash*.bin remains local-only.
+# firmware-x4-pro.bin, firmware-sticky.bin, update.bin, update-x3.bin,
+# update-x4-pro.bin, FWUPDATE.BIN, FWUPDX3.BIN, FWUPDX4P.BIN, and FWUPDSTK.BIN.
+# full-flash*.bin remains local-only.
 #
 # The app images carry our app descriptor (magic 0xABCD5432 at image offset
 # 0x20) with the wide-open eFuse-revision range, which is what lets the stock

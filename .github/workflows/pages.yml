@@ -7,11 +7,17 @@ on:
       - "web/**"
       - "tools/verify_web_flasher.sh"
       - "tools/web-emulator/**"
+      - "tools/web-reader/**"
+      - "tools/web-fonts/**"
       - "tools/build-web.sh"
       - "app-core/**"
       - "display/**"
       - "ui/**"
       - "proto/**"
+      - "fw-common/**"
+      - "reader-cache/**"
+      - "storage/**"
+      - "upload-store/**"
       - "fixtures/scenarios/**"
       - "fixtures/golden/**"
       - ".github/workflows/pages.yml"
@@ -110,6 +116,11 @@ jobs:
           if [ -f web/manifest-x4-pro.json ]; then
             patterns+=(--pattern firmware-x4-pro.bin --pattern FWUPDX4P.BIN)
             required+=(firmware-x4-pro.bin FWUPDX4P.BIN)
+          fi
+          # The same for the Sticky, which v0.13.0 and earlier did not ship.
+          if [ -f web/manifest-sticky.json ]; then
+            patterns+=(--pattern firmware-sticky.bin --pattern FWUPDSTK.BIN)
+            required+=(firmware-sticky.bin FWUPDSTK.BIN)
           fi
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
             "${patterns[@]}" --dir _site

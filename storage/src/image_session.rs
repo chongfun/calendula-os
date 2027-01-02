@@ -13,7 +13,7 @@
 //! nothing costs no session at all.
 
 use crate::book_build::{book_locator, ReaderCacheScratch, SdFileReadAt};
-use crate::book_images::{book_cache_dir, open_existing_book_images};
+use crate::book_images::{open_book_images_to_decode, DecodeIndexOpen};
 use crate::card::Card;
 use crate::cover::{cover_on_card, mark_no_cover, package_cover, CoverStop};
 use crate::image_decode::{
@@ -23,7 +23,7 @@ use crate::image_decode::{
 use embassy_time::Instant;
 use embedded_sdmmc::Mode;
 use proto::image::cover::CoverFile;
-use reader_cache::files::open_v2_book_dir_for_writer_checked;
+use reader_cache::files::{open_v2_book_dir_for_writer, open_v2_book_dir_for_writer_checked};
 use reader_cache::store::ReaderStore;
 
 /// The most one idle pass spends in its session, so a page turn waits for
@@ -60,9 +60,10 @@ fn now_ms() -> u64 {
 }
 
 /// The pass's session, from inside the card's root: the book's cache
-/// directory and index, and a session over them.
+/// directory and index, and a session over them for the orientation the
+/// store is laid out in. `$buf` is only used before the body runs.
 macro_rules! with_session {
-    ($root:expr, $library:expr, $index:expr, $portrait:expr, |$dir:ident, $session:ident| $body:block) => {{
+    ($root:expr, $library:expr, $index:expr, $buf:expr, $stop:expr, |$dir:ident, $session:ident| $body:block) => {{
         let root = $root;
         let library: &ReaderStore = $library;
         let index: usize = $index;
@@ -70,15 +71,26 @@ macro_rules! with_session {
             let entry = library.catalog_entry(index)?;
             let source = (entry.source_hash, entry.byte_size);
             let (at, path) = book_locator(library, index)?;
-            let $dir = book_cache_dir(root, library.cache_key())?;
-            let images = open_existing_book_images(&$dir, source, Mode::ReadWriteAppend)?;
+            let key = library.cache_key();
+            if key.is_empty() {
+                return None;
+            }
+            let owner = proto::cache::CacheOwner {
+                key,
+                root: at,
+                locator: path.as_str(),
+            };
+            // Verify the directory's claim and settle any cut carry before
+            // refitting the index or reclaiming packs.
+            let $dir = open_v2_book_dir_for_writer(root, &owner)?;
+            let images = open_book_images_to_decode(&$dir, source, $buf, $stop).ok()?;
             upload_store::library::with_book_at(root, at, &path, |book_dir, alias| {
                 let open_archive = || {
                     let file = book_dir.open_file_in_dir(alias, Mode::ReadOnly).ok()?;
                     Some(SdFileReadAt::new(file))
                 };
                 let mut $session =
-                    ImageSession::new(&$dir, images, open_archive, $portrait, now_ms);
+                    ImageSession::new(&$dir, images, open_archive, library.portrait(), now_ms);
                 $body
             })
             .ok()
@@ -117,14 +129,14 @@ pub fn decode_images_while_idle(
             ..Default::default()
         };
     }
-    let portrait = store.portrait();
     // What the pass can vouch for: the window's pages, or the whole book.
     let mut settled = None;
     let mut out_of_budget = false;
     let mut screen_decoded = false;
+    let stop = || gives_way() || out_of_time();
     let session = card
         .with_root(|root| {
-            with_session!(root, store, index, portrait, |dir, session| {
+            with_session!(root, store, index, parts.window, &stop, |dir, session| {
                 let mut listed = 0;
                 match pass {
                     ImagePass::Window => {
@@ -180,6 +192,9 @@ pub fn decode_images_while_idle(
         .flatten();
     let (stats, images) = session.unwrap_or_default();
     let pressed = gives_way();
+    if !pressed && out_of_time() {
+        out_of_budget = true;
+    }
     if stats.forgot_decodes() {
         library.forget_settled_images();
     }
@@ -257,7 +272,12 @@ pub fn make_cover_while_idle(
                     CoverOutcome::Retry
                 });
             }
-            let images = open_existing_book_images(&dir, source, Mode::ReadOnly)?;
+            let images =
+                match open_book_images_to_decode(&dir, source, &mut scratch.xhtml[..], gives_way) {
+                    Ok(images) => images,
+                    Err(DecodeIndexOpen::Stopped) => return Some(CoverOutcome::Cancelled),
+                    Err(DecodeIndexOpen::Unavailable) => return None,
+                };
             upload_store::library::with_book_at(root, at, &path, |book_dir, alias| {
                 let file = book_dir.open_file_in_dir(alias, Mode::ReadOnly).ok()?;
                 let cover = match package_cover(file, scratch, gives_way) {
@@ -329,29 +349,35 @@ pub fn decode_page_images(
         return false;
     }
     let store: &ReaderStore = library;
-    let portrait = store.portrait();
     let mut settled = whole;
     let session = card
         .with_root(|root| {
-            with_session!(root, store, index, portrait, |dir, session| {
-                let _ = &dir;
-                for image in (0..shown.len()).filter_map(|at| shown.get(at)) {
-                    if gives_way() {
-                        settled = false;
-                        break;
-                    }
-                    if matches!(
-                        session.decode_page_image(image, &mut parts, gives_way),
-                        Some(DecodeOutcome::Cancelled | DecodeOutcome::Retry)
-                    ) {
-                        settled = false;
+            with_session!(
+                root,
+                store,
+                index,
+                parts.window,
+                gives_way,
+                |dir, session| {
+                    let _ = &dir;
+                    for image in (0..shown.len()).filter_map(|at| shown.get(at)) {
                         if gives_way() {
+                            settled = false;
                             break;
                         }
+                        if matches!(
+                            session.decode_page_image(image, &mut parts, gives_way),
+                            Some(DecodeOutcome::Cancelled | DecodeOutcome::Retry)
+                        ) {
+                            settled = false;
+                            if gives_way() {
+                                break;
+                            }
+                        }
                     }
+                    Some((session.stats, shown.len()))
                 }
-                Some((session.stats, shown.len()))
-            })
+            )
         })
         .ok()
         .flatten();

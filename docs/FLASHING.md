@@ -102,10 +102,11 @@ Produces local images in `target/release-images/`:
 
 Tagged GitHub releases publish only the public app/SD assets:
 `firmware-x4.bin`, `firmware-x3.bin`, `firmware-x4-pro.bin`, `update.bin`,
-`update-x3.bin`, `update-x4-pro.bin`, `FWUPDATE.BIN`, `FWUPDX3.BIN`, and
-`FWUPDX4P.BIN`. `firmware-x4.bin` is the release-time name for the default X4
-`target/release-images/firmware.bin`; `FWUPDATE.BIN` is the same X4 app image
-under Calendula's in-app updater trigger name.
+`update-x3.bin`, `update-x4-pro.bin`, `FWUPDATE.BIN`, `FWUPDX3.BIN`,
+`FWUPDX4P.BIN`, `firmware-sticky.bin`, and `FWUPDSTK.BIN`. `firmware-x4.bin` is
+the release-time name for the default X4 `target/release-images/firmware.bin`;
+`FWUPDATE.BIN` is the same X4 app image under Calendula's in-app updater trigger
+name.
 
 > [!CAUTION]
 > Never put `full-flash*.bin` on an SD card and never write it to `0x10000`. The
@@ -214,11 +215,12 @@ esptool --chip esp32s3 write-flash --flash-mode dio --flash-size 16MB 0x10000 ta
 ```
 
 The web flasher writes the same release image to the same offset from
-`manifest-x4-pro.json`, the page's one ESP32-S3 manifest. It refuses a manifest
-with no build for the chip it finds, so it will not write the X4 or X3 image to
-an X4 Pro, or the X4 Pro image to an X4 or X3. `tools/verify_web_flasher.sh`
-checks that each manifest names its board's chip and image before a Pages
-deploy.
+`manifest-x4-pro.json`. It refuses a manifest with no build for the chip it
+finds, so it will not write the X4 or X3 image to an X4 Pro, or the X4 Pro image
+to an X4 or X3. The Sticky has the X4 Pro's chip, so for those two the page has
+the browser list only ports with the chosen board's USB vendor.
+`tools/verify_web_flasher.sh` checks each manifest's chip, images and offsets,
+and that port filter, before a Pages deploy.
 
 Both write `app0` (`0x10000`). If the unit was previously booted into a non-Calendula
 firmware in `app1`, erase `otadata` (`esptool --chip esp32s3 erase-region 0xe000 0x2000`)
@@ -229,9 +231,11 @@ Calendula's recovery check.
 
 ## Seeed reTerminal Sticky
 
-The Sticky has been flashed and used on a device with the SSD1677 panel. Updating
-from `FWUPDSTK.BIN` on the card has not been tested, and neither has a unit with
-the SSD2677 panel.
+The Sticky has been flashed and used on a device with the SSD1677 panel. On that
+unit the web flasher installed to `app0`, and an update from `FWUPDSTK.BIN` on the
+card then wrote `app1` and started it (2026-12-30). A second update, started from
+`app1`, restarted into `app0`, wrote `app1` and started it again. A unit with the
+SSD2677 panel has not been tested.
 
 The Sticky has 32 MB of flash and a different layout (`partitions-sticky.csv`):
 `otadata` at `0x86000`, `app0` at `0x90000` and `app1` at `0x690000`, 6 MB each.
@@ -244,6 +248,14 @@ tools/build-release.sh sticky      # firmware-sticky.bin and FWUPDSTK.BIN
 esptool --chip esp32s3 write-flash --flash-mode dio --flash-size 32MB 0x90000 target/release-images/firmware-sticky.bin
 esptool --chip esp32s3 erase-region 0x86000 0x2000
 ```
+
+The [web flasher](https://chongfun.github.io/calendula-os/) does the same two
+writes from `manifest-sticky.json`: the release image to `0x90000`, then
+`otadata-blank.bin`, 8 KB of `0xFF`, to `0x86000`. It runs at 115200 baud, so
+expect about four minutes.
+
+Do not write another board's image to a Sticky. An X4 Pro image goes to `0x10000`,
+which on a Sticky is the stock `nvs`.
 
 With `otadata` erased the bootloader starts `app0`. That replaces the stock
 firmware in `app0`. To keep it, write the image to `0x690000` and select `app1` in
@@ -348,6 +360,15 @@ with no computer — this is what keeps a locked unit from being a one-way trip:
 > before the anchor onto the first anchor build is a one-time migration, and it
 > has to go through a computer or the OEM updater — see
 > [Migrating an install from before the anchor](#migrating-an-install-from-before-the-anchor).
+
+To update over Wi-Fi, open **Wireless** on the reader, open its page in a
+browser, and drop the update file for your board on it (`FWUPDATE.BIN`,
+`FWUPDX3.BIN`, `FWUPDX4P.BIN` or `FWUPDSTK.BIN`). The reader checks the file and asks on its
+own screen before it installs anything. Choose **Install** there, and it
+restarts and updates itself the way step 2 describes. The reader refuses a
+file for another board, and the browser shows why.
+
+To update from a computer with a card reader:
 
 1. Copy a new app image to the card root as **`FWUPDATE.BIN`** (the file
    `tools/build-release.sh` produces for X4; the `FWUPDATE.BIN` name

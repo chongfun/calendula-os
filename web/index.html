@@ -3,25 +3,25 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>CalendulaOS · lightweight firmware for the Xteink X4 Pro, X4 and X3</title>
+<title>CalendulaOS · lightweight firmware for the Xteink X4 Pro, X4, X3 and reTerminal Sticky</title>
 <link rel="icon" href="calendula.svg">
-<meta name="description" content="Lightweight open firmware for the Xteink X4 Pro, X4 and X3 e-readers. Try it in your browser, then flash it to your reader over USB or from an SD card.">
+<meta name="description" content="Lightweight open firmware for the Xteink X4 Pro, X4 and X3 and the Seeed reTerminal Sticky. Try it in your browser, then flash it to your reader over USB or from an SD card.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://chongfun.github.io/calendula-os/">
-<meta property="og:title" content="CalendulaOS · lightweight firmware for the Xteink X4 Pro, X4 and X3">
-<meta property="og:description" content="Lightweight open firmware for the Xteink X4 Pro, X4 and X3 e-readers. Try it in your browser, then flash it to your reader over USB or from an SD card.">
+<meta property="og:title" content="CalendulaOS · lightweight firmware for the Xteink X4 Pro, X4, X3 and reTerminal Sticky">
+<meta property="og:description" content="Lightweight open firmware for the Xteink X4 Pro, X4 and X3 and the Seeed reTerminal Sticky. Try it in your browser, then flash it to your reader over USB or from an SD card.">
 <meta property="og:image" content="https://chongfun.github.io/calendula-os/home.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="760">
 <meta property="og:image:alt" content="The CalendulaOS site showing the browser emulator home menu with Alice's Adventures in Wonderland selected">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="CalendulaOS · lightweight firmware for the Xteink X4 Pro, X4 and X3">
-<meta name="twitter:description" content="Lightweight open firmware for the Xteink X4 Pro, X4 and X3 e-readers. Try it in your browser, then flash it to your reader over USB or from an SD card.">
+<meta name="twitter:title" content="CalendulaOS · lightweight firmware for the Xteink X4 Pro, X4, X3 and reTerminal Sticky">
+<meta name="twitter:description" content="Lightweight open firmware for the Xteink X4 Pro, X4 and X3 and the Seeed reTerminal Sticky. Try it in your browser, then flash it to your reader over USB or from an SD card.">
 <meta name="twitter:image" content="https://chongfun.github.io/calendula-os/home.png">
 <script>
 // The board wasm is picked by ?board= at runtime, so a static preload can't
-// name it. The X4 Pro (the default) shares the X4's panel geometry and runs
-// the X4 build, so only ?board=x3 loads the other one. Kick the multi-megabyte
+// name it. The X4 Pro (the default) and the Sticky share the X4's panel
+// geometry and run the X4 build, so only ?board=x3 loads the other one. Kick the multi-megabyte
 // download off during HTML parse instead of
 // waiting for the module script at the bottom of the page. `crossorigin`
 // makes the preload's request mode match the fetch() the module script
@@ -172,7 +172,8 @@
     width: clamp(150px, 25vw, 230px);
   }
   .device.x3 .pagerocker,
-  .device.x4-pro .pagerocker { display: none; }
+  .device.x4-pro .pagerocker,
+  .device.sticky .pagerocker { display: none; }
   
   .edgetab.powertab {
     right: clamp(28px, 5vw, 56px);
@@ -283,6 +284,19 @@
   }
   .device.x4-pro .homepad:active { background: var(--key); }
   .homepad:focus-visible { outline: 2px solid var(--led); outline-offset: 2px; }
+  /* The Sticky is 106 x 65.5 mm with no front keys. Its frame is as wide on
+     the sides as at the top, and nearly twice that below the screen. OK, Up
+     and Down run down the right side. Sizes are shares of the 106 mm. */
+  .device.sticky {
+    --side: calc(min(920px, 100%) * .065 - clamp(7px, 1.1vw, 11px));
+    padding: var(--side);
+    padding-left: calc(min(920px, 100%) * .1175 - clamp(7px, 1.1vw, 11px));
+  }
+  .device.sticky .body { gap: 0; }
+  .device.sticky .sidekeys { display: none; }
+  .device.sticky .powertab { right: 10.1%; width: 7.2%; }
+  .device.sticky .side-left { right: 21.8%; width: 9.9%; }
+  .device.sticky .side-right { right: 32.6%; width: 9.9%; }
   .rocker {
     position: relative;
     width: 100%;
@@ -389,13 +403,19 @@
     background: color-mix(in srgb, var(--label) 12%, transparent);
   }
   main {
-    max-width: 620px;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+  .about {
+    width: min(620px, 100%);
     margin-top: clamp(32px, 6vw, 56px);
     font-size: 16.5px;
     line-height: 1.65;
   }
-  main p + p { text-indent: 1.6em; }
-  main a { color: inherit; }
+  .about p + p { text-indent: 1.6em; }
+  .about a { color: inherit; }
   .colophon {
     margin: clamp(36px, 7vw, 64px) auto 0;
     max-width: 620px;
@@ -413,10 +433,17 @@
   @media (max-width: 560px) {
     .hints .kbonly { display: none; }
   }
+  .ownbook { margin-top: 26px; text-align: center; max-width: 56ch; }
+  .ownbook button { margin: 3px; border: 1px solid var(--line); cursor: pointer; font-size: 14px; padding: 9px 18px; }
+  .ownbook button[disabled] { opacity: .55; cursor: default; }
+  .ownbook p { font-size: 13.5px; line-height: 1.6; color: var(--prose); margin: 10px 0 0; }
+  .ownbook p:empty { margin: 0; }
+  body.dropping .screen { outline: 3px dashed var(--cal); outline-offset: 4px; }
   /* Hints follow the input model. These rules only hide, so the narrow-screen
      rule above still wins for the keyboard hints. */
   body:not(.touch-first) .hints .touchonly { display: none; }
   body.touch-first .hints .keysonly { display: none; }
+  body.no-home .hints .homeonly { display: none; }
   :root{ --card:#f4f0e7; --well:#ece6d7; --line:#a29a86; }
   /* Text on the cards uses --strong, not --ink. --ink is the e-ink panel's
      black and stays dark in both themes, so on a dark card it disappears. */
@@ -433,11 +460,12 @@
   header{ max-width:920px; align-items:center; }   /* line up with the device below; center logo + link */
   header a{ font-family:var(--body); font-size:14px; letter-spacing:0; text-transform:none; border-bottom:0; color:var(--label); }
   header a:hover{ color:var(--cal); }
+  header nav{ display:flex; flex-wrap:wrap; justify-content:flex-end; gap:4px 18px; }
   header .name{ font-family:var(--body); font-size:17px; color:inherit; letter-spacing:.01em; display:inline-flex; align-items:center; gap:9px; }
   header .name .mk{ width:34px; height:34px; }
   /* no hairline strokes in the page chrome - but the device + its key hints keep theirs */
   .colophon{ border-top:0; }
-  .intro{ width:min(620px,100%); text-align:center; margin:clamp(18px,4vw,40px) 0 clamp(4px,2vw,14px); }
+  .intro{ width:min(620px,100%); text-align:center; margin:clamp(18px,4vw,40px) 0 clamp(16px,3vw,28px); }
   .intro h1{ font-weight:400; font-size:clamp(30px,5vw,46px); letter-spacing:-.01em; line-height:1.04; }
   .intro .lead{ margin-top:12px; color:var(--label); font-size:clamp(16px,2.1vw,18px); }
 
@@ -486,7 +514,7 @@
   .stage + .stage{ margin-top:26px; }
   .stitle{ font-size:15px; font-weight:600; color:var(--strong); margin-bottom:12px; }
   .stitle .no{ color:var(--cal); font-weight:600; margin-right:8px; }
-  .devs{ display:grid; grid-template-columns:repeat(3,1fr); gap:11px; }
+  .devs{ display:grid; grid-template-columns:repeat(2,1fr); gap:11px; }
   .dev{ font:inherit; text-align:left; color:inherit; cursor:pointer; transition:.14s;
     background:var(--well); border:0; border-radius:14px; padding:14px 16px; }
   .dev b{ display:block; font-weight:600; font-size:15px; margin-bottom:2px; }
@@ -507,8 +535,10 @@
   .detectbtn[disabled]{ opacity:.7; cursor:default; }
   .detectnote{ font-size:13.5px; color:var(--label); margin-top:10px; line-height:1.55; }
   .detectnote.bad{ color:var(--warn); }
+  .detectnote.found{ font-size:15px; font-weight:600; color:var(--strong); }
   .afterflash{ margin-top:22px; font-size:14px; color:var(--prose); line-height:1.6; }
   .afterflash h3{ font-size:14px; font-weight:600; color:var(--strong); margin-bottom:4px; }
+  .afterflash p + h3{ margin-top:14px; }
   .afterflash p + p{ margin-top:8px; }
   .install p{ text-wrap:pretty; }
   .install .sub{ text-wrap:balance; }
@@ -558,6 +588,50 @@
   .flashbtn{ cursor:pointer; }
   .ewt-note{ font-size:13px; color:var(--label); }
 
+  /* Screen buttons under the reader. `hidden` needs its own rule here,
+     because the flex display above would otherwise show the row. */
+  .shows{ width:min(620px,100%); margin-top:20px; display:flex; flex-wrap:wrap; gap:8px;
+    justify-content:center; align-items:center; }
+  .shows[hidden]{ display:none; }
+  .shows .lbl{ flex-basis:100%; text-align:center; font-size:14px; color:var(--label); }
+  .shows button{ font-family:var(--body); font-size:14px; color:var(--strong); cursor:pointer;
+    background:var(--btn); border:0; box-shadow:inset 0 0 0 1px var(--line); border-radius:12px;
+    min-height:40px; padding:9px 15px; touch-action:manipulation; transition:.14s; }
+  .shows button:hover{ color:var(--cal); background:color-mix(in srgb,var(--cal) 12%,var(--card)); }
+  .shows button:focus-visible{ outline:2px solid var(--led); outline-offset:2px; }
+  /* The reader and its screen buttons. A window wide enough holds the buttons
+     in a column right of the reader's box, which follows the scroll while the
+     reader is in view, so the whole screen and the buttons show together. */
+  .emustage{ width:100%; display:flex; flex-direction:column; align-items:center; }
+  @media(min-width:1360px){
+    .emustage{ display:grid; grid-template-columns:1fr minmax(0,920px) 1fr; column-gap:24px;
+      align-items:start; }
+    .emustage > .device{ grid-column:2; justify-self:center; }
+    .shows{ grid-column:3; justify-self:start; position:sticky; top:24px; z-index:1;
+      width:148px; margin:0; flex-direction:column; flex-wrap:nowrap; align-items:stretch;
+      justify-content:flex-start; transition:margin-inline-start 420ms cubic-bezier(.2,.8,.2,1); }
+    .shows .lbl{ flex-basis:auto; text-align:left; padding:0 2px 2px; }
+    /* An upright reader is narrower than its box, so the column sits closer. */
+    .emustage:has(.device.portrait) .shows{ margin-inline-start:-156px; }
+  }
+  @media(prefers-reduced-motion:reduce){
+    .shows{ transition:none; }
+  }
+
+  /* The feature list, in a wider two-column band of its own. */
+  .features{ width:min(760px,100%); margin-top:clamp(44px,7vw,76px); }
+  .features h2{ font-weight:400; font-size:clamp(25px,3.8vw,34px); letter-spacing:-.01em; text-align:center; }
+  .features .sub{ margin:10px auto 0; text-align:center; color:var(--label); font-size:16px; text-wrap:balance; }
+  .features .groups{ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:32px 44px; margin-top:30px; }
+  .features h3{ font-size:16px; font-weight:600; margin-bottom:8px; }
+  .features ul{ list-style:none; font-size:15.5px; line-height:1.5; color:var(--prose); }
+  .features li{ padding:5px 0; text-wrap:pretty; }
+  .features a{ color:var(--cal); }
+  @media(max-width:640px){ .features .groups{ grid-template-columns:1fr; } }
+  #features, #install{ scroll-margin-top:24px; }
+  .stickynote{ font-size:13.5px; color:var(--label); margin-top:14px; line-height:1.55; }
+  .stickynote a{ color:var(--cal); }
+
   /* The inline FWUPDATE.BIN link fell back to the browser's default blue,
      which clashed with the warm palette; match the other prose links. */
   .sdcard .txt a{ color:var(--cal); }
@@ -567,13 +641,19 @@
 
 <header>
   <span class="name"><img class="mk" src="calendula.svg" alt=""> CalendulaOS</span>
-  <a href="https://github.com/chongfun/calendula-os">GitHub</a>
+  <nav aria-label="Site">
+    <a href="#features">What it does</a>
+    <a href="#install">Flash</a>
+    <a href="fonts.html">Convert a font</a>
+    <a href="https://github.com/chongfun/calendula-os">GitHub</a>
+  </nav>
 </header>
 
+<main>
 <div class="intro">
   <h1>CalendulaOS</h1>
-  <p class="lead">Lightweight firmware for the Xteink X4 Pro, X4 and X3 e-readers.</p>
-</div><div class="device portrait" id="device" aria-label="Simulated Xteink X4 Pro e-reader">
+  <p class="lead">Lightweight firmware for the Xteink X4 Pro, X4 and X3 and the Seeed reTerminal Sticky.</p>
+</div><div class="emustage"><div class="device portrait" id="device" aria-label="Simulated Xteink X4 Pro e-reader">
   <div class="body">
     <div class="sidekeys" aria-label="Front keys">
       <div class="slot s1"><div class="rocker">
@@ -604,26 +684,109 @@
   <span class="led" id="led" aria-hidden="true"></span>
 </div>
 
+<!-- Shown by the script once the emulator runs. A button for a screen this
+     board lacks stays hidden. data-show is the screen number x4_show takes. -->
+<div class="shows" id="shows" role="group" aria-labelledby="shows-label" hidden>
+  <span class="lbl" id="shows-label">Show a screen</span>
+  <button type="button" data-show="0">Home</button>
+  <button type="button" data-show="1">Library</button>
+  <button type="button" data-show="2">A page</button>
+  <button type="button" data-show="3">Contents</button>
+  <button type="button" data-show="4">Type settings</button>
+  <button type="button" data-show="5">Light</button>
+  <button type="button" data-show="6">Wireless</button>
+  <button type="button" data-show="7">Settings</button>
+</div>
+</div>
+
 <div class="hints">
-  <span class="boardswitch">board: <a id="sw-x4-pro" href="?board=x4-pro">X4 Pro</a> <a id="sw-x4" href="?board=x4">X4</a> <a id="sw-x3" href="?board=x3">X3</a></span>
+  <span class="boardswitch">board: <a id="sw-x4-pro" href="?board=x4-pro">X4 Pro</a> <a id="sw-x4" href="?board=x4">X4</a> <a id="sw-x3" href="?board=x3">X3</a> <a id="sw-sticky" href="?board=sticky">Sticky</a></span>
   <span class="touchonly">tap or swipe the screen</span>
   <span class="kbonly"><kbd>←</kbd> <kbd>→</kbd> turn pages</span>
   <span class="kbonly keysonly"><kbd>Enter</kbd> confirm</span>
   <span class="kbonly keysonly"><kbd>Esc</kbd> back</span>
-  <span class="kbonly touchonly"><kbd>H</kbd> home</span>
+  <span class="kbonly touchonly homeonly"><kbd>H</kbd> home</span>
   <span class="kbonly"><kbd>Q</kbd> sleep</span>
 </div>
 
-<main>
+<div class="ownbook">
+  <button type="button" class="ghost" id="book-pick" aria-describedby="book-note">Open your own EPUB</button>
+  <button type="button" class="ghost" id="book-close" hidden>Back to the sample books</button>
+  <input type="file" id="book-file" accept=".epub,application/epub+zip" hidden>
+  <p id="book-note">Or drop one on this page. The book stays in your browser and is not uploaded. Your place in it is not saved.</p>
+  <p id="book-status" role="status"></p>
+</div>
+
+<div class="about">
     <p>
       The emulator above runs the app and rendering code of CalendulaOS,
       compiled to WebAssembly, in a simulated e-ink panel. It starts as an
       X4 Pro, so you can tap and swipe the screen as you would on the reader.
-      The X4 and X3 run the same firmware with their front keys.
+      The Sticky works by touch too. The X4 and X3 run the same firmware with
+      their front keys.
     </p>
-  </main>
+    <p>
+      The buttons by the reader take it straight to a screen. They do not
+      move your place in any book. The emulator runs the newest code, so it
+      can be a step ahead of the release below.
+    </p>
+</div>
 
-<section class="install">
+    <section class="features" id="features" aria-labelledby="features-title">
+      <h2 id="features-title">What it does</h2>
+      <p class="sub">Everything here is in the release you can install below.</p>
+      <div class="groups">
+        <div>
+          <h3>Reading</h3>
+          <ul role="list">
+            <li>Opens EPUB 2 and EPUB 3 books, with each book's contents list.</li>
+            <li>Shows PNG and JPEG pictures in black and white.</li>
+            <li>Shows the book's cover on Home and the sleep screen.</li>
+            <li>Two typefaces, and up to eight of your own from the SD card (<a href="fonts.html">convert a font</a>).</li>
+            <li>Three text sizes, two weights, three line spacings and three margins.</li>
+            <li>Justified text with English hyphenation, or left-aligned text.</li>
+            <li>Portrait or landscape.</li>
+            <li>Keeps your place in every book, and opens a book faster the second time.</li>
+          </ul>
+        </div>
+        <div>
+          <h3>Books and updates</h3>
+          <ul role="list">
+            <li>Reads books and folders from the SD card.</li>
+            <li>Add, list and delete books from a web browser over Wi-Fi, or over the reader's own hotspot.</li>
+            <li>Add or remove a font from the same web page.</li>
+            <li>The web page has a private address that is new each time. Scan the code on the screen to open it.</li>
+            <li>Join Wi-Fi from your phone. The reader shows a QR code to scan.</li>
+            <li>Updates install from a file on the SD card, or one you send from that web page.</li>
+          </ul>
+        </div>
+        <div>
+          <h3>On the X4 Pro and Sticky</h3>
+          <ul role="list">
+            <li>Tap and swipe every screen.</li>
+            <li>Tap the middle of a page for chapters, the Library and type settings.</li>
+            <li>The reading menu marks where each chapter starts.</li>
+            <li>Reading text drawn in gray, for smoother letters. Not on a Sticky with the SSD2677 screen controller.</li>
+            <li>A clock you set on the reader, in 12 or 24 hours.</li>
+            <li>The page keys turn pages as well.</li>
+            <li>X4 Pro only: a frontlight. Slide a finger along the left edge for brightness and the right edge for warmth, or use the sliders in the reading menu.</li>
+            <li>X4 Pro only: opens TTF and OTF fonts straight from the SD card.</li>
+          </ul>
+        </div>
+        <div>
+          <h3>On the X4 and X3 only</h3>
+          <ul role="list">
+            <li>Every screen works from the keys.</li>
+            <li>Press a key over an upright page to see your progress, the chapter and the battery.</li>
+            <li>Open the Library or Settings straight from a page.</li>
+            <li>Hold Previous or Next to move through a long list a page at a time.</li>
+            <li>Swap the two pairs of front keys to suit your hand.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+<section class="install" id="install">
   <h2>Flash CalendulaOS</h2>
   <p class="sub">Install it onto your reader over USB, right from your browser.</p>
   <div class="flow">
@@ -633,18 +796,20 @@
         <button type="button" class="dev" data-dev="x4-pro" aria-pressed="false"><b>Xteink X4 Pro</b><span>480 × 800 · touch</span><span class="pick">Selected</span></button>
         <button type="button" class="dev" data-dev="x4" aria-pressed="false"><b>Xteink X4</b><span>480 × 800 · USB-C</span><span class="pick">Selected</span></button>
         <button type="button" class="dev" data-dev="x3" aria-pressed="false"><b>Xteink X3</b><span>528 × 792 · pogo pins</span><span class="pick">Selected</span></button>
+        <button type="button" class="dev" data-dev="sticky" aria-pressed="false"><b>Seeed reTerminal Sticky</b><span>480 × 800 · touch</span><span class="pick">Selected</span></button>
       </div>
       <div class="detect">
         <button type="button" class="detectbtn" id="detect">Check my reader over USB</button>
         <p class="detectnote" id="detectnote" role="status" aria-live="polite">Not sure which reader you have? If CalendulaOS is already installed, the reader can tell us itself.</p>
       </div>
+      <p class="stickynote" data-boards="sticky" hidden>This replaces the Seeed firmware in the first of the reader's two slots. Some Stickies have a different screen controller (SSD2677), and CalendulaOS has not been tried on one. <a href="https://github.com/chongfun/calendula-os/blob/main/docs/FLASHING.md#seeed-reterminal-sticky">Read the Sticky notes first</a>.</p>
     </div>
     <div class="stage">
       <p class="stitle"><span class="no">2</span>Flash over USB</p>
       <div class="asset">
-        <div><span class="k">Version</span><b>v0.13.0</b></div>
+        <div><span class="k">Version</span><b>v0.14.0</b></div>
         <div><span class="k">Image</span><b id="img">Not chosen yet</b></div>
-        <div><span class="k">Size</span><b id="size" data-size-x4-pro="~5.9 MB">~3.7 MB</b></div>
+        <div><span class="k">Size</span><b id="size" data-size-x4-pro="~5.9 MB" data-size-sticky="~5.5 MB">~3.7 MB</b></div>
       </div>
       <!-- Announced: a disabled button leaves the tab order, so without this a
            keyboard user meets an unreachable control and no reason why. -->
@@ -680,6 +845,12 @@
           <p>Or install through that firmware's updater.</p>
         </details>
       </div>
+      <div class="afterflash" data-boards="sticky" hidden>
+        <h3>While it flashes</h3>
+        <p>The Sticky's USB port is slower than the other readers', so this takes several minutes. Keep it plugged in until it finishes.</p>
+        <h3>When flashing finishes</h3>
+        <p>The reader restarts on its own and starts CalendulaOS. There are no keys to hold.</p>
+      </div>
       <p class="devnote">Prefer the command line? Download the .bin and flash it with esptool over USB. See the <a href="https://github.com/chongfun/calendula-os/blob/main/docs/FLASHING.md">docs</a>.</p>
     </div>
   </div>
@@ -693,6 +864,14 @@
       <li><span class="n" aria-hidden="true">1</span><span>Download the SD image.</span></li>
       <li><span class="n" aria-hidden="true">2</span><span>Copy it to the root of the SD card as <code>FWUPDX4P.BIN</code>. To confirm the version after restarting, also delete any old <code>READER/PROBE.TXT</code> on the card.</span></li>
       <li><span class="n" aria-hidden="true">3</span><span>Restart the reader. If it is running from slot 1, it bounces through slot 0 first and restarts twice. When the update succeeds, it deletes <code>FWUPDX4P.BIN</code> and starts the new firmware.</span></li>
+    </ol>
+    </div>
+    <div data-boards="sticky" hidden>
+    <p class="txt">For a Sticky that already runs CalendulaOS from its first slot, which is where the button above puts it. A first install goes over USB. The update takes about a minute.</p>
+    <ol class="sdsteps">
+      <li><span class="n" aria-hidden="true">1</span><span>Download the SD image.</span></li>
+      <li><span class="n" aria-hidden="true">2</span><span>Copy it to the root of the SD card as <code>FWUPDSTK.BIN</code>.</span></li>
+      <li><span class="n" aria-hidden="true">3</span><span>Restart the reader. If it is running from its second slot, it restarts twice. When the update succeeds, it deletes <code>FWUPDSTK.BIN</code> and starts the new firmware.</span></li>
     </ol>
     </div>
     <div data-boards="x4 x3" hidden>
@@ -730,7 +909,7 @@
     </div>
   </div>
 
-  <p class="rel"><a href="https://github.com/chongfun/calendula-os/releases/latest">v0.13.0 release notes &#8599;</a></p>
+  <p class="rel"><a href="https://github.com/chongfun/calendula-os/releases/latest">v0.14.0 release notes &#8599;</a></p>
 </section>
 
 <div class="colophon">
@@ -739,26 +918,32 @@
   <div class="row"><span>firmware</span><span>Rust · esp-hal · no_std on device</span></div>
   <div class="row"><span>this page</span><span>same crates, wasm32 · no framework</span></div>
 </div>
+</main>
 
 <footer class="foot">
-  MIT · <a href="https://github.com/chongfun/calendula-os">GitHub</a> · <a href="https://github.com/chongfun/calendula-os/tree/main/docs">Docs</a> · a fork of <a href="https://github.com/Jon-Vii/marigold-os">MarigoldOS</a>
+  MIT · <a href="https://github.com/chongfun/calendula-os">GitHub</a> · <a href="https://github.com/chongfun/calendula-os/tree/main/docs">Docs</a> · <a href="fonts.html">Convert a font</a> · a fork of <a href="https://github.com/Jon-Vii/marigold-os">MarigoldOS</a>
 </footer>
 
 <script>
 (async function () {
   // Board via ?board= (default x4-pro). The X4 Pro has the X4's panel
   // geometry, so it runs the X4 wasm with the touch-first input model and a
-  // frontlight. The X3 is a separate wasm build.
+  // frontlight. So does the Sticky, without the light or a Home key. The X3 is
+  // a separate wasm build.
   const BOARDS = {
     "x4-pro": { name: "Xteink X4 Pro", short: "X4 Pro", w: 800, h: 480,
-          wasm: "x4_web_emulator.wasm", panel: "UC8279 · 800 × 480 · 1-bit · touch", res: "800 × 480",
+          wasm: "x4_web_emulator.wasm", reader: "x4_web_reader.wasm", panel: "UC8279 · 800 × 480 · 1-bit · touch", res: "800 × 480",
           pageTurn: "~553 ms measured, 480 ms panel busy", busyMs: 480, touchFirst: true },
     x4: { name: "Xteink X4", short: "X4", w: 800, h: 480,
-          wasm: "x4_web_emulator.wasm", panel: "GDEQ0426T82 · 800 × 480 · 1-bit", res: "800 × 480",
+          wasm: "x4_web_emulator.wasm", reader: "x4_web_reader.wasm", panel: "GDEQ0426T82 · 800 × 480 · 1-bit", res: "800 × 480",
           pageTurn: "~473 ms measured, 421 ms panel busy", busyMs: 421 },
     x3: { name: "Xteink X3", short: "X3", w: 792, h: 528,
-          wasm: "x3_web_emulator.wasm", panel: "UC8253 · 792 × 528 · 1-bit", res: "792 × 528",
+          wasm: "x3_web_emulator.wasm", reader: "x3_web_reader.wasm", panel: "UC8253 · 792 × 528 · 1-bit", res: "792 × 528",
           pageTurn: "~424 ms measured, 379 ms panel busy", busyMs: 379 },
+    sticky: { name: "Seeed reTerminal Sticky", short: "Sticky", w: 800, h: 480,
+          wasm: "x4_web_emulator.wasm", reader: "x4_web_reader.wasm", panel: "SSD1677 · 800 × 480 · 1-bit · touch", res: "800 × 480",
+          pageTurn: "~559 ms measured, 469 ms panel busy", busyMs: 469, touchFirst: true,
+          noFrontlight: true, noHomeKey: true, okIsPower: true },
   };
   const searchParams = new URLSearchParams(location.search);
   const boardParam = searchParams.get("board");
@@ -774,7 +959,7 @@
   );
   if (touchEnabled || modelParam) {
     const touchParam = searchParams.get("touch");
-    for (const id of ["sw-x4-pro", "sw-x4", "sw-x3"]) {
+    for (const id of ["sw-x4-pro", "sw-x4", "sw-x3", "sw-sticky"]) {
       const link = document.getElementById(id);
       if (!link) continue;
       const url = new URL(link.getAttribute("href"), location.href);
@@ -808,6 +993,7 @@
   document.getElementById("sw-" + board).classList.add("active");
   device.classList.add(board);
   document.body.classList.toggle("touch-first", touchFirstModel);
+  document.body.classList.toggle("no-home", !!cfg.noHomeKey);
 
   // All frame compositing happens on an offscreen canvas at the panel's
   // native resolution (WIDTH x HEIGHT); present() then scales it onto the
@@ -874,33 +1060,39 @@
   const { instance } = await WebAssembly.instantiateStreaming(
     fetch(cfg.wasm)
   );
-  const wasm = instance.exports;
+  // The module on the canvas: the sample books, or the reader a visitor's own
+  // book is open in. Both have the exports the canvas and the keys use.
+  const samples = instance.exports;
+  let wasm = samples;
   wasm.x4_boot();
-  if (touchFirstModel && typeof wasm.x4_set_input_model === "function") {
-    wasm.x4_set_input_model(1);
-    if (typeof wasm.x4_set_frontlight_available === "function") {
-      wasm.x4_set_frontlight_available(1);
+  function setInputModel(module) {
+    if (touchFirstModel && typeof module.x4_set_input_model === "function") {
+      module.x4_set_input_model(1);
+      if (!cfg.noFrontlight && typeof module.x4_set_frontlight_available === "function") {
+        module.x4_set_frontlight_available(1);
+      }
     }
-    // The X4 Pro has a clock. Start it at the visitor's local time, which
+    // The touch boards have a clock. Start it at the visitor's local time, which
     // they can change in Settings as they would on the device.
-    if (typeof wasm.x4_set_clock === "function") {
+    if (typeof module.x4_set_clock === "function") {
       const clockNow = new Date();
-      wasm.x4_set_clock(
+      module.x4_set_clock(
         clockNow.getHours() * 60 + clockNow.getMinutes(),
         clockNow.getSeconds(),
         performance.now()
       );
     }
   }
+  setInputModel(wasm);
 
   // Hand a fetched body to the wasm: stage a buffer, copy, commit. The
   // memory view is taken after x4_book_alloc — growing the buffer can move
   // wasm memory.
   function deliverBook(index, text) {
     const bytes = new TextEncoder().encode(text);
-    const ptr = wasm.x4_book_alloc(bytes.length);
-    new Uint8Array(wasm.memory.buffer, ptr, bytes.length).set(bytes);
-    wasm.x4_book_ready(index);
+    const ptr = samples.x4_book_alloc(bytes.length);
+    new Uint8Array(samples.memory.buffer, ptr, bytes.length).set(bytes);
+    samples.x4_book_ready(index);
   }
 
   // The emulator flags the book it is waiting on (x4_book_wanted, polled in
@@ -1019,7 +1211,7 @@
   }
 
   let busy = false;
-  let queued = null;
+  let queued = null; // one press or screen button, run when the refresh ends
   let activePointerId = null;
   let activePointerGeometry = null;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -1036,7 +1228,7 @@
   function cancelActiveTouch(now) {
     if (activePointerId === null) return;
     clearActivePointer();
-    wasm.x4_touch_cancel(now);
+    runOwnSafe(() => wasm.x4_touch_cancel(now));
   }
 
   function canvasGeometry() {
@@ -1058,11 +1250,16 @@
   // keepsTouch: the frame has the layout the finger went down on, so the
   // touch stays live through the refresh (see presentDrawnFrame).
   async function refresh(mode, keepsTouch = false) {
+    const owner = wasm;
     // Copy the frame out of wasm memory before the first await: a book
     // delivered mid-refresh calls x4_book_alloc, which can grow (and so
     // detach) the memory buffer, zeroing any live view into it.
     const pixels = new Uint8ClampedArray(frame());
     if (touchEnabled && !keepsTouch) cancelActiveTouch(performance.now());
+    if (wasm !== owner) {
+      presentPendingFrame();
+      return;
+    }
     busy = true;
     led.classList.add("on");
     try {
@@ -1082,31 +1279,39 @@
         // FastClean is the panel's one-flicker cleaning waveform; full runs
         // several inversion passes.
         const flashes = mode === 1 ? 3 : 1;
+        let switched = false;
         for (let i = 0; i < flashes; i++) {
           putInverted(pixels);
           await sleep(150);
+          if (wasm !== owner) { switched = true; break; }
           ctx.fillStyle = "#161614";
           ctx.fillRect(0, 0, WIDTH, HEIGHT);
           present();
           await sleep(120);
+          if (wasm !== owner) { switched = true; break; }
           ctx.fillStyle = "#eeece2";
           ctx.fillRect(0, 0, WIDTH, HEIGHT);
           present();
           await sleep(120);
+          if (wasm !== owner) { switched = true; break; }
         }
-        ghosting = false;
-        putFinal(pixels);
-        await sleep(160);
+        if (!switched) {
+          ghosting = false;
+          putFinal(pixels);
+          await sleep(160);
+        }
       }
     } finally {
       led.classList.remove("on");
       busy = false;
-      if (queued !== null) {
+      if (wasm !== owner) {
+        runOwnSafe(() => presentPendingFrame());
+      } else if (queued !== null) {
         const next = queued;
         queued = null;
-        press(next);
+        next();
       } else if (touchEnabled) {
-        presentPendingFrame();
+        runOwnSafe(() => presentPendingFrame());
       }
     }
   }
@@ -1131,13 +1336,27 @@
     return !busy && presentDrawnFrame();
   }
 
+  function runOwnSafe(fn) {
+    try {
+      return fn();
+    } catch (err) {
+      // A book that stops its reader must not stop the page.
+      if (wasm === samples) throw err;
+      console.error("reader stopped", err);
+      closeOwnBook("The reader stopped on this book. The sample books are back.", true);
+      return undefined;
+    }
+  }
+
   function pump() {
-    const wanted = wasm.x4_book_wanted();
+    const wanted = samples.x4_book_wanted();
     if (wanted >= 0) requestBook(wanted);
     const now = performance.now();
-    if (activePointerId !== null) cancelTouchIfGeometryChanged(now);
-    wasm.x4_tick(now);
-    presentPendingFrame();
+    runOwnSafe(() => {
+      if (activePointerId !== null) cancelTouchIfGeometryChanged(now);
+      wasm.x4_tick(now);
+      presentPendingFrame();
+    });
     requestAnimationFrame(pump);
   }
 
@@ -1152,9 +1371,24 @@
   }
 
   function press(button) {
-    if (busy) { queued = button; return; }
+    if (busy) { queued = () => press(button); return; }
+    const owner = wasm;
     if (touchEnabled) cancelActiveTouch(performance.now());
-    wasm.x4_key(button, performance.now());
+    if (wasm !== owner) return;
+    runOwnSafe(() => {
+      wasm.x4_key(button, performance.now());
+      presentDrawnFrame();
+    });
+  }
+
+  // A screen button. The emulator walks there with the reader's own inputs
+  // and draws one frame. Like a key, it waits for a refresh in progress. Only
+  // the sample books have it, so changeModule hides the row for another book.
+  function show(screen) {
+    if (wasm !== samples) return;
+    if (busy) { queued = () => show(screen); return; }
+    if (touchEnabled) cancelActiveTouch(performance.now());
+    wasm.x4_show(screen, performance.now());
     presentDrawnFrame();
   }
 
@@ -1176,16 +1410,18 @@
 
     canvas.addEventListener("pointerdown", (event) => {
       if (busy || !event.isPrimary || activePointerId !== null) return;
-      if (presentPendingFrame()) return;
-      if (event.pointerType === "mouse" && event.button !== 0) return;
-      const geometry = canvasGeometry();
-      const pt = mapCanvasPointer(event, geometry, false);
-      if (!pt) return;
-      activePointerId = event.pointerId;
-      activePointerGeometry = geometry;
-      try { canvas.setPointerCapture(event.pointerId); } catch (_) {}
-      wasm.x4_touch_down(pt.x, pt.y, performance.now());
-      syncTouchFrame();
+      runOwnSafe(() => {
+        if (presentPendingFrame()) return;
+        if (event.pointerType === "mouse" && event.button !== 0) return;
+        const geometry = canvasGeometry();
+        const pt = mapCanvasPointer(event, geometry, false);
+        if (!pt) return;
+        activePointerId = event.pointerId;
+        activePointerGeometry = geometry;
+        try { canvas.setPointerCapture(event.pointerId); } catch (_) {}
+        wasm.x4_touch_down(pt.x, pt.y, performance.now());
+        syncTouchFrame();
+      });
     });
 
     // A pointer still active while the panel is busy went down on the layout
@@ -1201,13 +1437,15 @@
       const now = performance.now();
       const geometry = canvasGeometry();
       if (cancelTouchIfGeometryChanged(now, geometry)) return;
-      const pt = mapCanvasPointer(event, geometry, true);
-      if (!pt) {
-        cancelActiveTouch(now);
-        return;
-      }
-      wasm.x4_touch_move(pt.x, pt.y, now);
-      syncTouchFrame();
+      runOwnSafe(() => {
+        const pt = mapCanvasPointer(event, geometry, true);
+        if (!pt) {
+          cancelActiveTouch(now);
+          return;
+        }
+        wasm.x4_touch_move(pt.x, pt.y, now);
+        syncTouchFrame();
+      });
     });
 
     canvas.addEventListener("pointerup", (event) => {
@@ -1216,14 +1454,16 @@
       const geometry = canvasGeometry();
       if (cancelTouchIfGeometryChanged(now, geometry)) return;
       clearActivePointer();
-      if (event.pointerType === "mouse" && event.button !== 0) {
-        wasm.x4_touch_cancel(now);
-        return;
-      }
-      const pt = mapCanvasPointer(event, geometry, true);
-      if (pt) wasm.x4_touch_up(pt.x, pt.y, now);
-      else wasm.x4_touch_cancel(now);
-      syncTouchFrame();
+      runOwnSafe(() => {
+        if (event.pointerType === "mouse" && event.button !== 0) {
+          wasm.x4_touch_cancel(now);
+          return;
+        }
+        const pt = mapCanvasPointer(event, geometry, true);
+        if (pt) wasm.x4_touch_up(pt.x, pt.y, now);
+        else wasm.x4_touch_cancel(now);
+        syncTouchFrame();
+      });
     });
 
     const cancelFromPointerEvent = (event) => {
@@ -1241,6 +1481,8 @@
   function save() {
     const snap = new Uint32Array(wasm.memory.buffer, wasm.x4_snapshot_ptr(), 11);
     syncDeviceOrientation(snap[3]);
+    // Saves belong to the sample books. A visitor's own book leaves none.
+    if (wasm !== samples) return;
     localStorage.setItem(SAVE_KEY, JSON.stringify([...snap]));
     // pump() schedules its next frame after this returns, so a full or
     // blocked storage must not throw out of here and stop the emulator.
@@ -1252,38 +1494,88 @@
   }
 
   for (const [id, code] of [
-    ["k-power", BTN.power], ["k-back", BTN.back], ["k-ok", BTN.ok],
+    ["k-back", BTN.back], ["k-ok", BTN.ok],
     ["k-prev", BTN.prev], ["k-next", BTN.next],
     ["p-prev", BTN.pagePrev], ["p-next", BTN.pageNext],
     ["s-left", BTN.pagePrev], ["s-right", BTN.pageNext],
   ]) {
     document.getElementById(id).addEventListener("click", () => press(code));
   }
+  // The Sticky's OK key is also its Power key: a click is Confirm, a 400 ms
+  // hold is Power, and any press wakes the reader.
+  const okPress = () => press(wasm.x4_sleeping() ? BTN.power : BTN.ok);
+  const powerKey = document.getElementById("k-power");
+  if (cfg.okIsPower) {
+    let holdTimer = 0, held = false;
+    powerKey.title = "OK - hold to sleep";
+    powerKey.setAttribute("aria-label", "OK, hold to sleep");
+    powerKey.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
+      held = false;
+      clearTimeout(holdTimer);
+      holdTimer = setTimeout(() => { held = true; press(BTN.power); }, 400);
+    });
+    for (const type of ["pointerup", "pointerleave", "pointercancel"]) {
+      powerKey.addEventListener(type, () => clearTimeout(holdTimer));
+    }
+    // A long press on a phone would open the browser's menu.
+    powerKey.addEventListener("contextmenu", (event) => event.preventDefault());
+    // A keyboard click has no pointerdown before it, and its detail is 0.
+    powerKey.addEventListener("click", (event) => {
+      if (!held || event.detail === 0) okPress();
+      held = false;
+    });
+  } else {
+    powerKey.addEventListener("click", () => press(BTN.power));
+  }
   // The X4 Pro's capacitive Home pad and the H key both call this.
   function homeTap() {
     if (busy || typeof wasm.x4_home_tap !== "function") return;
+    const owner = wasm;
     cancelActiveTouch(performance.now());
-    wasm.x4_home_tap(performance.now());
-    presentPendingFrame();
+    if (wasm !== owner) return;
+    runOwnSafe(() => {
+      wasm.x4_home_tap(performance.now());
+      presentPendingFrame();
+    });
   }
   document.getElementById("k-home").addEventListener("click", homeTap);
+  // A cached wasm from before the screen buttons has no x4_show, and then
+  // the row stays hidden.
+  const shows = document.getElementById("shows");
+  const canShow = typeof samples.x4_show === "function" && typeof samples.x4_can_show === "function";
+  if (canShow) {
+    for (const button of shows.querySelectorAll("button[data-show]")) {
+      const screen = Number(button.dataset.show);
+      button.hidden = !samples.x4_can_show(screen);
+      button.addEventListener("click", () => show(screen));
+    }
+    shows.hidden = false;
+  }
   addEventListener("keydown", (event) => {
     if (event.metaKey || event.ctrlKey || event.altKey) return;
     // Keys meant for a control stay with it: Enter opens a link or presses a
     // button (the flasher's included) rather than becoming the reader's OK.
     // The reader's own keys are buttons too, and a click focuses them: Enter
     // stays with the key (it presses that key), the rest still drive the
-    // reader, or one click on a key would leave the arrows dead.
+    // reader, or one click on a key would leave the arrows dead. The screen
+    // buttons count as the reader's keys here.
     const target = event.target;
     const control = target instanceof Element && target.closest(
       "a, button, summary, input, select, textarea, [contenteditable], esp-web-install-button, ewt-install-dialog, ewt-no-port-picked-dialog",
     );
-    if (control && (event.key === "Enter" || !device.contains(control))) return;
+    const readerKey = control && (device.contains(control) || shows.contains(control));
+    if (control && (event.key === "Enter" || !readerKey)) return;
     const map = {
       ArrowLeft: BTN.pagePrev, ArrowRight: BTN.pageNext, Enter: BTN.ok,
       Escape: BTN.back, q: BTN.power, Q: BTN.power,
     };
-    if (touchFirstModel && (event.key === "h" || event.key === "H") &&
+    if (cfg.okIsPower && event.key === "Enter") {
+      event.preventDefault();
+      okPress();
+      return;
+    }
+    if (touchFirstModel && !cfg.noHomeKey && (event.key === "h" || event.key === "H") &&
         typeof wasm.x4_home_tap === "function") {
       event.preventDefault();
       homeTap();
@@ -1293,6 +1585,175 @@
       event.preventDefault();
       press(map[event.key]);
     }
+  });
+
+  // --- A visitor's own book ------------------------------------------------
+  //
+  // It opens in a second module, the firmware's storage task over a card in
+  // memory, fetched the first time a book is chosen. Each book gets a new
+  // instance, and the canvas changes over only once there is a page to show.
+  const MAX_BOOK_BYTES = 100 * 1024 * 1024;
+  const REFUSALS = {
+    2: "The reader found no book in this file.",
+    17: "This book's file is damaged, or it is not an EPUB.",
+    18: "This book's format isn't supported.",
+    19: "This book is too large to open.",
+    20: "This book has no text to show.",
+    21: "The reader could not read this book from memory.",
+  };
+  const bookPick = document.getElementById("book-pick");
+  const bookClose = document.getElementById("book-close");
+  const bookFile = document.getElementById("book-file");
+  const bookStatus = document.getElementById("book-status");
+  let readerModule = null;
+  let opening = false;
+  let openGeneration = 0;
+
+  function changeModule(module, notify = true) {
+    if (notify) {
+      cancelActiveTouch(performance.now());
+    } else if (activePointerId !== null) {
+      clearActivePointer();
+    }
+    queued = null;
+    wasm = module;
+    // Not a frame number, so the next pass paints whatever is showing and
+    // cannot treat it as carrying the previous module's touch layout.
+    seq = -1;
+    touchFrame = -1;
+    bookClose.hidden = module === samples;
+    shows.hidden = !canShow || module !== samples;
+  }
+
+  function closeOwnBook(message, trapped = false) {
+    openGeneration += 1;
+    opening = false;
+    bookPick.disabled = false;
+    if (trapped) {
+      changeModule(samples, false);
+    } else {
+      try {
+        changeModule(samples, true);
+      } catch (err) {
+        console.error("reader touch cancel failed", err);
+        changeModule(samples, false);
+      }
+    }
+    bookStatus.textContent = message;
+  }
+
+  // Answers { ok: true, module } once the book is open, { ok: false, problem }
+  // on refusal, or null if a newer open or close superseded this one.
+  async function openOwnBook(file, gen) {
+    if (file.size === 0) return { ok: false, problem: "This file is empty." };
+    if (file.size > MAX_BOOK_BYTES) {
+      return {
+        ok: false,
+        problem: "This file is larger than 100 MB, which is the most this page opens.",
+      };
+    }
+    try {
+      readerModule = readerModule || await WebAssembly.compileStreaming(fetch(cfg.reader));
+    } catch (err) {
+      console.error("reader download failed", err);
+      return {
+        ok: false,
+        problem: "The reader did not download. Check your connection and try again.",
+      };
+    }
+    if (gen !== openGeneration) return null;
+    const own = (await WebAssembly.instantiate(readerModule, {})).exports;
+    if (gen !== openGeneration) return null;
+    setInputModel(own);
+    const room = own.x4_file_buffer_len();
+    // Any call can grow memory and detach the last view, so take the address
+    // first and a new view each time.
+    const put = (bytes) => {
+      const ptr = own.x4_file_buffer();
+      new Uint8Array(own.memory.buffer, ptr, bytes.length).set(bytes);
+    };
+    const name = new TextEncoder().encode(file.name).subarray(0, room);
+    put(name);
+    if (!own.x4_file_create(name.length)) {
+      return { ok: false, problem: "This file could not be opened." };
+    }
+    for (let at = 0; at < file.size; at += room) {
+      if (gen !== openGeneration) return null;
+      let bytes;
+      try {
+        bytes = new Uint8Array(await file.slice(at, at + room).arrayBuffer());
+      } catch (_) {
+        return { ok: false, problem: "Your browser could not read this file." };
+      }
+      if (gen !== openGeneration) return null;
+      put(bytes);
+      if (!own.x4_file_append(bytes.length)) {
+        return { ok: false, problem: "This file could not be opened." };
+      }
+    }
+    // A long book takes a while, so let the page draw between steps.
+    let answer = 0;
+    while (answer === 0) {
+      if (gen !== openGeneration) return null;
+      const until = performance.now() + 12;
+      while (answer === 0 && performance.now() < until) answer = own.x4_open_step();
+      await sleep(0);
+    }
+    if (gen !== openGeneration) return null;
+    if (answer !== 1) {
+      return { ok: false, problem: REFUSALS[answer] || "Can't open this book." };
+    }
+    return { ok: true, module: own };
+  }
+
+  async function chooseBook(file) {
+    if (!file || opening) return;
+    const gen = ++openGeneration;
+    opening = true;
+    bookPick.disabled = true;
+    bookStatus.textContent = "Opening " + file.name + "\u2026";
+    let result;
+    try {
+      result = await openOwnBook(file, gen);
+    } catch (err) {
+      console.error("book open failed", err);
+      result = { ok: false, problem: "The reader stopped while opening this book." };
+    }
+    if (gen !== openGeneration || result === null) return;
+    opening = false;
+    bookPick.disabled = false;
+    if (result.ok) {
+      changeModule(result.module);
+      bookStatus.textContent = file.name + " is open on the reader.";
+    } else {
+      bookStatus.textContent = file.name + " did not open. " + result.problem;
+    }
+  }
+
+  bookPick.addEventListener("click", () => bookFile.click());
+  bookFile.addEventListener("change", () => {
+    chooseBook(bookFile.files[0]);
+    // So that choosing the same file again is still a change.
+    bookFile.value = "";
+  });
+  bookClose.addEventListener("click", () => {
+    closeOwnBook("The sample books are back.");
+    bookPick.focus();
+  });
+  const dragsFile = (event) => event.dataTransfer && event.dataTransfer.types.includes("Files");
+  addEventListener("dragover", (event) => {
+    if (!dragsFile(event)) return;
+    event.preventDefault();
+    document.body.classList.add("dropping");
+  });
+  addEventListener("dragleave", (event) => {
+    if (!event.relatedTarget) document.body.classList.remove("dropping");
+  });
+  addEventListener("drop", (event) => {
+    if (!dragsFile(event)) return;
+    event.preventDefault();
+    document.body.classList.remove("dropping");
+    chooseBook(event.dataTransfer.files[0]);
   });
 
   // First paint: the boot frame, with its full-refresh ceremony.
@@ -1307,16 +1768,21 @@
   // assets redirect to a storage host without CORS headers, which makes the
   // ESP Web Tools fetch fail even though opening the release URL works.
   const R="";
-  const FW={"x4-pro":R+"firmware-x4-pro.bin", x4:R+"firmware-x4.bin", x3:R+"firmware-x3.bin"};
-  // The X4 Pro's card image is the trigger file CalendulaOS itself installs.
+  const FW={"x4-pro":R+"firmware-x4-pro.bin", x4:R+"firmware-x4.bin", x3:R+"firmware-x3.bin", sticky:R+"firmware-sticky.bin"};
+  // The X4 Pro and Sticky card images are the files CalendulaOS itself installs.
   // The X4 and X3 get the file their stock updater takes.
-  const SD={"x4-pro":R+"FWUPDX4P.BIN", x4:R+"update.bin", x3:R+"update-x3.bin"};
-  const IMG={"x4-pro":"firmware-x4-pro.bin", x4:"firmware-x4.bin", x3:"firmware-x3.bin"};
+  const SD={"x4-pro":R+"FWUPDX4P.BIN", x4:R+"update.bin", x3:R+"update-x3.bin", sticky:R+"FWUPDSTK.BIN"};
+  const IMG={"x4-pro":"firmware-x4-pro.bin", x4:"firmware-x4.bin", x3:"firmware-x3.bin", sticky:"firmware-sticky.bin"};
   // tools/verify_web_flasher.sh pins each manifest to its board's chip and
-  // image. The installer refuses a manifest with no build for the chip it
-  // finds, so an X4 Pro image cannot be written to an X4 or X3, or the reverse.
-  const MANIFEST={"x4-pro":"manifest-x4-pro.json", x4:"manifest-x4.json", x3:"manifest-x3.json"};
-  const NAME={"x4-pro":"Xteink X4 Pro", x4:"Xteink X4", x3:"Xteink X3"};
+  // parts. The installer refuses a manifest with no build for the chip it
+  // finds, so an ESP32-S3 image cannot go on an X4 or X3, or the reverse.
+  const MANIFEST={"x4-pro":"manifest-x4-pro.json", x4:"manifest-x4.json", x3:"manifest-x3.json", sticky:"manifest-sticky.json"};
+  const NAME={"x4-pro":"Xteink X4 Pro", x4:"Xteink X4", x3:"Xteink X3", sticky:"Seeed reTerminal Sticky"};
+  // The X4 Pro and Sticky share a chip but not a flash layout, so either image
+  // would overwrite the other reader's data. The X4 Pro has Espressif's own USB
+  // port and the Sticky a WCH serial bridge. The installer calls requestPort()
+  // with no options, and then the browser lists only the chosen board's ports.
+  const USB_VENDOR={"x4-pro":0x303a, sticky:0x1a86};
   // Steps that differ by board carry data-boards and stay hidden until a
   // board is chosen. "none" marks what shows before that.
   const boardText=document.querySelectorAll("[data-boards]");
@@ -1329,6 +1795,27 @@
   const detectBtn=document.getElementById("detect"), note=document.getElementById("detectnote");
   const hasSerial="serial" in navigator;
   let chosen=null;
+
+  function portFilter(){
+    const vendor=USB_VENDOR[chosen];
+    return vendor ? {filters:[{usbVendorId:vendor}]} : {};
+  }
+  const askForPort=hasSerial ? navigator.serial.requestPort.bind(navigator.serial) : null;
+  if(hasSerial) navigator.serial.requestPort=async options=>{
+    const dev=chosen, port=await askForPort(options||portFilter());
+    // The installer reads the manifest once the port has opened. Another board
+    // chosen by then would put its image on this port's reader. The browser
+    // hands out the same port object each time, so the check removes itself.
+    port.open=async settings=>{
+      delete port.open;
+      await port.open(settings);
+      if(chosen!==dev){
+        await port.close();
+        throw new Error("You chose another device while connecting. Click Flash again.");
+      }
+    };
+    return port;
+  };
 
   function gate(){
     const ready=hasSerial&&chosen;
@@ -1399,20 +1886,20 @@
   //   CALENDULA <- the first line main() prints. Tells "ours, but too old" from
   //                "nothing answered", so the two get different advice.
   //   S3_BOARD  <- the "s3-boot: tasks spawned board=" println in
-  //                fw-s3/src/main.rs. The X4 Pro's firmware names its board
-  //                there and prints neither line above. The name is fixed at
-  //                build time. That is enough, because an X4 or X3 image
-  //                cannot start on the X4 Pro's chip. The trailing \s is
-  //                load-bearing here too.
+  //                fw-s3/src/main.rs. The X4 Pro and Sticky firmware name
+  //                their board there and print neither line above. The name is
+  //                fixed at build time, so detect() checks it against the USB
+  //                vendor. The trailing \s is load-bearing here too.
   const VERDICT=/board: probe verdict=(\w+)\s/;
   const CALENDULA=/calendula-os: boot/;
   const S3_BOARD=/s3-boot: [^\n]*\bboard=([\w-]+)\s/;
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 
-  function say(text,bad){
+  function say(text,bad,found){
     if(!note) return;
     note.textContent=text;
     note.classList.toggle("bad",!!bad);
+    note.classList.toggle("found",!!found);
   }
 
   async function readVerdict(port,ms){
@@ -1444,7 +1931,8 @@
     detectBtn.disabled=true;
     say("Checking the reader…");
     try{
-      port=await navigator.serial.requestPort();
+      port=await askForPort();
+      const bridge=port.getInfo().usbVendorId===USB_VENDOR.sticky;
       await port.open({baudRate:115200});
       // The board line is printed at startup and nowhere else, and opening the
       // port does not restart anything -- so pulse the reset line.
@@ -1463,19 +1951,25 @@
       // The X4 Pro's ESP32-S3 has the same native USB-Serial-JTAG, so it gets
       // the same pulse. That is not yet measured on an X4 Pro. A reader that
       // does not restart ends in the "nothing came back" advice below.
+      const pulse=bridge
+        // The Sticky does have a bridge. RTS resets it, and DTR alone would
+        // pull GPIO0 low.
+        ? {dataTerminalReady:false, requestToSend:true}
+        : {dataTerminalReady:true,  requestToSend:false};
       try{
         await port.setSignals({dataTerminalReady:false, requestToSend:false});
         await sleep(50);
-        await port.setSignals({dataTerminalReady:true,  requestToSend:false});
+        await port.setSignals(pulse);
         await sleep(120);
         await port.setSignals({dataTerminalReady:false, requestToSend:false});
       }catch(e){ /* some platforms refuse signal control; a reader the user
                     restarts by hand still lands in the read below. */ }
       const found=await readVerdict(port,8000);
-      const board=found.s3Board==="x4-pro" ? "x4-pro" : {X3Confirmed:"x3", X4Confirmed:"x4"}[found.verdict];
+      const s3=found.s3Board===(bridge ? "sticky" : "x4-pro") ? found.s3Board : null;
+      const board=s3 || {X3Confirmed:"x3", X4Confirmed:"x4"}[found.verdict];
       if(board){
         set(board);
-        say("Found an "+NAME[board]+", and selected it above.");
+        say("\u2713 Found: "+NAME[board]+". It is selected above.",false,true);
       }else if(found.verdict){
         // The reader answered, and the answer was "I am not sure" -- which is
         // a real verdict from current firmware, not an old one. It boots
@@ -1483,6 +1977,8 @@
         say("This reader could not tell which board it is. That is not a fault. It starts up normally. Please choose your device above.",true);
       }else if(CALENDULA.test(found.text)){
         say("This reader runs an older CalendulaOS that cannot report its board. Please choose it above.",true);
+      }else if(bridge){
+        say("The reader did not name its board. That is normal before CalendulaOS is installed. If it is a reTerminal Sticky, choose it above.",true);
       }else{
         say("Nothing came back from the reader. Unplug it, plug it in again, then try once more. Or choose your device above.",true);
       }
